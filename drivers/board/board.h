@@ -68,6 +68,7 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics TCM touch controller on SPI, wired as touch { } says (board/synaptics.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -264,12 +265,14 @@ struct hakios_board {
 	struct {
 		uint32_t serial_engine;         /* the SPI engine's registers */
 		uint32_t m_ahb_clock, s_ahb_clock, se_clock;    /* offsets in the clock controller: the wrapper's two bus clocks, the engine's own
-		                                 * (its rate generator's registers follow it) */
+		                                 * (its rate generator's registers follow it unless clock_source is set) */
+		uint32_t clock_source;          /* optional RCG CMD_RCGR offset in GCC; 0: legacy se_clock + 4 */
 		uint32_t vote_register;         /* the clock controller's register the application processor votes in, as an offset */
 		uint8_t vote[5];                /* its bits for: core 2x, core, the two bus clocks, the engine */
 		uint8_t data_in, data_out, clock, chip_select;  /* the bus's four pins of the SoC */
 		uint8_t interrupt, reset;       /* low: the chip has a report; low: in reset */
 		int16_t analog_enable;          /* a pin that switches the chip's analog supply on, -1: none */
+		uint16_t analog_enable_ppid;    /* optional PMIC GPIO PPID (slave << 8 | periph) for analog supply; 0: none */
 		int16_t vendor_pin[2];          /* two straps that say which maker's controller is fitted, -1: none */
 		const char *io_supply, *analog_supply;  /* regulators by their names in RPMh's command database; NULL: none */
 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports; 0: not said */

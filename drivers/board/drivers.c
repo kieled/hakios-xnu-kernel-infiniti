@@ -58,6 +58,12 @@ touch_controller_init(void)
 		} else {
 			hakios_say("touch: this board's Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
 		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_SYNAPTICS)) {
+		if (CONFIG_TOUCH_SYNAPTICS) {
+			hakios_synaptics_init();
+		} else {
+			hakios_say("touch: this board's Synaptics touch screen has no driver in this kernel (CONFIG_TOUCH_SYNAPTICS)\n");
+		}
 	} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
 		/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
 		hakios_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\"touch-...\")\n", asked);

@@ -31,12 +31,19 @@
 #define CFG_FUNCTION(f)         ((uint32_t)(f) << 2)
 #define CFG_DRIVE_MA(ma)        ((uint32_t)((ma) / 2 - 1) << 6)
 #define CFG_OUTPUT              (1u << 9)
+#define CFG_EGPIO_PRESENT       (1u << 11)
+#define CFG_EGPIO_ENABLE        (1u << 12)      /* 1 = APPS TLMM owns pin, 0 = island eGPIO owns pin */
 
 /* `function' 0 is a plain GPIO, the others are the SoC's own uses of the pin; `ma' the drive strength, 2 to 16 in twos */
 static inline void __attribute__((unused))
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
-	wr(GPIO_CFG(pin), pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0));
+	uint32_t cfg = pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0);
+
+	if (rd(GPIO_CFG(pin)) & CFG_EGPIO_PRESENT) {
+		cfg |= CFG_EGPIO_PRESENT | CFG_EGPIO_ENABLE;
+	}
+	wr(GPIO_CFG(pin), cfg);
 }
 
 static inline void __attribute__((unused))
