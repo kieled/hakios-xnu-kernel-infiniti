@@ -142,7 +142,7 @@ hakios_spmi_map_v7(struct hakios_spmi *arb, const struct hakios_board *board)
  * version 7: only that one is known here to have two.
  */
 static inline bool
-hakios_spmi_map(struct hakios_spmi *arb)
+hakios_spmi_map_bus(struct hakios_spmi *arb, uint32_t bus)
 {
 	const struct hakios_board *board = hakios_board();
 
@@ -156,15 +156,28 @@ hakios_spmi_map(struct hakios_spmi *arb)
 	arb->system = board->spmi.ee;
 	arb->core = ml_io_map(board->spmi.core, ARB_CORE_SIZE);
 	if (board->spmi.channel_map != 0) {
+		uint32_t bus0_channels, cnfg_phys;
+
 		arb->version = rd(arb->core + ARB_VERSION);
-		arb->channels = rd(arb->core + ARB_FEATURES) & 0x1fff;
+		bus0_channels = rd(arb->core + ARB_FEATURES) & 0x1fff;
+		if (bus == 0) {
+			arb->first = 0;
+			arb->channels = bus0_channels;
+			cnfg_phys = board->spmi.cnfg;
+		} else if (bus == 1 && board->spmi.cnfg_bus1 != 0) {
+			arb->first = bus0_channels;
+			arb->channels = rd(arb->core + ARB_V7_FEATURES1) & 0x1fff;
+			cnfg_phys = board->spmi.cnfg_bus1;
+		} else {
+			return false;
+		}
 		if (arb->version < ARB_VERSION_8 || arb->system != 0 || arb->channels == 0 ||
-		    arb->channels > ARB_V8_TABLE_SIZE / 4 || board->spmi.bus != 0) {
+		    arb->first + arb->channels > ARB_V8_TABLE_SIZE / 4) {
 			return false;
 		}
 		arb->map = ml_io_map(board->spmi.channel_map, ARB_V8_TABLE_SIZE);
-		arb->cnfg = ml_io_map(board->spmi.cnfg, ARB_V8_TABLE_SIZE);
-		arb->observer = ml_io_map(board->spmi.observer, arb->channels * ARB_V8_OBSERVER_CHANNEL);
+		arb->cnfg = ml_io_map(cnfg_phys, ARB_V8_TABLE_SIZE);
+		arb->observer = ml_io_map(board->spmi.observer, (arb->first + arb->channels) * ARB_V8_OBSERVER_CHANNEL);
 		return arb->map != 0 && arb->cnfg != 0 && arb->observer != 0;
 	}
 	arb->version = rd(arb->core + ARB_VERSION);
@@ -177,7 +190,15 @@ hakios_spmi_map(struct hakios_spmi *arb)
 	if (arb->channels == 0 || arb->channels > ARB_MAX_CHANNELS) {
 		arb->channels = ARB_MAX_CHANNELS;
 	}
-	return arb->version >= ARB_VERSION_5 && arb->version < ARB_VERSION_7 && board->spmi.bus == 0;
+	return arb->version >= ARB_VERSION_5 && arb->version < ARB_VERSION_7 && bus == 0;
+}
+
+static inline bool
+hakios_spmi_map(struct hakios_spmi *arb)
+{
+	const struct hakios_board *board = hakios_board();
+
+	return hakios_spmi_map_bus(arb, board != NULL ? board->spmi.bus : 0);
 }
 
 /* which peripheral the bus's channel n is (slave << 8 | peripheral), or 0 for a channel that is nobody's */
@@ -185,7 +206,7 @@ static inline uint32_t
 hakios_spmi_channel_map(const struct hakios_spmi *arb, uint32_t n)
 {
 	if (arb->map != 0) {
-		return (rd(arb->map + 4 * n) & 0x1fff) << 8;   /* (in version 5's place, for SPMI_ID_OF) */
+		return (rd(arb->map + 4 * (arb->first + n)) & 0x1fff) << 8;   /* (in version 5's place, for SPMI_ID_OF) */
 	}
 	if (hakios_spmi_is_v7(arb)) {
 		return rd(arb->core + ARB_V7_CHANNEL(arb->first + n));
@@ -240,7 +261,10 @@ hakios_spmi_observer(const struct hakios_spmi *arb, uint32_t n)
 	if (hakios_spmi_is_v7(arb)) {
 		return arb->observer + ARB_V7_OBSERVER_CHANNEL * (arb->first + n);
 	}
-	return arb->observer + (arb->map != 0 ? ARB_V8_OBSERVER_CHANNEL : ARB_OBSERVER_CHANNEL) * n;
+	if (arb->map != 0) {
+		return arb->observer + ARB_V8_OBSERVER_CHANNEL * (arb->first + n);
+	}
+	return arb->observer + ARB_OBSERVER_CHANNEL * n;
 }
 
 /* map channel n's registers for writing (of the arbiter hakios_spmi_map() took); 0 for a board whose SoC
@@ -254,7 +278,7 @@ hakios_spmi_map_write(const struct hakios_spmi *arb, uint32_t n)
 		return 0;
 	}
 	if (board->spmi.channel_map != 0) {
-		return ml_io_map(board->spmi.channels + ARB_V8_WRITE_CHANNEL * n, ARB_V8_WRITE_CHANNEL);
+		return ml_io_map(board->spmi.channels + ARB_V8_WRITE_CHANNEL * (arb->first + n), ARB_V8_WRITE_CHANNEL);
 	}
 	if (hakios_spmi_is_v7(arb)) {
 		return ml_io_map(board->spmi.channels + ARB_V7_WRITE_CHANNEL * (arb->first + n), ARB_V7_WRITE_CHANNEL);

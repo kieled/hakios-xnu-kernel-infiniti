@@ -158,6 +158,7 @@ struct hakios_board {
 	struct {
 		uint32_t core, cnfg, observer;
 		uint32_t channel_map;           /* version 8: the table of channels; 0: versions 5 and 7 (in core) */
+		uint32_t cnfg_bus1;             /* version 8: second bus's chnl_owner table; 0: none */
 		uint32_t channels;              /* writes; 0: not given, and nothing here writes to a PMIC */
 		uint32_t ee;                    /* who this system is to the arbiter (the device tree's qcom,ee) */
 		uint32_t bus;                   /* version 7: which of the arbiter's two buses (qcom,bus-id); cnfg is that bus's */
@@ -301,7 +302,11 @@ struct hakios_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		uint8_t enable_bus;             /* SPMI bus of enable_ppid (0 or 1); 0: primary bus */
+		bool enable_power_source_set;   /* true: configure PMIC GPIO DIG_VIN_CTL (0x41) and disable pull (0x42) */
+		uint8_t enable_power_source;    /* PMIC GPIO power-source (VIN0..VIN3) when enable_power_source_set */
 		uint8_t supply_count;
+		uint8_t supply_keep_on;         /* bitmask of supplies[] shared with other subsystems: leave enable vote on at cleanup */
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
 		/* the controller's firmware in the small image: its directory (NULL: "fw"), its patch and its configuration

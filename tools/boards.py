@@ -98,7 +98,7 @@ SOC_SCHEMA = {
                 'ctl0': (int, False)},
     'thermal': {'tsens': ([int], True)},
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
-             'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
+             'ee': (int, False), 'channel_map': (int, False), 'cnfg_bus1': (int, False), 'bus': (int, False)},
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True)},
@@ -154,7 +154,9 @@ BOARD_SCHEMA = {
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
                   'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
-                  'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
+                  'enable_bus': (int, False), 'enable_power_source': (int, False),
+                  'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True),
+                  'supply_keep_on': ([str], False), 'rf_clock': (str, True),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
@@ -575,8 +577,8 @@ def bluetooth_problems(where, bt, problems):
         if not 0 < bt[key] <= 0xffffffff or bt[key] & 0xfff:
             problems.add(where, f'{key} is a nonzero page address')
     offsets = bt['clocks'] + [bt['clock_source'], bt['vote_register']]
-    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x60000 or n & 3 for n in offsets) or bt['clock_source'] > 0x5ffec:
-        problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x60000')
+    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x100000 or n & 3 for n in offsets) or bt['clock_source'] > 0xfffec:
+        problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x100000')
     if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
         problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
     pins = bt['uart_pins'] + [bt['sw_ctrl']]
@@ -586,11 +588,19 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
     if not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88:
         problems.add(where, 'enable_ppid is a PMIC GPIO PPID (sid << 8 | base >> 8)')
+    if bt.get('enable_bus', 0) not in (0, 1):
+        problems.add(where, 'enable_bus is an SPMI bus number, 0 or 1')
+    if 'enable_power_source' in bt and not 0 <= bt['enable_power_source'] <= 3:
+        problems.add(where, 'enable_power_source is a PMIC GPIO power-source (0 to 3)')
     names = bt['supplies'] + [bt['rf_clock']]
     if not 1 <= len(bt['supplies']) <= 8 or len(names) != len(set(names)) or any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
         problems.add(where, 'supplies and rf_clock are distinct command database names, 1 to 8 characters; at most eight supplies')
     if len(bt['supplies']) != len(bt['supply_mv']) or any(not 1 <= n <= 5000 for n in bt['supply_mv']):
         problems.add(where, 'supply_mv matches supplies in order, each 1 to 5000 millivolts')
+    if 'supply_keep_on' in bt:
+        unknown = [n for n in bt['supply_keep_on'] if n not in bt['supplies']]
+        if unknown or len(bt['supply_keep_on']) != len(set(bt['supply_keep_on'])):
+            problems.add(where, 'supply_keep_on lists distinct names from supplies')
     for key in ('firmware', 'rampatch', 'nvm'):
         if key in bt and not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', bt[key]):
             problems.add(where, f'{key} is a file or directory name of the small image: letters, digits, dot, dash, underscore')
@@ -1054,6 +1064,7 @@ def table_text(socs, boards):
                        f'.observer = {spmi["observer"]:#010x}, .channels = {spmi.get("channels", 0):#010x}, '
                        f'.ee = {spmi.get("ee", 0)}'
                        + (f', .channel_map = {spmi["channel_map"]:#010x}' if spmi.get('channel_map') else '')
+                       + (f', .cnfg_bus1 = {spmi["cnfg_bus1"]:#010x}' if spmi.get('cnfg_bus1') else '')
                        + (f', .bus = {spmi["bus"]}' if spmi.get('bus') else '') + ' },')
         adreno = soc.get('adreno')
         if adreno:
@@ -1126,9 +1137,19 @@ def table_text(socs, boards):
             out.append('\t\t.bluetooth = {')
             for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
                 out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            if bt.get('enable_bus'):
+                out.append(f'\t\t\t.enable_bus = {bt["enable_bus"]},')
+            if 'enable_power_source' in bt:
+                out.append(f'\t\t\t.enable_power_source_set = true, .enable_power_source = {bt["enable_power_source"]},')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
+            if bt.get('supply_keep_on'):
+                keep = 0
+                for idx, sname in enumerate(bt['supplies']):
+                    if sname in bt['supply_keep_on']:
+                        keep |= 1 << idx
+                out.append(f'\t\t\t.supply_keep_on = {keep:#x},')
             out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
             files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')

@@ -27,8 +27,10 @@
 #include "qcom_cc.h"
 
 static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
-static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed;
-static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5];
+static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, io_macro_saved;
+static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_io_macro;
+static uint32_t tx_depth_words = 16, s_irq_seen;
+static uint8_t saved_enable[6];                 /* regs 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 before enable_power_source */
 static struct hakios_cc gcc_cc = { .name = "gcc" };
 static struct hakios_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
 static unsigned rails_added;
@@ -163,8 +165,8 @@ engine_ready(void)
 static bool
 inspect(void)
 {
-	struct hakios_spmi arb = { 0 };         /* (all of it set by hakios_spmi_map; a compiler that cannot see so is told) */
-	bool mapped = hakios_spmi_map(&arb);
+	struct hakios_spmi arb = { 0 };         /* (all of it set by hakios_spmi_map_bus; a compiler that cannot see so is told) */
+	bool mapped = hakios_spmi_map_bus(&arb, W->enable_bus);
 	static const uint8_t regs[] = { 0x05, 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 };
 
 	hakios_say("bt-uart: GCC votes %#x, halt %#x %#x %#x; RCG cmd %#x cfg %#x\n", rd(VOTE),
@@ -208,8 +210,11 @@ inspect(void)
 			return false;
 		}
 		hakios_say("bt-uart: enable GPIO reg %#x = %#x\n", regs[i], value);
-		/* Linux pinctrl-spmi-gpio: LV/MV GPIO subtypes 0x10..0x13. */
-		if (i == 0 && (value < 0x10 || value > 0x13)) {
+		if (i > 0) {
+			saved_enable[i - 1] = value;
+		}
+		/* Linux pinctrl-spmi-gpio: LV/MV GPIO subtypes 0x10..0x15 (PMIC5/PMIC7/PMH01xx). */
+		if (i == 0 && (value < 0x10 || value > 0x15)) {
 			hakios_say("bt-uart: enable GPIO is not LV/MV; stopping\n");
 			return false;
 		}
@@ -218,7 +223,7 @@ inspect(void)
 }
 
 static bool
-power_on(void)
+supplies_on(void)
 {
 	for (unsigned i = 0; i < W->supply_count; i++) {
 		uint32_t address[] = { rail[i], rail[i] + 4, rail[i] + 8 };
@@ -238,25 +243,37 @@ power_on(void)
 	if (!rpmh_write(&address, &value, 1)) {
 		return false;
 	}
-	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
+	/* Controller power/reset timing: hold BT_EN low while the UART is initialized. */
 	sleep_ms(5);
 	enable_changed = true;
-	hakios_say("bt-uart: BT_EN low for 10 ms\n");
+	hakios_say("bt-uart: BT_EN low (holding controller in reset during UART setup)\n");
+	if (W->enable_power_source_set &&
+	    (!pmic_write(0x41, W->enable_power_source) || !pmic_write(0x42, 0x05))) {
+		return false;
+	}
 	if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
 		return false;
 	}
-	sleep_ms(10);
+	pins_changed = true;
+	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
+	return true;
+}
+
+static bool
+release_reset(void)
+{
+	/* Match Linux hci_qca / btpower: hold BT_EN low briefly, then assert high and wait for sw-ctrl. */
+	sleep_ms(20);
+	hakios_say("bt-uart: sw-ctrl before BT_EN high: %u\n", gpio_get(W->sw_ctrl));
 	if (!pmic_write(0x44, 0x80)) {
 		return false;
 	}
 	hakios_say("bt-uart: BT_EN high\n");
-	pins_changed = true;
-	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
 	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
 		sleep_ms(1);
 	}
 	hakios_say("bt-uart: sw-ctrl %s after wait (200 ms maximum)\n", gpio_get(W->sw_ctrl) ? "high" : "low");
-	sleep_ms(100);
+	sleep_ms(50);
 	return true;
 }
 
@@ -313,21 +330,27 @@ clocks_on(void)
 static bool
 uart_init(unsigned sampling, bool flow)
 {
-	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;
+	uint32_t qup_ver = rd(wrapper + 4);
+	uint32_t depth_mask = (qup_ver >> 28) > 3 || ((qup_ver >> 28) == 3 && ((qup_ver >> 16) & 0xfff) >= 10) ? 0xff : 0x3f;
+	uint32_t depth = (rd(SE(0xe24)) >> 16) & depth_mask;
 	unsigned div = 7372800 / (115200 * sampling);
 
 	if (depth < 4 || ((rd(SE(0xe24)) >> 24) & 0x3f) != 32) {
 		hakios_say("bt-uart: unsupported TX FIFO geometry %#x\n", rd(SE(0xe24)));
 		return false;
 	}
-	uint32_t rx_depth = (rd(SE(0xe28)) >> 16) & 0x3f;
+	uint32_t rx_depth = (rd(SE(0xe28)) >> 16) & depth_mask;
 
 	if (rx_depth < 4) {
-		hakios_say("bt-uart: unsupported RX FIFO geometry\n");
+		hakios_say("bt-uart: unsupported RX FIFO geometry %#x\n", rd(SE(0xe28)));
 		return false;
 	}
+	tx_depth_words = depth;
+	pins_changed = true;
+	/* Match phone.dts qupv3_se18_4uart_pins: CTS no-pull, RTS pull-down, TX pull-up (idle high), RX no-pull. */
+	static const uint32_t uart_pulls[4] = { PULL_NONE, PULL_DOWN, PULL_UP, PULL_NONE };
 	for (unsigned i = 0; i < 4; i++) {
-		gpio_configure(W->uart_pins[i], W->uart_function, PULL_NONE, 2, false);
+		gpio_configure(W->uart_pins[i], W->uart_function, uart_pulls[i], 2, false);
 	}
 	uart_changed = true;
 	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
@@ -346,6 +369,12 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0xe1c), 0xf);
 	wr(SE(0x614), 0x7fc0007f);
 	wr(SE(0x644), 0x7fc0007f);
+	/* Qualcomm msm_geni_serial_port_setup(): HS-UART requires SE_UART_IO_MACRO_CTRL (0x240) = 0x431c. */
+	if (!io_macro_saved) {
+		saved_io_macro = rd(SE(0x240));
+		io_macro_saved = true;
+	}
+	wr(SE(0x240), 0x431c);
 	wr(SE(0x22c), 0);
 	wr(SE(0x25c), flow ? 0 : 2);      /* UART_CTS_MASK clear: hardware flow control; set: CTS ignored */
 	wr(SE(0x268), 8);
@@ -356,18 +385,18 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	/* Linux packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
-	wr(SE(0x260), 0x0007b8ee);
-	wr(SE(0x264), 0x000fbeee);
-	wr(SE(0x284), 0x0007b8ee);
-	wr(SE(0x288), 0x000fbeee);
+	/* Linux geni_se_config_packing(8, 4, false, true, true): start bits 0,8,16,24; direction=0 (LSB-first), length=7, stop on entry 3. */
+	wr(SE(0x260), 0x0004380e);
+	wr(SE(0x264), 0x000c3e0e);
+	wr(SE(0x284), 0x0004380e);
+	wr(SE(0x288), 0x000c3e0e);
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), 0);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
 	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
-	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, RX started\n", flow ? "CTS/RTS" : "no flow control",
-	    sampling, div);
+	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, FIFOs %u/%u, IO_MACRO %#x->%#x, RX started\n",
+	    flow ? "CTS/RTS" : "no flow control", sampling, div, depth, rx_depth, saved_io_macro, rd(SE(0x240)));
 	return true;
 }
 
@@ -396,7 +425,7 @@ transmit_failed(void)
 static bool
 transmit(const uint8_t *bytes, unsigned length)
 {
-	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;  /* (at least four words: uart_init() refused fewer) */
+	uint32_t depth = tx_depth_words;  /* (at least four words: uart_init() refused fewer) */
 
 	wr(SE(0x618), 0xffffffff);
 	wr(SE(0x270), length);
@@ -461,6 +490,7 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 		irq = rd(SE(0x640));
 
 		if (irq) {
+			s_irq_seen |= irq;
 			wr(SE(0x648), irq);
 			if (irq & S_ERRORS) {
 				hakios_say("bt-uart: RX error %#x\n", irq);
@@ -503,9 +533,9 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 static void
 uart_state(const char *when)
 {
-	hakios_say("bt-uart: %s: M_IRQ %#x S_IRQ %#x TX FIFO %#x RX FIFO %#x status %#x; RCG cfg %#x m %#x n %#x d %#x; "
-	    "lines CTS %u RFR %u TX %u RX %u\n", when, rd(SE(0x610)), rd(SE(0x640)), rd(SE(0x800)), rd(SE(0x804)),
-	    rd(SE(0x40)), rd(RCG(4)), rd(RCG(8)), rd(RCG(12)), rd(RCG(16)), gpio_get(W->uart_pins[0]),
+	hakios_say("bt-uart: %s: M_IRQ %#x S_IRQ %#x (seen %#x) TX FIFO %#x RX FIFO %#x status %#x IOS %#x; RCG cfg %#x m %#x n %#x d %#x; "
+	    "lines CTS %u RFR %u TX %u RX %u\n", when, rd(SE(0x610)), rd(SE(0x640)), s_irq_seen, rd(SE(0x800)), rd(SE(0x804)),
+	    rd(SE(0x40)), rd(SE(0x908)), rd(RCG(4)), rd(RCG(8)), rd(RCG(12)), rd(RCG(16)), gpio_get(W->uart_pins[0]),
 	    gpio_get(W->uart_pins[1]), gpio_get(W->uart_pins[2]), gpio_get(W->uart_pins[3]));
 }
 
@@ -513,14 +543,25 @@ uart_state(const char *when)
 static void
 uart_stop_rx(void)
 {
-	wr(SE(0x634), 1u << 2);         /* S_CMD_CTRL: cancel */
-	bt_wait_us(2000);
-	for (unsigned i = 0; i < 64 && (rd(SE(0x804)) & 0x1ffffff); i++) {
+	if (rd(SE(0x40)) & (1u << 12)) {
+		wr(SE(0x634), 1u << 2);         /* S_CMD_CTRL: cancel */
+		for (unsigned i = 0; i < 1000 && !(rd(SE(0x640)) & (1u << 4)); i++) {
+			bt_wait_us(10);
+		}
+		if (rd(SE(0x40)) & (1u << 12)) {
+			wr(SE(0x634), 1u << 1); /* S_CMD_CTRL: abort */
+			for (unsigned i = 0; i < 1000 && !(rd(SE(0x640)) & (1u << 5)); i++) {
+				bt_wait_us(10);
+			}
+		}
+	}
+	for (unsigned i = 0; i < 256 && (rd(SE(0x804)) & 0x1ffffff); i++) {
 		(void)rd(SE(0x780));
 	}
 	wr(SE(0x648), 0xffffffff);
 	rx_word = 0;
 	rx_left = 0;
+	s_irq_seen = 0;
 }
 
 static bool receive_byte(uint8_t *byte, uint64_t deadline);
@@ -534,8 +575,12 @@ uart_loopback(void)
 	uint64_t deadline;
 	unsigned got = 0;
 
+	/* Switch to internal loopback before flushing RX so a break/low RX line while BT_EN is low
+	 * cannot leave a stale byte in the RX FIFO ahead of the probe. */
 	wr(SE(0x22c), 3);
 	bt_wait_us(1000);
+	uart_stop_rx();
+	wr(SE(0x630), START);
 	if (transmit(probe, sizeof(probe))) {
 		deadline = now_us() + 100000;
 		while (got < sizeof(probe) && receive_byte(&back[got], deadline)) {
@@ -561,12 +606,15 @@ version_event(const uint8_t *event, unsigned length)
 {
 	unsigned offset;
 
-	/* btqca EDL response: command response 0, patch/app version response 0x19/2. */
+	/* btqca EDL response: command response 0, patch/app version response 0x19/2.
+	 * WCN3991+ (including WCN6750/WCN7850/WCN786x) return Command Complete (0x0e)
+	 * with [6]=cresp(0), [7]=rtype(0x19), [8]=extra(0x0c), [9..20]=qca_btsoc_version
+	 * (btqca.c: rlen + 1, edl->data + 1). */
 	if (length >= 5 && event[1] == 0xff && event[3] == 0 && (event[4] == 2 || event[4] == 0x19)) {
-		offset = 5;
+		offset = (event[4] == 0x19 && length >= 18) ? 6 : 5;
 	} else if (length >= 7 && event[1] == 0x0e && event[4] == 0 && event[5] == 0xfc && event[6] == 0) {
-		/* Modern command-complete response: status followed by qca_btsoc_version. */
-		offset = 7;
+		/* Command-complete response: WCN3991+ has rtype (0x19) + 1 byte before version. */
+		offset = (length >= 21 && event[7] == 0x19) ? 9 : 7;
 	} else {
 		return false;
 	}
@@ -614,10 +662,10 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 }
 
 static bool
-wait_event(bool version)
+wait_event(bool version, unsigned timeout_ms)
 {
 	uint8_t event[258];
-	uint64_t deadline = now_us() + 500000;
+	uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ull;
 	static const uint8_t reset[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 
 	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
@@ -634,7 +682,138 @@ wait_event(bool version)
 			return true;
 		}
 	}
-	hakios_say("bt-uart: %s response timed out (500 ms/event budget)\n", version ? "getver" : "reset");
+	hakios_say("bt-uart: %s response timed out (%u ms/event budget)\n", version ? "getver" : "reset", timeout_ms);
+	return false;
+}
+
+/*
+ * WCN786x ("Ganges"/"Brahma") Peri handshake: IBS wakeup (0xFD -> 0xFC) followed by
+ * Peri HCI commands framed as [0x31, 0x00, opcode_lo, opcode_hi, len, ...] and Peri HCI
+ * events framed as [0x34, 0x00, evt_code, param_len, payload...].
+ */
+static bool
+peri_wakeup(void)
+{
+	static const uint8_t wake_ind = 0xfd;
+	static const uint8_t wake_ack = 0xfc;
+
+	for (unsigned attempt = 0; attempt < 8; attempt++) {
+		uint64_t deadline = now_us() + 25000;
+		uint8_t b = 0;
+
+		if (!transmit(&wake_ind, 1)) {
+			return false;
+		}
+		while (receive_byte(&b, deadline)) {
+			if (b == 0xfc) {
+				hakios_say("bt-uart: Peri WAKE_ACK (0xfc) on attempt %u\n", attempt);
+				return true;
+			}
+			if (b == 0xfd) {
+				hakios_say("bt-uart: Peri WAKE_IND (0xfd) from SoC on attempt %u; sending WAKE_ACK\n", attempt);
+				(void)transmit(&wake_ack, 1);
+				return true;
+			}
+			hakios_say("bt-uart: Peri wakeup rx byte %#x (attempt %u)\n", b, attempt);
+		}
+	}
+	hakios_say("bt-uart: Peri wakeup (0xfd) got no 0xfc reply\n");
+	return false;
+}
+
+static bool
+peri_getver(void)
+{
+	/* PeriPatchVerReq (opcode 0xfff0, len 2, subop 0x05 = GETVER, subsys 0x00 = Peri). */
+	static const uint8_t cmd[] = { 0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00 };
+	static const uint8_t wake_ack = 0xfc;
+	uint8_t evt[260];
+	uint64_t deadline;
+
+	hakios_say("bt-uart: sending Peri GETVER (31 00 f0 ff 02 05 00)\n");
+	if (!transmit(cmd, sizeof(cmd))) {
+		return false;
+	}
+	deadline = now_us() + 300000;
+	for (unsigned tries = 0; tries < 16; tries++) {
+		uint8_t b = 0;
+		unsigned length = 4;
+
+		if (!receive_byte(&b, deadline)) {
+			break;
+		}
+		if (b == 0xfc || b == 0xfe) {
+			continue;
+		}
+		if (b == 0xfd) {
+			(void)transmit(&wake_ack, 1);
+			continue;
+		}
+		evt[0] = b;
+		if (b == 0x34) {
+			for (unsigned i = 1; i < length; i++) {
+				if (!receive_byte(&evt[i], deadline)) {
+					hakios_say("bt-uart: Peri event truncated after %u of %u bytes\n", i, length);
+					return false;
+				}
+				if (i == 3) {
+					length = 4 + evt[3];
+					if (length > sizeof(evt)) {
+						hakios_say("bt-uart: Peri event too long (%u bytes)\n", length);
+						return false;
+					}
+				}
+			}
+			for (unsigned i = 0; i < length; i += 16) {
+				char line[16 * 3 + 1];
+				unsigned at = 0;
+
+				for (unsigned j = i; j < length && j < i + 16; j++) {
+					at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", evt[j]);
+				}
+				hakios_say("bt-uart: Peri event +%u: %s\n", i, line);
+			}
+			/* PeriPatchDLManager::GetVsHciEvent / ProcessPeriEdlPatchEvt layout. */
+			if (length >= 24 && evt[1] == 0x00 && evt[2] == 0xff && evt[5] == 0x01 &&
+			    evt[7] == 0xf0 && evt[8] == 0xff && evt[9] == 0x00 && evt[10] == 0x05) {
+				uint32_t product = little32(evt + 12);
+				uint16_t patch = (uint16_t)(evt[16] | (evt[17] << 8));
+				uint16_t rom = (uint16_t)(evt[18] | (evt[19] << 8));
+				uint32_t soc = little32(evt + 20);
+
+				hakios_say("bt-uart: Peri product id %#x, patch version %#x, ROM version %#x, SoC id %#x\n",
+				    product, patch, rom, soc);
+				return true;
+			}
+			continue;
+		}
+		if (b == 0x04) {
+			length = 3;
+			for (unsigned i = 1; i < length; i++) {
+				if (!receive_byte(&evt[i], deadline)) {
+					return false;
+				}
+				if (i == 2) {
+					length = 3 + evt[2];
+				}
+			}
+			for (unsigned i = 0; i < length; i += 16) {
+				char line[16 * 3 + 1];
+				unsigned at = 0;
+
+				for (unsigned j = i; j < length && j < i + 16; j++) {
+					at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", evt[j]);
+				}
+				hakios_say("bt-uart: H4 event (during Peri) +%u: %s\n", i, line);
+			}
+			if (version_event(evt, length)) {
+				return true;
+			}
+			continue;
+		}
+		hakios_say("bt-uart: unexpected Peri rx byte %#x\n", b);
+	}
+	hakios_say("bt-uart: Peri GETVER timed out (300 ms budget)\n");
 	return false;
 }
 
@@ -717,7 +896,7 @@ firmware(void)
 		return false;
 	}
 	hakios_say("bt-uart: sending HCI_Reset after the firmware\n");
-	return transmit(reset, sizeof(reset)) && wait_event(false);
+	return transmit(reset, sizeof(reset)) && wait_event(false, 500);
 }
 
 /* Shared rollback: locks and sleeping are bypassed only at loader return. */
@@ -726,6 +905,12 @@ bt_cleanup(void)
 {
 	if (enable_changed) {
 		(void)pmic_write(0x44, 0);
+		if (W->enable_power_source_set) {
+			(void)pmic_write(0x40, saved_enable[0]);
+			(void)pmic_write(0x41, saved_enable[1]);
+			(void)pmic_write(0x42, saved_enable[2]);
+			(void)pmic_write(0x46, saved_enable[5]);
+		}
 		enable_changed = false;
 		hakios_say("bt-uart: BT_EN low at quiesce\n");
 	}
@@ -738,6 +923,10 @@ bt_cleanup(void)
 		wr(SE(0x614), 0);
 		wr(SE(0x644), 0);
 		wr(SE(0xe1c), 0);
+		if (io_macro_saved) {
+			wr(SE(0x240), saved_io_macro);
+			io_macro_saved = false;
+		}
 		wr(SE(0x48), 0);
 		wr(SE(0x4c), 0);
 		uart_changed = false;
@@ -770,9 +959,15 @@ bt_cleanup(void)
 		rf_added = false;
 	}
 	while (rails_added) {
-		uint32_t address = rail[--rails_added] + 4, zero = 0;
+		unsigned idx = --rails_added;
 
-		hakios_say("bt-uart: supply %s enable vote off\n", W->supplies[rails_added]);
+		if (W->supply_keep_on & (1u << idx)) {
+			hakios_say("bt-uart: supply %s shared; leaving enable vote on\n", W->supplies[idx]);
+			continue;
+		}
+		uint32_t address = rail[idx] + 4, zero = 0;
+
+		hakios_say("bt-uart: supply %s enable vote off\n", W->supplies[idx]);
 		(void)rpmh_write(&address, &zero, 1);
 	}
 }
@@ -860,6 +1055,9 @@ static const struct board_bt_controller qualcomm_uart = {
 void
 hakios_bt_uart_quiesce(void)
 {
+	if (!se) {
+		return;
+	}
 	returning = true;
 	bt_cleanup();
 	returning = false;
@@ -878,7 +1076,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
 	se = ml_io_map(W->serial_engine, 0x4000);
 	wrapper = ml_io_map(W->wrapper, 0x1000);
-	gcc = ml_io_map(b->clocks.gcc, 0x60000);
+	gcc = ml_io_map(b->clocks.gcc, 0x100000);
 	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	db = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
 	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
@@ -889,36 +1087,58 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	if (!inspect() || mode == -1) {
 		goto done;
 	}
-	if (!power_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
+	if (!supplies_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
 		goto failed;
 	}
-	/* The engine's oversampling (16 from QUP 2.5, 32 before) and the controller's CTS are what the first
-	 * answer depends on; each way is tried in turn, the engine's own loopback first. */
+	/* Set up the UART and verify internal loopback while BT_EN is still low so TX idles high
+	 * before the controller comes out of reset (matching bt_wcn6750.c and Linux hci_qca.c). */
 	{
-		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
-		bool answered = false;
+		uint32_t qup_ver = rd(wrapper + 4);
+		unsigned primary_sampling = qup_ver >= 0x20050000 ? 16 : 32;
+		bool got_version = false, got_reset = false, peri_awake;
 
-		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
-		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
-			if (w > 0) {
-				uart_stop_rx();
-			}
-			if (!uart_init(ways[w].sampling, ways[w].flow)) {
-				goto failed;
-			}
-			uart_state("after setup");
-			uart_loopback();
-			hakios_say("bt-uart: sending HCI_Reset\n");
-			answered = transmit(reset, sizeof(reset)) && wait_event(false);
-			uart_state(answered ? "answered" : "no answer");
-		}
-		if (!answered) {
+		hakios_say("bt-uart: QUP HW version %#x (primary sampling %u)\n", qup_ver, primary_sampling);
+		if (!uart_init(primary_sampling, true)) {
 			goto failed;
 		}
-	}
-	hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
-		goto failed;
+		uart_state("before reset");
+		uart_loopback();
+		if (!release_reset()) {
+			goto failed;
+		}
+		uart_state("after reset (pre-flush)");
+		uart_stop_rx();
+		wr(SE(0x630), START);
+
+		/* WCN786x ("Ganges"/"Brahma") boots into Peri ROM expecting 0xFD wakeup + Peri GETVER (0x31 0x00 ...). */
+		s_irq_seen = 0;
+		peri_awake = peri_wakeup();
+		uart_state(peri_awake ? "after peri wakeup" : "peri wakeup no reply");
+		got_version = peri_getver();
+		uart_state(got_version ? "peri getver answered" : "peri getver no answer");
+
+		/* Standard H4 fallback for WCN399x/6750/7850 chips that answer directly without Peri. */
+		if (!got_version) {
+			s_irq_seen = 0;
+			hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER (CTS/RTS)\n");
+			got_version = transmit(getver, sizeof(getver)) && wait_event(true, 250);
+			uart_state(got_version ? "getver answered" : "getver no answer");
+		}
+		if (!got_version) {
+			s_irq_seen = 0;
+			hakios_say("bt-uart: sending HCI_Reset (CTS/RTS)\n");
+			got_reset = transmit(reset, sizeof(reset)) && wait_event(false, 250);
+			uart_state(got_reset ? "reset answered" : "reset no answer");
+		}
+		if (!got_version && !got_reset) {
+			goto failed;
+		}
+		if (!got_version) {
+			hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+			if (!transmit(getver, sizeof(getver)) || !wait_event(true, 300)) {
+				goto failed;
+			}
+		}
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {
 		if (!firmware()) {
