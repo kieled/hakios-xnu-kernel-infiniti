@@ -55,6 +55,7 @@
 		//                              // second block); cnfg is then the table of owners, observer and
 		//                              // channels 0x20 and 0x200 a channel (Linux spmi-pmic-arb.c).
 		//                              // Optional; 0 or left out for versions 5 and 7
+		cnfg-bus1 = <0>;                // optional: arbiter version 8 bus-1 owner table (when PMICs sit on a second bus)
 		bus = <0>;                      // arbiter version 7 only (two buses behind one arbiter): which of them,
 		//                              // qcom,bus-id of the node, or the place of the bus's node under the
 		//                              // arbiter's; cnfg above is then that bus's own. The
@@ -71,6 +72,10 @@
 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
 		                                // remoteproc node)
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		fastrpc-stream = <0x1005 0x80>; // optional, for FastRPC sensorspd: primary stream ID and mask
+		fastrpc-stream-alt = <0x1045 0x20>; // optional: secondary FastRPC stream ID and mask (with fastrpc-stream)
+		fastrpc-sid = <5>;              // optional: FastRPC context-bank domain SID stamped into upper IOVA bits
+		fastrpc-sid-pos = <56>;         // optional: bit shift for fastrpc-sid (32 for legacy, 56 for dsp-iova-format=1)
 	};
 
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the

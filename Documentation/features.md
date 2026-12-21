@@ -34,6 +34,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+| `touch-synaptics` | `pins { }`; `clocks { }`; `rpmh { }`; `spmi { }`: `channels` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+| `haptic-qcom-hv` | `spmi { }`: `channels` | `haptic-hv { }`: `cfg-ppid`, `ptn-ppid`, `vmax-mv`, `lra-period-us` | `haptic=1 looks; haptic=2 plays a tap; haptic=5 is the motor for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

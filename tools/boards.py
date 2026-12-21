@@ -103,7 +103,9 @@ SOC_SCHEMA = {
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
-             'camera_stream': ([int], False)},
+             'camera_stream': ([int], False), 'fastrpc_stream': ([int], False),
+             'fastrpc_stream_alt': ([int], False), 'fastrpc_sid': (int, False),
+             'fastrpc_sid_pos': (int, False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -167,7 +169,8 @@ BOARD_SCHEMA = {
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
-             'charge_counter_divisor': (int, False)},
+             'dtb_memory': (int, False), 'dtb_memory_size': (int, False), 'dtb_pas_id': (int, False),
+             'no_apr': (bool, False), 'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -183,7 +186,8 @@ BOARD_SCHEMA = {
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+               'uefi_charger_noself': (bool, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -651,10 +655,16 @@ def load_soc(path, problems):
                          'multiples of 4, below 0x100000')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
-        for key in ('audio_stream', 'wifi_stream', 'camera_stream'):
+        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'fastrpc_stream', 'fastrpc_stream_alt'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
+        if 'fastrpc_stream_alt' in smmu and 'fastrpc_stream' not in smmu:
+            problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream_alt goes with fastrpc_stream')
+        if 'fastrpc_sid' in smmu and not 0 <= smmu['fastrpc_sid'] <= 255:
+            problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid is 0 to 255')
+        if 'fastrpc_sid_pos' in smmu and not 0 <= smmu['fastrpc_sid_pos'] <= 56:
+            problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid_pos is a bit shift, 0 to 56')
     return data
 
 
@@ -854,6 +864,16 @@ def load(problems=None):
                 problems.add(f'{rel} [adsp]', 'memory_size: whole pages, and not 0')
             if adsp['memory'] == 0 or adsp['memory'] & 0xfff:
                 problems.add(f'{rel} [adsp]', 'memory: the address of the DSP\'s reserved memory, on a page, and not 0')
+            dtb_keys = [k for k in ('dtb_memory', 'dtb_memory_size', 'dtb_pas_id') if k in adsp]
+            if dtb_keys and len(dtb_keys) != 3:
+                problems.add(f'{rel} [adsp]', 'dtb_memory, dtb_memory_size and dtb_pas_id go together')
+            elif len(dtb_keys) == 3:
+                if adsp['dtb_memory'] == 0 or adsp['dtb_memory'] & 0xfff:
+                    problems.add(f'{rel} [adsp]', 'dtb_memory: whole pages, and not 0')
+                if adsp['dtb_memory_size'] == 0 or adsp['dtb_memory_size'] & 0xfff:
+                    problems.add(f'{rel} [adsp]', 'dtb_memory_size: whole pages, and not 0')
+                if adsp['dtb_pas_id'] == 0:
+                    problems.add(f'{rel} [adsp]', 'dtb_pas_id must not be 0')
             if adsp.get('charge_counter_divisor', 1) == 0:
                 problems.add(f'{rel} [adsp]', 'charge_counter_divisor must not be 0')
             if not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['firmware']):
@@ -911,6 +931,8 @@ def load(problems=None):
         for argument in sorted({name for name in named if named.count(name) > 1}):
             problems.add(f'{rel} [boot]', f'bootargs: "{argument}" is there twice')
         if 'loader' in data:
+            if data['loader'].get('uefi_charger_noself') and not data['loader'].get('uefi_charger'):
+                problems.add(f'{rel} [loader]', 'uefi_charger_noself goes with uefi_charger')
             if 'platform' not in soc:
                 problems.add(rel, '[loader] needs [platform] in soc.dtsi')
             elif 'io_base' not in soc['platform'] or 'io_size' not in soc['platform']:
@@ -1116,8 +1138,11 @@ def table_text(socs, boards):
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
-                              for key in ('audio_stream', 'wifi_stream', 'camera_stream') if key in soc['smmu'])
-            out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
+                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'fastrpc_stream', 'fastrpc_stream_alt')
+                              if key in soc['smmu'])
+            fastrpc_extra = (f', .fastrpc_sid = {soc["smmu"]["fastrpc_sid"]}' if 'fastrpc_sid' in soc['smmu'] else '') + \
+                            (f', .fastrpc_sid_pos = {soc["smmu"]["fastrpc_sid_pos"]}' if 'fastrpc_sid_pos' in soc['smmu'] else '')
+            out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams}{fastrpc_extra} }},')
         ipc = soc.get('ipc')
         if ipc:
             out.append(f'\t\t.ipc = {{ .aoss = {ipc["aoss"]:#010x}, .ipcc = {ipc["ipcc"]:#010x}, .smem = {ipc["smem"]:#010x}, '
@@ -1186,15 +1211,17 @@ def table_text(socs, boards):
             straps = touch.get('vendor_pins', [-1, -1])
             supplies = f'.io_supply = {c_string(touch["io_supply"])}' + (
                 f', .analog_supply = {c_string(touch["analog_supply"])}' if 'analog_supply' in touch else '')
+            clock_src = [f'\t\t\t.clock_source = {touch["clock_source"]:#x},'] if 'clock_source' in touch else []
+            analog_ppid = f' .analog_enable_ppid = {touch["analog_enable_ppid"]:#05x},' if 'analog_enable_ppid' in touch else ''
             out += [
                 '\t\t.touch = {',
                 f'\t\t\t.serial_engine = {touch["serial_engine"]:#010x},',
                 f'\t\t\t.m_ahb_clock = {clocks[0]:#x}, .s_ahb_clock = {clocks[1]:#x}, .se_clock = {clocks[2]:#x},',
-                f'\t\t\t.clock_source = {touch.get("clock_source", 0):#x},',
+                *clock_src,
                 f'\t\t\t.vote_register = {touch["vote_register"]:#x}, .vote = {{ {", ".join(str(bit) for bit in touch["votes"])} }},',
                 f'\t\t\t.data_in = {pins[0]}, .data_out = {pins[1]}, .clock = {pins[2]}, .chip_select = {pins[3]},',
                 f'\t\t\t.interrupt = {touch["interrupt"]}, .reset = {touch["reset"]},',
-                f'\t\t\t.analog_enable = {touch.get("analog_enable", -1)}, .analog_enable_ppid = {touch.get("analog_enable_ppid", 0):#05x}, .vendor_pin = {{ {straps[0]}, {straps[1]} }},',
+                f'\t\t\t.analog_enable = {touch.get("analog_enable", -1)}, .vendor_pin = {{ {straps[0]}, {straps[1]} }},{analog_ppid}',
                 f'\t\t\t{supplies},',
                 f'\t\t\t.max_x = {touch.get("coordinates", [0, 0])[0]}, .max_y = {touch.get("coordinates", [0, 0])[1]},',
                 '\t\t},',
@@ -1223,9 +1250,12 @@ def table_text(socs, boards):
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
         adsp = board.get('adsp')
         if adsp:
+            dtb = (f', .dtb_memory = {adsp["dtb_memory"]:#010x}, .dtb_memory_size = {adsp["dtb_memory_size"]:#010x}, '
+                   f'.dtb_pas_id = {adsp["dtb_pas_id"]:#x}') if 'dtb_pas_id' in adsp else ''
+            no_apr = ', .no_apr = 1' if adsp.get('no_apr') else ''
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
-                       f'.memory_size = {adsp["memory_size"]:#010x}, '
-                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
+                       f'.memory_size = {adsp["memory_size"]:#010x}{dtb}, '
+                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}{no_apr} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))
@@ -1330,6 +1360,7 @@ def platforms_text(socs, boards):
         fields += [f'.psci_hvc = {int(platform["psci"] == "hvc")}',
                    f'.log_other_cpu = {int(loader.get("log_other_cpu", False))}',
                    f'.uefi_charger = {int(loader.get("uefi_charger", False))}',
+                   *([ '.uefi_charger_noself = 1' ] if loader.get('uefi_charger_noself') else []),
                    f'.cores = {platform["cores"]}', f'.core_shift = {platform["core_shift"]}',
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',

@@ -24,8 +24,9 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, haptic-aw86927,
+	// haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c, camera-sm7325, wifi-wcn6750, mic-wcd938x,
+	// modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -93,6 +94,7 @@
 		// clocks = <0x18004 0x18008 0x185fc>; // in the clock controller (gcc-SOC.c): the wrapper's two bus clocks,
 		//                              // gcc_qupv3_wrap_N_m_ahb_clk and ..._s_ahb_clk, and the engine's own,
 		//                              // gcc_qupv3_wrapN_sM_clk: each one's halt_reg
+		// clock-source = <0x1860c>;    // optional: GCC CMD_RCGR offset of the engine's clock source
 		// vote-register = <0x52008>;   // the same file: the enable_reg of those clocks (one register for all of them)
 		// votes = <18 19 20 21 27>;    // ... and enable_mask of: gcc_qupv3_wrapN_core_2x_clk, ..._core_clk, the two
 		//                              // bus clocks and the engine's, as bit numbers (BIT(18) is 18)
@@ -103,8 +105,9 @@
 		// io-supply = "ldoc2";         // its 1.8 V supply (vdd/iovdd-supply) by its RPMh name: L2C is "ldoc2"
 		// analog-supply = "ldoc7";     // touch-ft3658u: its 3.3 V supply the same way
 		// analog-enable = <107>;       // touch-goodix: the GPIO that switches its analog supply on (avdd-gpio)
+		// analog-enable-ppid = <0x390>; // optional: PMIC GPIO PPID (sid << 8 | periph) switching its analog supply on
 		// vendor-pins = <68 96>;       // touch-goodix: the two straps that say whose controller is fitted
-		// coordinates = <10800 24000>; // touch-goodix: the largest x and y it reports (goodix,panel-max-x and -y,
+		// coordinates = <10800 24000>; // touch-goodix / touch-synaptics: the largest x and y it reports (goodix,panel-max-x and -y,
 		//                              // or focaltech,display-coords' last two, of the controller's node);
 		//                              // touch-ft3658u the same, 1080 x 2400 when it is left out
 	// };
@@ -189,6 +192,19 @@
 		// f0-calibration = <0x0d>;     // Android's log at boot: "f0_cali_data = 0x0D" (per motor: read it on your phone)
 	// };
 
+	// Qualcomm PMIC high-voltage haptics (HAP520/525/530_HV), for the feature "haptic-qcom-hv":
+	// SPMI peripherals on the haptics PMIC (cfg, pattern, optional boost) and optional calibration SDAM.
+	// haptic-hv {
+		// cfg-ppid = <0x7f0>;          // qcom,haptics-cfg peripheral PPID (slave << 8 | high byte)
+		// ptn-ppid = <0x7f1>;          // qcom,haptics-pattern peripheral PPID
+		// hbst-ppid = <0x7f2>;         // optional: HV boost peripheral PPID
+		// sdam-ppid = <0x09d>;         // optional: calibration SDAM peripheral PPID on bus 0
+		// spmi-bus = <1>;              // optional: SPMI bus index (0 or 1, default 0)
+		// vmax-mv = <1600>;            // steady-state drive voltage in mV
+		// tap-vmax-mv = <3600>;        // optional: short FIFO tap drive voltage in mV (default vmax-mv)
+		// lra-period-us = <7692>;      // LRA resonant period in microseconds (~130 Hz -> 7692 us)
+	// };
+
 	// The motion sensor, for the feature "imu-lsm6dso": an ST LSM6DSO (or LSM6DSOX) accelerometer and gyroscope on
 	// two of the SoC's pins (I2C by hand), and how the chip is turned on the board. Only where the application
 	// processor has the chip's bus: on most phones it is the sensor DSP's, and this is not for them.
@@ -224,6 +240,10 @@
 		//                              // memory-region of the node with qcom,firmware-name = "adsp" points at
 		// memory-size = <0x03000000>;  // how much of the DSP's reserved memory the image may take: the size of the
 		//                              // reserved-memory node the DSP's memory-region points at
+		// dtb-memory = <0xa1380000>;   // optional: companion ADSP device-tree blob reserved memory (split PAS boot)
+		// dtb-memory-size = <0x80000>; // optional: companion ADSP DTB reserved-memory size (with dtb-memory, dtb-pas-id)
+		// dtb-pas-id = <0x24>;         // optional: TrustZone PAS ID for adsp_dtb.mdt (with dtb-memory, dtb-memory-size)
+		// no-apr;                      // optional: DSP uses AudioReach/GPR instead of apr_audio_svc (skip APR wait)
 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
 	// };
@@ -285,6 +305,7 @@
 		// log-other-cpu;               // keep notes in the log partition while a kernel starts on another core
 		// uefi-charger;                // the firmware has Qualcomm's charger protocols: the loader reads the battery
 		//                              // through them and hands it to the kernel (feature "battery-uefi")
+		// uefi-charger-noself;         // optional: firmware ChargerEx/QcomCharger protocol functions omit the `This` pointer
 	// };
 
 	// Its UEFI, as arch/arm64/boot/mkboot.py packs it for `fastboot boot`; the build itself is in firmware/NAME/uefi/.
@@ -316,9 +337,12 @@
 		// uart-pins = <24 25 26 27>;      // TLMM CTS, RTS, TX, RX, in that order
 		// uart-function = <1>;           // TLMM alternate function
 		// enable-ppid = <0x38a>;          // PMIC GPIO: (sid << 8) | (base >> 8)
+		// enable-bus = <0>;               // optional: SPMI bus index of enable-ppid (0 or 1, default 0)
+		// enable-power-source = <1>;      // optional: PMIC GPIO VIN power-source selector (0..3)
 		// sw-ctrl = <18>;                // TLMM input, controller ready
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order
 		// supply-mv = <1800 864 1840 1256 1200 2156>; // millivolts, same order
+		// supply-keep-on = "S4F_E0";      // optional: shared rails from supplies that must never be voted off
 		// rf-clock = "C1A_E0";            // VRM clock: enable register at resource address +4
 		// firmware = "fw-bt";          // the small image's directory with the controller's firmware (default fw)
 		// rampatch = "msbtfw11.mbn";   // the patch to its ROM, from the phone's own vendor/firmware (bt_fw=0: not sent)
