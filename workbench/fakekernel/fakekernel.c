@@ -743,7 +743,7 @@ kmem_alloc(void *map, vm_offset_t *address, vm_size_t size, int flags, int tag)
 
 __attribute__((weak)) void kmem_free(void *map __unused, vm_offset_t address, vm_size_t size __unused) { free((void *)address); }
 
-thread_t current_thread(void) { return NULL; }
+thread_t current_thread(void) { return (thread_t)(uintptr_t)pthread_self(); }
 
 kern_return_t
 thread_terminate(thread_t thread __unused)

@@ -199,7 +199,7 @@
 		// ptn-ppid = <0x7f1>;          // qcom,haptics-pattern peripheral PPID
 		// hbst-ppid = <0x7f2>;         // optional: HV boost peripheral PPID
 		// sdam-ppid = <0x09d>;         // optional: calibration SDAM peripheral PPID on bus 0
-		// spmi-bus = <1>;              // optional: SPMI bus index (0 or 1, default 0)
+		// spmi-bus = <1>;              // optional: SPMI bus index (0 or 1; default: SoC's configured SPMI bus)
 		// vmax-mv = <1600>;            // steady-state drive voltage in mV
 		// tap-vmax-mv = <3600>;        // optional: short FIFO tap drive voltage in mV (default vmax-mv)
 		// lra-period-us = <7692>;      // LRA resonant period in microseconds (~130 Hz -> 7692 us)
@@ -243,7 +243,8 @@
 		// dtb-memory = <0xa1380000>;   // optional: companion ADSP device-tree blob reserved memory (split PAS boot)
 		// dtb-memory-size = <0x80000>; // optional: companion ADSP DTB reserved-memory size (with dtb-memory, dtb-pas-id)
 		// dtb-pas-id = <0x24>;         // optional: TrustZone PAS ID for adsp_dtb.mdt (with dtb-memory, dtb-memory-size)
-		// no-apr;                      // optional: DSP uses AudioReach/GPR instead of apr_audio_svc (skip APR wait)
+		// no-apr;                      // optional: DSP uses AudioReach/GPR ("adsp_apps") instead of apr_audio_svc
+		// no-pmic-glink;               // optional: PMIC GLINK does not live on ADSP (e.g. runs on SOCCP)
 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
 	// };
@@ -337,7 +338,7 @@
 		// uart-pins = <24 25 26 27>;      // TLMM CTS, RTS, TX, RX, in that order
 		// uart-function = <1>;           // TLMM alternate function
 		// enable-ppid = <0x38a>;          // PMIC GPIO: (sid << 8) | (base >> 8)
-		// enable-bus = <0>;               // optional: SPMI bus index of enable-ppid (0 or 1, default 0)
+		// enable-bus = <0>;               // optional: SPMI bus index of enable-ppid (0 or 1; default: SoC's configured SPMI bus)
 		// enable-power-source = <1>;      // optional: PMIC GPIO VIN power-source selector (0..3)
 		// peri-rom;                       // optional: WCN786x Peri ROM wakeup/GETVER handshake instead of HCI_Reset
 		// sw-ctrl = <18>;                // TLMM input, controller ready

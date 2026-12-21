@@ -404,19 +404,11 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	if (W->peri_rom) {
-		/* QUPv3 4.x LSB-first 8-bit packing (start bits 0,8,16,24; length 7; stop on entry 3). */
-		wr(SE(0x260), 0x0004380e);
-		wr(SE(0x264), 0x000c3e0e);
-		wr(SE(0x284), 0x0004380e);
-		wr(SE(0x288), 0x000c3e0e);
-	} else {
-		/* Legacy packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
-		wr(SE(0x260), 0x0007b8ee);
-		wr(SE(0x264), 0x000fbeee);
-		wr(SE(0x284), 0x0007b8ee);
-		wr(SE(0x288), 0x000fbeee);
-	}
+	/* Linux geni_se_config_packing(8, 4, false, true, true): start bits 0,8,16,24; direction=0 (LSB-first), length=7, stop on entry 3. */
+	wr(SE(0x260), 0x0004380e);
+	wr(SE(0x264), 0x000c3e0e);
+	wr(SE(0x284), 0x0004380e);
+	wr(SE(0x288), 0x000c3e0e);
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), 0);
 	wr(SE(0x48), (div << 4) | 1);

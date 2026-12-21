@@ -300,9 +300,14 @@ static const uint8_t cfg_saved_regs[] = {
 	HAP_CFG_DRV_WF_SEL, HAP_CFG_BRAKE_MODE_CFG, HAP_CFG_AUTO_SHUTDOWN_CFG,
 	HAP_CFG_AUTORES_CFG, HAP_CFG_DRV_DUTY_CFG, HAP_CFG_CAL_EN,
 	HAP_CFG_TLRA_OL_HIGH, HAP_CFG_TLRA_OL_LOW, HAP_CFG_VMAX,
-	HAP_CFG_VMAX_HDRM, HAP_CFG_TRIG_PRIORITY,
+	HAP_CFG_VMAX_HDRM, HAP_CFG_TRIG_PRIORITY, HAP_CFG_ZX_SYNC_CFG,
+};
+static const uint8_t ptn_saved_regs[] = {
+	HAP_PTN_CL_VDRIVE_CTL, HAP_PTN_FIFO_PLAY_RATE,
+	HAP_PTN_FIFO_EMPTY_CFG, HAP_PTN_DIRECT_PLAY,
 };
 static uint8_t cfg_saved_vals[sizeof(cfg_saved_regs)];
+static uint8_t ptn_saved_vals[sizeof(ptn_saved_regs)];
 static uint8_t saved_en_ctl, saved_mmap_fifo;
 static bool hw_saved, mmap_fifo_changed;
 
@@ -697,38 +702,43 @@ set_vmax_mv(uint32_t vmax_mv)
 	}
 
 	/* HAP530_HV: mask ZX_TO_FAULT and temporarily disable CL_VDRIVE around VMAX write */
-	if (!put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, EN_PDN_ZX_TO_FAULT_BIT)) {
+	uint8_t zx_orig = 0, zx_masked;
+	if (!get_reg(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig)) {
+		return false;
+	}
+	zx_masked = (uint8_t)(zx_orig | EN_PDN_ZX_TO_FAULT_BIT);
+	if (!put_reg(&p_cfg, HAP_CFG_ZX_SYNC_CFG, zx_masked)) {
 		return false;
 	}
 	if (!get_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv)) {
-		(void)put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0);
+		(void)send_bytes_raw(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig, 1);
 		return false;
 	}
 	if (!put_bits(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, EN_CL_VDRIVE_BIT, 0)) {
-		(void)put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0);
+		(void)send_bytes_raw(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig, 1);
 		return false;
 	}
 	if (!clear_faults()) {
-		(void)put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0);
-		(void)put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv);
+		(void)send_bytes_raw(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig, 1);
+		(void)send_bytes_raw(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv, 1);
 		return false;
 	}
 
 	step = is_hv_driver ? VMAX_HV_STEP_MV : VMAX_MV_STEP_MV;
 	vmax_code = (uint8_t)(vmax_mv / step);
 	if (!put_reg(&p_cfg, HAP_CFG_VMAX, vmax_code)) {
-		(void)put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0);
-		(void)put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv);
+		(void)send_bytes_raw(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig, 1);
+		(void)send_bytes_raw(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv, 1);
 		return false;
 	}
 	if (!check_hpwr_status()) {
-		(void)put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0);
-		(void)put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv);
+		(void)send_bytes_raw(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig, 1);
+		(void)send_bytes_raw(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv, 1);
 		return false;
 	}
 
-	if (!put_bits(&p_cfg, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0)) {
-		(void)put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv);
+	if (!put_reg(&p_cfg, HAP_CFG_ZX_SYNC_CFG, zx_orig)) {
+		(void)send_bytes_raw(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv, 1);
 		return false;
 	}
 	return put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv);
@@ -783,43 +793,72 @@ stop_play(uint8_t src)
 static void
 restore_hw(void)
 {
+	bool all_ok = true;
+
 	if (!arb_mapped || !p_cfg.writable || p_cfg.write == 0) {
 		active_hw = false;
-		hw_saved = false;
-		mmap_fifo_changed = false;
 		return;
 	}
 	if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, p_cfg.channel)) == p_cfg.id) {
 		uint8_t zero = 0x00;
+		bool ptn_ok = p_ptn.writable && p_ptn.write != 0 &&
+		    SPMI_ID_OF(hakios_spmi_channel_map(&arb, p_ptn.channel)) == p_ptn.id;
 
-		(void)send_bytes_raw(&p_cfg, HAP_CFG_SPMI_PLAY, &zero, 1);
+		if (send_bytes_raw(&p_cfg, HAP_CFG_SPMI_PLAY, &zero, 1) != NULL) {
+			all_ok = false;
+		}
 		playing_now = false;
 		(void)wait_hpwr_disabled(20);
-		if (mmap_fifo_changed && p_ptn.writable && p_ptn.write != 0) {
-			(void)send_bytes_raw(&p_ptn, HAP_PTN_MMAP_FIFO, &saved_mmap_fifo, 1);
+		if (mmap_fifo_changed) {
+			if (ptn_ok && send_bytes_raw(&p_ptn, HAP_PTN_MMAP_FIFO, &saved_mmap_fifo, 1) == NULL) {
+				mmap_fifo_changed = false;
+			} else {
+				all_ok = false;
+			}
 		}
 		if (hw_saved) {
+			if (ptn_ok) {
+				for (size_t i = 0; i < sizeof(ptn_saved_regs); i++) {
+					if (send_bytes_raw(&p_ptn, ptn_saved_regs[i], &ptn_saved_vals[i], 1) != NULL) {
+						all_ok = false;
+					}
+				}
+			} else {
+				all_ok = false;
+			}
 			for (size_t i = 0; i < sizeof(cfg_saved_regs); i++) {
-				(void)send_bytes_raw(&p_cfg, cfg_saved_regs[i], &cfg_saved_vals[i], 1);
+				if (send_bytes_raw(&p_cfg, cfg_saved_regs[i], &cfg_saved_vals[i], 1) != NULL) {
+					all_ok = false;
+				}
 			}
 			if (saved_en_ctl & HAPTICS_EN_BIT) {
 				wait_us(500);
 			}
-			(void)send_bytes_raw(&p_cfg, HAP_CFG_EN_CTL, &saved_en_ctl, 1);
+			if (send_bytes_raw(&p_cfg, HAP_CFG_EN_CTL, &saved_en_ctl, 1) != NULL) {
+				all_ok = false;
+			}
 		} else {
 			uint8_t prio = 0;
 			uint8_t hdrm = (uint8_t)(VMAX_HDRM_DEFAULT_MV / VMAX_HDRM_STEP_MV);
 
 			if (get_reg(&p_cfg, HAP_CFG_TRIG_PRIORITY, &prio) && (prio & SWR_IGNORE_BIT) != 0) {
 				prio = (uint8_t)(prio & ~SWR_IGNORE_BIT);
-				(void)send_bytes_raw(&p_cfg, HAP_CFG_TRIG_PRIORITY, &prio, 1);
+				if (send_bytes_raw(&p_cfg, HAP_CFG_TRIG_PRIORITY, &prio, 1) != NULL) {
+					all_ok = false;
+				}
 			}
-			(void)send_bytes_raw(&p_cfg, HAP_CFG_VMAX_HDRM, &hdrm, 1);
+			if (send_bytes_raw(&p_cfg, HAP_CFG_VMAX_HDRM, &hdrm, 1) != NULL) {
+				all_ok = false;
+			}
 		}
+	} else {
+		all_ok = false;
 	}
-	active_hw = false;
-	hw_saved = false;
-	mmap_fifo_changed = false;
+	if (all_ok) {
+		active_hw = false;
+		hw_saved = false;
+		mmap_fifo_changed = false;
+	}
 }
 
 static bool
@@ -854,6 +893,11 @@ configure_hw(void)
 	saved_mmap_fifo = mmap_fifo;
 	for (size_t i = 0; i < sizeof(cfg_saved_regs); i++) {
 		if (!get_reg(&p_cfg, cfg_saved_regs[i], &cfg_saved_vals[i])) {
+			return false;
+		}
+	}
+	for (size_t i = 0; i < sizeof(ptn_saved_regs); i++) {
+		if (!get_reg(&p_ptn, ptn_saved_regs[i], &ptn_saved_vals[i])) {
 			return false;
 		}
 	}

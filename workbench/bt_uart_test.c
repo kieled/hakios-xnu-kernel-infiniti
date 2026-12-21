@@ -646,7 +646,7 @@ packing_and_clock(void)
 	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
 	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = (((b->bluetooth.peri_rom ? 0u : 7u) + i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&
