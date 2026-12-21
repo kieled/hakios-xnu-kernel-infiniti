@@ -142,7 +142,13 @@ hakios_drivers_init(void)
 	if (CONFIG_SPEAKER_AMPS) {
 		hakios_speaker_init();  /* boot-arg speaker_probe=N: a look at the speaker amplifiers */
 	}
-	if (CONFIG_HAPTIC) {
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_QCOM_HV)) {
+		if (CONFIG_HAPTIC_QCOM_HV) {
+			hakios_haptic_qcom_hv_init();  /* boot-arg haptic=N: Qualcomm PMIC HV-Haptics */
+		} else {
+			hakios_say("haptic: this board's Qualcomm HV-Haptics has no driver in this kernel (CONFIG_HAPTIC_QCOM_HV)\n");
+		}
+	} else if (CONFIG_HAPTIC) {
 		hakios_haptic_init();  /* boot-arg haptic=N: the vibration motor */
 	}
 	if (CONFIG_IMU_LSM6DSO) {

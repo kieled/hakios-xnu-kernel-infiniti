@@ -272,6 +272,14 @@ config HAPTIC
 	help
 	  The haptic driver chip on I2C and the motor Darwin plays (board/haptic.c, haptic=).
 
+config HAPTIC_QCOM_HV
+	bool "Qualcomm PMIC high-voltage haptics (HAP530_HV) over SPMI"
+	default y
+	select QCOM_SPMI
+	help
+	  Qualcomm PMIC HV-Haptics module (HAP_CFG, HAP_PTN, HAP_HBST) over SPMI and the motor
+	  Darwin plays (board/haptic_qcom_hv.c, the board's "haptic-qcom-hv", haptic=).
+
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"
 	default y

@@ -69,6 +69,7 @@ enum {
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics TCM touch controller on SPI, wired as touch { } says (board/synaptics.c) */
+	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics (HAP530_HV/HAP525_HV) over SPMI (board/haptic_qcom_hv.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -243,6 +244,18 @@ struct hakios_board {
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
 	} haptic;
+
+	/* Qualcomm PMIC HV-Haptics (board: haptic-hv { }, feature "haptic-qcom-hv"): SPMI peripherals & LRA params */
+	struct {
+		uint16_t cfg_ppid;              /* HAPTICS_CFG peripheral (slave << 8 | high byte, e.g. 0x7f0) */
+		uint16_t ptn_ppid;              /* HAPTICS_PATTERN peripheral (e.g. 0x7f1) */
+		uint16_t hbst_ppid;             /* HAPTICS_HBOOST peripheral (e.g. 0x7f2); 0: none */
+		uint16_t sdam_ppid;             /* optional hap_cfg_sdam on bus 0 (e.g. 0x09d); 0: none */
+		uint8_t spmi_bus;               /* SPMI bus of cfg/ptn/hbst (0 or 1); 0: primary bus */
+		uint16_t vmax_mv;               /* steady/DIRECT_PLAY max drive voltage in mV (e.g. 1600) */
+		uint16_t tap_vmax_mv;           /* short FIFO tap max drive voltage in mV (e.g. 3600); 0: use vmax_mv */
+		uint16_t lra_period_us;         /* nominal LRA resonant period in microseconds (e.g. 7692) */
+	} haptic_hv;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

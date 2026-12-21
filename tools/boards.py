@@ -138,6 +138,9 @@ BOARD_SCHEMA = {
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
+    'haptic_hv': {'cfg_ppid': (int, True), 'ptn_ppid': (int, True), 'hbst_ppid': (int, False),
+                  'sdam_ppid': (int, False), 'spmi_bus': (int, False),
+                  'vmax_mv': (int, True), 'tap_vmax_mv': (int, False), 'lra_period_us': (int, True)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'clock_source': (int, False),
@@ -199,12 +202,13 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-synaptics': ('pins', 'clocks', 'rpmh', 'spmi'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                 'haptic-qcom-hv': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'touch-synaptics')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'touch-synaptics', 'haptic-qcom-hv')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -224,6 +228,7 @@ FEATURE_BOOTARGS = {
     'touch-synaptics': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
+    'haptic-qcom-hv': 'haptic=1 looks; haptic=2 plays a tap; haptic=5 is the motor for Darwin',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
@@ -237,7 +242,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics': 'touch', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
@@ -717,6 +722,19 @@ def load(problems=None):
                 problems.add(f'{rel} [haptic]', 'sda, scl, reset and interrupt are four different pins of the SoC, 0 to 255')
             if not 0 <= motor['f0_calibration'] <= 0x3f:
                 problems.add(f'{rel} [haptic]', 'f0_calibration is the six bits of the chip\'s trim register')
+        hv = data.get('haptic_hv')
+        if hv is not None:
+            for key in ('cfg_ppid', 'ptn_ppid', 'hbst_ppid', 'sdam_ppid'):
+                if key in hv and (not 0 < hv[key] <= 0xfff or hv[key] & 0xff == 0):
+                    problems.add(f'{rel} [haptic_hv]', f'{key} = {hv[key]:#x}: SPMI slave << 8 | high byte of registers')
+            if hv.get('spmi_bus', 0) not in (0, 1):
+                problems.add(f'{rel} [haptic_hv]', 'spmi_bus must be 0 or 1')
+            if not 0 < hv['vmax_mv'] <= 10000:
+                problems.add(f'{rel} [haptic_hv]', 'vmax_mv must be 1..10000 mV')
+            if 'tap_vmax_mv' in hv and not 0 < hv['tap_vmax_mv'] <= 10000:
+                problems.add(f'{rel} [haptic_hv]', 'tap_vmax_mv must be 1..10000 mV')
+            if not 5 <= hv['lra_period_us'] <= 20475:
+                problems.add(f'{rel} [haptic_hv]', 'lra_period_us must be 5..20475 us')
         imu = data.get('imu')
         if imu is not None:
             wires = [imu[key] for key in ('sda', 'scl', 'interrupt')]
@@ -1120,6 +1138,12 @@ def table_text(socs, boards):
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '
                        f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
+        hv = board.get('haptic_hv')
+        if hv:
+            out.append(f'\t\t.haptic_hv = {{ .cfg_ppid = {hv["cfg_ppid"]:#05x}, .ptn_ppid = {hv["ptn_ppid"]:#05x}, '
+                       f'.hbst_ppid = {hv.get("hbst_ppid", 0):#05x}, .sdam_ppid = {hv.get("sdam_ppid", 0):#05x}, '
+                       f'.spmi_bus = {hv.get("spmi_bus", 0)}, .vmax_mv = {hv["vmax_mv"]}, '
+                       f'.tap_vmax_mv = {hv.get("tap_vmax_mv", hv["vmax_mv"])}, .lra_period_us = {hv["lra_period_us"]} }},')
         imu = board.get('imu')
         if imu:
             axis, sign = imu_mounting(imu['mount'])
