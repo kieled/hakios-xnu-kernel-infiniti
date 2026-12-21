@@ -20,8 +20,9 @@
 #include "tlmm_model.h"
 
 static struct {
-	uint8_t reg[256], at;           /* its registers, and which is next */
-	uint8_t address_b, reg_b[256];  /* a second device on the same lines, if the test gives it an address */
+	uint8_t reg[512];               /* its registers (up to 256 16-bit registers when `wide' is set) */
+	uint16_t at;                    /* which register byte is next */
+	uint8_t address_b, reg_b[512];  /* a second device on the same lines, if the test gives it an address */
 	uint8_t *bank;                  /* the registers of the device that was addressed */
 	bool wide;                      /* registers of two bytes, the most significant first: register r is bytes 2r and 2r + 1 */
 	bool active, reading, first, expect_register, pending_read, master_acked;
@@ -39,6 +40,8 @@ static struct {
 	unsigned refuse_after;          /* a value written after this many is not taken nor acknowledged (0: every one is) */
 	void (*written)(uint8_t reg, uint8_t value);    /* a write the test wants to see or to change; NULL: the register takes it */
 	uint8_t (*read)(uint8_t reg);   /* a read the test answers; NULL: the register's value */
+	void (*written16)(uint16_t index, uint8_t value); /* wide-address variant for 16-bit registers >= 0x80 */
+	uint8_t (*read16)(uint16_t index);
 	bool streams;                   /* stream_register is a port: bytes after the first go to it too, not to the next */
 	uint8_t stream_register;
 } device;
@@ -48,7 +51,7 @@ static inline void
 i2c_device_next(void)
 {
 	if (!(device.streams && device.at == device.stream_register)) {
-		device.at++;
+		device.at = (uint16_t)((device.at + 1u) & (device.wide ? 511u : 255u));
 	}
 }
 
@@ -70,9 +73,8 @@ changed(void)
 {
 	bool sda, scl;
 
-	for (unsigned pin = I2C_DEVICE_SDA; pin <= I2C_DEVICE_SCL; pin++) {
-		device.driven_high += (model.cfg[pin] & 1u << 9) && (model.io[pin] & 2);
-	}
+	device.driven_high += (model.cfg[I2C_DEVICE_SDA] & 1u << 9) && (model.io[I2C_DEVICE_SDA] & 2);
+	device.driven_high += (model.cfg[I2C_DEVICE_SCL] & 1u << 9) && (model.io[I2C_DEVICE_SCL] & 2);
 	lines();
 	if (device.midbyte != 0 && !model.input[I2C_DEVICE_SCL] && device.was_scl) {
 		device.midbyte--;               /* a clock: one bit less of the byte it was cut off in */
@@ -117,14 +119,16 @@ changed(void)
 					device.expect_register = !device.pending_read;
 					device.first = false;
 				} else if (device.expect_register) {
-					device.at = device.wide ? (uint8_t)(device.shift * 2) : device.shift;
+					device.at = device.wide ? (uint16_t)device.shift * 2u : (uint16_t)device.shift;
 					device.expect_register = false;
 					device.bytes_in++;
 				} else if (device.refuse_after != 0 && device.writes >= device.refuse_after) {
 					ours = false;           /* (full: not taken, not acknowledged) */
 				} else {
-					if (device.written != NULL) {
-						device.written(device.at, device.shift);
+					if (device.written16 != NULL) {
+						device.written16(device.at, device.shift);
+					} else if (device.written != NULL) {
+						device.written((uint8_t)device.at, device.shift);
 					} else {
 						device.bank[device.at] = device.shift;
 					}
@@ -152,7 +156,11 @@ changed(void)
 			}
 			if (device.reading) {
 				if (device.master_acked) {
-					device.out = device.read != NULL && device.bank == device.reg ? device.read(device.at) : device.bank[device.at];
+					if (device.read16 != NULL) {
+						device.out = device.read16(device.at);
+					} else {
+						device.out = device.read != NULL && device.bank == device.reg ? device.read((uint8_t)device.at) : device.bank[device.at];
+					}
 					i2c_device_next();
 					device.bytes_out++;
 					device.sda_low = !(device.out & 0x80);

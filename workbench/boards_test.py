@@ -915,7 +915,7 @@ class Generate(Sandbox):
         plain = path.read_text()
         path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <12>;\n\t\tscl = <13>;\n\t\taddresses = <0x35 0x35>;\n\t\tinterrupts = <102 12>;\n\t\tsound-pins = <97 100 98 99>;\n\t\tsound-function = <1>;\n\t};\n};\n')
         said = self.problems()
-        self.assertIn('eight different pins', said)                      # (an interrupt on the bus's data line)
+        self.assertIn('different pins of the SoC', said)                 # (an interrupt on the bus's data line)
         self.assertIn('different I2C addresses', said)
         path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <12>;\n\t\tscl = <13>;\n\t\taddresses = <0x35 0x34>;\n\t\tinterrupts = <102 45>;\n\t\tsound-pins = <97 100 98 99>;\n'
                         '\t\tsound-function = <1>;\n\t\ttdm = <5>;\n\t};\n};\n')
@@ -924,9 +924,27 @@ class Generate(Sandbox):
         self.assertIn('different I2C addresses', self.problems())      # (there are two amplifiers)
         path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <12>;\n\t\tscl = <13>;\n\t\taddresses = <0x35 0x34>;\n\t\tinterrupts = <102 45>;\n\t\tsound-pins = <97 100 98 99>;\n\t\tsound-function = <1>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
-        self.assertIn('.speaker = { .sda = 12, .scl = 13, .address = { 0x35, 0x34 }, .interrupt = { 102, 45 },\n\t\t\t'
+        self.assertIn('.speaker = { .sda = 12, .scl = 13, .address = { 0x35, 0x34 }, .interrupt = { 102, 45 }, .reset = { -1, -1 },\n\t\t\t'
                       '.sound_pin = { 97, 100, 98, 99 }, .sound_function = 1, .tdm = 0 },',
                       boards.table_text(*boards.load()))
+
+    def test_speaker_tfa9865_and_audio_stream_alt(self):
+        self.soc('\tthermal {', '\tpins {\n\t\ttlmm = <0xf100000>;\n\t};\n\tsmmu {\n\t\tapps = <0x15000000>;\n\t\taudio-stream = <0x1001 0x80>;\n\t\taudio-stream-alt = <0x1041 0x10000>;\n\t};\n\tthermal {')
+        self.soc('\tthermal {', '\trpmh {\n\t\tcmd-db = <0x80860000>;\n\t\tcmd-db-size = <0x20000>;\n\t\trsc = <0x18220000>;\n\t\ttcs-offset = <0xd00>;\n\t};\n\tthermal {')
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "speaker-tfa9865"')
+        self.assertIn('audio-stream-alt is a stream ID and its mask', self.problems())
+        self.soc('<0x1041 0x10000>', '<0x1041 0x20>')
+        path = self.dir / 'devices/phone/board.dts'
+        plain = path.read_text()
+        path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <80>;\n\t\tscl = <83>;\n\t\taddresses = <0x34 0x35>;\n\t\tresets = <2 160>;\n\t\tsound-pins = <122 125 123 124>;\n\t\tsound-function = <1>;\n\t};\n};\n')
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.audio_stream = { 0x1001, 0x80 }, .audio_stream_alt = { 0x1041, 0x20 }', table)
+        self.assertIn('.speaker = { .sda = 80, .scl = 83, .address = { 0x34, 0x35 }, .interrupt = { -1, -1 }, .reset = { 2, 160 },\n\t\t\t'
+                      '.sound_pin = { 122, 125, 123, 124 }, .sound_function = 1, .tdm = 0 },', table)
+        # AW88261 and TFA9865 are mutually exclusive
+        self.board('"speaker-tfa9865"', '"speaker-aw88261", "speaker-tfa9865"')
+        self.assertIn('are drivers of different speaker amplifiers', self.problems())
 
     def test_the_cameras_are_described_one_table_a_sensor(self):
         path = self.dir / 'devices/phone/board.dts'

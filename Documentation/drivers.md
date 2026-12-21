@@ -117,9 +117,10 @@ side to see it by.
 | `bsd/dev/board/adsp.c` | The audio DSP: started, and spoken to. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); the DSP's own addresses are the 7-series' |
 | `bsd/dev/board/ssc.c`, `board/fastrpc.c` | Qualcomm's sensor hub (SSC) on the audio DSP, its registry served over FastRPC: the accelerometer, gyroscope, magnetometer, light and proximity sensor, steps and the pick-up gesture, for backboardd (`sys/board/motion.h`). | `adsp=1 sensors=1` | phone |
 | `bsd/dev/board/audio.c` | `/dev/hakios-audio`: what Darwin plays, to whichever sink is there. | — | any |
-| `bsd/dev/board/sound.c`, `board/guard.c` | What the DSP is told so the AW88261 speakers play; speaker protection. | `speaker-aw88261` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM interface and the DSP's stream are data (`speaker { }`, `smmu { }`) |
+| `bsd/dev/board/sound.c`, `board/guard.c` | What the DSP is told (APR or AudioReach GPR) so the speakers play; speaker protection. | `speaker-aw88261` or `speaker-tfa9865` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM/MI2S interface and the DSP's stream(s) are data (`speaker { }`, `smmu { }`) |
 | `bsd/dev/board/mic.c` | The microphones on a WCD938x codec, through the DSP. | `mic-wcd938x` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the LPASS blocks and the SoundWire pins (`lpass { }`) |
 | `bsd/dev/board/speaker.c` | Two Awinic AW88261 amplifiers on I2C. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
+| `bsd/dev/board/speaker_tfa9865.c` | Two NXP TFA9865 smart amplifiers on I2C, configured from `tfa98xx.cnt`. | `speaker-tfa9865` / `speaker_probe=` | part; the bus's pins, addresses, optional reset pins and the sound's four pins are data (`speaker { }`) |
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/haptic_qcom_hv.c` | Qualcomm PMIC high-voltage haptics (`HAP530_HV`, rev 5.x register map) over SPMI. | `haptic-qcom-hv` / `haptic=` | part; its SPMI peripherals, bus, voltages and LRA period are data (`spmi { }`, `haptic-hv { }`) |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
@@ -217,6 +218,7 @@ says what each test covers and what it leaves out.
 | `board/haptic.c` | `haptic_driver_test.c` | the SoC's pins with an I2C chip on them |
 | `board/imu.c` | `imu_driver_test.c` | the SoC's pins with an LSM6DSO on them, or a BMI160 |
 | `board/speaker.c` | `speaker_driver_test.c` | the pins with two amplifiers, a configuration file |
+| `board/speaker_tfa9865.c` | `speaker_tfa9865_test.c` | the pins with two TFA9865 amplifiers, reset pins and a `tfa98xx.cnt` container |
 | `board/guard.c` | `guard_test.c` | (none: tones in, samples out) |
 | `board/ufs.c` | `ufs_driver_test.c` | the loader on core 0: its page and buffer over a made-up disk, noting every write and whether the port may make it |
 | `board/ufshc.c` (its whitelist) | `ufs_whitelist_test.c` | (none: commands made up and never sent) |

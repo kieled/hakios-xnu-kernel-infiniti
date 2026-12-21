@@ -120,6 +120,8 @@ struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 #undef get
 #undef printf
 
+static struct hakios_board override_board;
+
 /* (the audio DSP's driver, the amplifiers', the guard's and Darwin's audio device: these scenarios reach none of them) */
 /* the audio DSP: answers as a scenario puts them (none put: "done"), and what it was asked */
 enum dsp_answer { DSP_RESULT, DSP_SILENT, DSP_OWN_ANSWER, DSP_ANOTHER_RESULT };
@@ -174,6 +176,66 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token __unused, uint32_
 	return false;
 }
 void hakios_adsp_apr_events(hakios_apr_events_t handler __unused) { }
+
+/* GPR transport stub: records sent commands and replies with BASIC_RSP or MAP_MEM_RSP */
+static struct {
+	uint32_t src_port, dst_port, opcode, length;
+	uint8_t payload[512];
+} gpr_heard[16];
+static unsigned gpr_asked;
+static hakios_gpr_events_t gpr_event_cb;
+
+bool
+hakios_adsp_gpr_ready(void)
+{
+	return true;
+}
+
+void
+hakios_adsp_gpr_events(hakios_gpr_events_t handler)
+{
+	gpr_event_cb = handler;
+}
+
+bool
+hakios_adsp_gpr(uint32_t src_port, uint32_t dst_port, uint32_t token, uint32_t opcode, const void *payload,
+    uint32_t length, uint32_t wait_ms, struct hakios_gpr_answer *answer)
+{
+	unsigned n = gpr_asked++ % 16;
+
+	gpr_heard[n].src_port = src_port;
+	gpr_heard[n].dst_port = dst_port;
+	gpr_heard[n].opcode = opcode;
+	gpr_heard[n].length = length;
+	if (payload != NULL && length > 0) {
+		memcpy(gpr_heard[n].payload, payload, length < sizeof(gpr_heard[n].payload) ? length : sizeof(gpr_heard[n].payload));
+	}
+	if (wait_ms == 0 || answer == NULL) {
+		return true;
+	}
+	memset(answer, 0, sizeof(*answer));
+	answer->token = token;
+	if (opcode == APM_CMD_SHARED_MEM_MAP_REGIONS) {
+		answer->opcode = APM_CMD_RSP_SHARED_MEM_MAP_REGIONS;
+		answer->length = 4;
+		answer->copied = 4;
+		answer->words[0] = 0x12345678u; /* mem_map_handle */
+	} else if (opcode == PRM_CMD_REQUEST_HW_RSC || opcode == PRM_CMD_RELEASE_HW_RSC) {
+		answer->opcode = opcode == PRM_CMD_REQUEST_HW_RSC ? PRM_CMD_RSP_REQUEST_HW_RSC : PRM_CMD_RSP_RELEASE_HW_RSC;
+		answer->length = 8;
+		answer->copied = 8;
+		answer->words[0] = (payload != NULL && length >= 24) ? ((const uint32_t *)payload)[5] : 0;
+		answer->words[1] = 0;
+	} else {
+		answer->opcode = GPR_BASIC_RSP_RESULT;
+		answer->length = 8;
+		answer->copied = 8;
+		answer->words[0] = opcode;
+		answer->words[1] = 0;
+	}
+	return true;
+}
+
 const uint8_t *hakios_adsp_fw_file(const char *name __unused, uint64_t *size __unused) { return NULL; }
 void hakios_adsp_fw_free(const uint8_t *data __unused, uint64_t size __unused) { }
 /*
@@ -184,6 +246,7 @@ static volatile bool start_held, in_guard, speakers_play;
 static volatile unsigned speaker_stops;
 static volatile uint32_t least_asked = UINT32_MAX;
 bool hakios_speaker_prepare(const uint8_t *acf __unused, uint64_t size __unused) { return false; }
+bool hakios_speaker_tfa9865_prepare(const uint8_t *cnt __unused, uint64_t size __unused) { return false; }
 bool
 hakios_speaker_start(void)
 {
@@ -192,6 +255,7 @@ hakios_speaker_start(void)
 	}
 	return speakers_play;
 }
+bool hakios_speaker_tfa9865_start(void) { return hakios_speaker_start(); }
 bool
 hakios_speaker_volume(uint32_t level_below, uint32_t step_ms __unused)
 {
@@ -200,10 +264,15 @@ hakios_speaker_volume(uint32_t level_below, uint32_t step_ms __unused)
 	}
 	return speakers_play;
 }
+bool hakios_speaker_tfa9865_volume(uint32_t level_below, uint32_t step_ms) { return hakios_speaker_volume(level_below, step_ms); }
 bool hakios_speaker_healthy(void) { return speakers_play; }
+bool hakios_speaker_tfa9865_healthy(void) { return speakers_play; }
 void hakios_speaker_stop(void) { speaker_stops++; }
+void hakios_speaker_tfa9865_stop(void) { speaker_stops++; }
 void hakios_speaker_quiesce(void) { }
+void hakios_speaker_tfa9865_quiesce(void) { }
 uint32_t hakios_speaker_monitor(bool tell __unused) { return 0; }
+uint32_t hakios_speaker_tfa9865_monitor(bool tell __unused) { return 0; }
 void hakios_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
 static volatile uint32_t guard_attenuation;
@@ -831,6 +900,118 @@ far_under_and_darwin_under_that(void)
 	pthread_join(thread, NULL);
 }
 
+static uint32_t
+get_le32_test(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void
+pins_preserve_egpio(void)
+{
+	start();
+	/* Pre-set EGPIO (bit 11) on all four sound pins as found from boot chain */
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned pin = hakios_board()->speaker.sound_pin[i];
+		pin_regs[(0x1000u * pin) / 4] = (1u << 11) | 0x3u;
+		pin_regs[(0x1000u * pin + 4) / 4] = 0u;
+	}
+	pins_on();
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned pin = hakios_board()->speaker.sound_pin[i];
+		uint32_t cfg = pin_regs[(0x1000u * pin) / 4];
+
+		CHECK((cfg & (1u << 11)) != 0, "pin %u kept EGPIO bit 11: %#x", pin, cfg);
+		CHECK(((cfg >> 2) & 0xfu) == hakios_board()->speaker.sound_function, "pin %u function set: %#x", pin, cfg);
+	}
+	pins_off();
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned pin = hakios_board()->speaker.sound_pin[i];
+		CHECK(pin_regs[(0x1000u * pin) / 4] == ((1u << 11) | 0x3u), "pin %u restored: %#x", pin,
+		    pin_regs[(0x1000u * pin) / 4]);
+	}
+}
+
+static void
+smmu_dual_stream(void)
+{
+	uintptr_t at = 0;
+	uint64_t dsp = 0;
+	uint32_t bytes = 0;
+
+	override_board = *hakios_board();
+	override_board.smmu.audio_stream[0] = 0x1001;
+	override_board.smmu.audio_stream[1] = 0x80;
+	override_board.smmu.audio_stream_alt[0] = 0x1041;
+	override_board.smmu.audio_stream_alt[1] = 0x20;
+	found = &override_board;
+	an_smmu();
+	CHECK(memory(&at, &dsp, &bytes), "dual-stream memory() succeeded: %s", log_text);
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == (1u << 31 | (0x80u << 16) | 0x1001u) && *smmu(SMMU_AT + SMMU_S2CR(2)) == 2,
+	    "primary SMR 2 -> CB 2: %#x %#x", *smmu(SMMU_AT + SMMU_SMR(2)), *smmu(SMMU_AT + SMMU_S2CR(2)));
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(3)) == (1u << 31 | (0x20u << 16) | 0x1041u) && *smmu(SMMU_AT + SMMU_S2CR(3)) == 2,
+	    "alt SMR 3 -> same CB 2: %#x %#x", *smmu(SMMU_AT + SMMU_SMR(3)), *smmu(SMMU_AT + SMMU_S2CR(3)));
+	hakios_audio_dsp_memory_put();
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == 0x0333 && *smmu(SMMU_AT + SMMU_S2CR(2)) == 0x0444 &&
+	    *smmu(SMMU_AT + SMMU_SMR(3)) == 0 && *smmu(SMMU_AT + SMMU_S2CR(3)) == 0,
+	    "both primary and alt SMRs restored: %#x %#x", *smmu(SMMU_AT + SMMU_SMR(2)), *smmu(SMMU_AT + SMMU_SMR(3)));
+}
+
+static void
+gpr_graph_and_stream(void)
+{
+	override_board = *hakios_board();
+	override_board.adsp.no_apr = true;
+	found = &override_board;
+	CHECK(use_gpr(), "no_apr board selects GPR");
+
+	CHECK(gpr_port_on(), "PRM core + MI2S clock on");
+	buffer_address = AUDIO_ADDRESSES | (1ull << 32);
+	CHECK(gpr_stream_on(), "APM map + graph open + cfg + prepare + start");
+	CHECK(map_handle == 0x12345678u, "map_handle captured: %#x", map_handle);
+
+	/* Find APM_CMD_GRAPH_OPEN in recorded GPR commands and verify exact container offsets/sizes */
+	unsigned open_idx = ~0u;
+	for (unsigned i = 0; i < gpr_asked && i < 16; i++) {
+		if (gpr_heard[i].opcode == APM_CMD_GRAPH_OPEN) {
+			open_idx = i;
+			break;
+		}
+	}
+	CHECK(open_idx < 16, "APM_CMD_GRAPH_OPEN was sent");
+	if (open_idx < 16) {
+		CHECK(gpr_heard[open_idx].length == 16u + 432u, "graph open length 448: %u", gpr_heard[open_idx].length);
+		const uint8_t *b = gpr_heard[open_idx].payload;
+		CHECK(get_le32_test(b + 12) == 432u, "apm_cmd_header payload_size == 432: %u", get_le32_test(b + 12));
+		const uint8_t *c = b + 16 + 64;
+		CHECK(get_le32_test(c + 4) == APM_PARAM_ID_CONTAINER_CONFIG && get_le32_test(c + 8) == 128u,
+		    "CONTAINER_CONFIG param_size == 128: %u", get_le32_test(c + 8));
+		CHECK(get_le32_test(c + 20) == AR_CONT_STREAM_ID && get_le32_test(c + 76) == 2u,
+		    "container 0 intact (id=%#x domain=%u)", get_le32_test(c + 20), get_le32_test(c + 76));
+		CHECK(get_le32_test(c + 80) == AR_CONT_DEV_ID && get_le32_test(c + 136) == 2u,
+		    "container 1 aligned at +80 (id=%#x domain=%u)", get_le32_test(c + 80), get_le32_test(c + 136));
+		const uint8_t *ml = b + 16 + 64 + 144;
+		CHECK(get_le32_test(ml + 4) == APM_PARAM_ID_MODULE_LIST, "MODULE_LIST at +144: %#x", get_le32_test(ml + 4));
+		const uint8_t *mp = ml + 72;
+		CHECK(get_le32_test(mp + 4) == APM_PARAM_ID_MODULE_PROP, "MODULE_PROP at +72: %#x", get_le32_test(mp + 4));
+		const uint8_t *mc = mp + 96;
+		CHECK(get_le32_test(mc + 4) == APM_PARAM_ID_MODULE_CONN, "MODULE_CONN at +96: %#x", get_le32_test(mc + 4));
+	}
+
+	CHECK(period_write(0), "data write V2 sent");
+	uint32_t done_payload[4] = { 0, 0, 0, 0 };
+	written_done = 0;
+	write_errors = 0;
+	returned = 0;
+	CHECK(gpr_events(AR_MOD_WR_SHMEM_IID, GPR_HOST_DATA_PORT, AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2,
+	    WRITE_TOKEN | 0u, done_payload, sizeof(done_payload)), "GPR buffer done event accepted");
+	CHECK(written_done == 1 && write_errors == 0 && (returned & 1u) != 0, "GPR buffer done counted");
+
+	gpr_stream_off();
+	gpr_port_off();
+	CHECK(!gpr_graph_started && !gpr_graph_open && !mapped && !prm_core_on && !prm_clk_on, "clean teardown");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -849,6 +1030,9 @@ main(int argc, char **argv)
 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
 		{ "a_write_as_the_watcher_looks", a_write_as_the_watcher_looks, 1 },
 		{ "far_under_and_darwin_under_that", far_under_and_darwin_under_that, 1 },
+		{ "pins_preserve_egpio", pins_preserve_egpio, 1 },
+		{ "smmu_dual_stream", smmu_dual_stream, 1 },
+		{ "gpr_graph_and_stream", gpr_graph_and_stream, 1 },
 	};
 	char name[64];
 	const char *colon;

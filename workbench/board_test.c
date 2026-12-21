@@ -240,18 +240,19 @@ table(void)
 		CHECK(!(b->features & (HAKIOS_HAS_TORCH_PM8350C | HAKIOS_HAS_CAMERA_SM7325)) || (b->spmi.core != 0 &&
 		    b->spmi.channels != 0), "%s: a driver that writes to a PMIC without the arbiter's channels", b->name);
 		CHECK(!(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_SPEAKER_AW88261 |
-		    HAKIOS_HAS_HAPTIC_AW86927 | HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_MIC_WCD938X | HAKIOS_HAS_WIFI_WCN6750 |
-		    HAKIOS_HAS_IMU_LSM6DSO | HAKIOS_HAS_IMU_BMI160 | HAKIOS_HAS_TOUCH_FT5X06)) || b->pins.tlmm != 0,
+		    HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_HAPTIC_AW86927 | HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_MIC_WCD938X |
+		    HAKIOS_HAS_WIFI_WCN6750 | HAKIOS_HAS_IMU_LSM6DSO | HAKIOS_HAS_IMU_BMI160 | HAKIOS_HAS_TOUCH_FT5X06)) || b->pins.tlmm != 0,
 		    "%s: a driver that drives the SoC's pins without pins { }", b->name);
 		CHECK(!(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_SPEAKER_AW88261 |
-		    HAKIOS_HAS_CAMERA_SM7325)) || b->clocks.gcc != 0, "%s: a driver that switches a bus's clocks on without clocks { }",
-		    b->name);
+		    HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_CAMERA_SM7325)) || b->clocks.gcc != 0,
+		    "%s: a driver that switches a bus's clocks on without clocks { }", b->name);
 		CHECK(!(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_SPEAKER_AW88261 |
-		    HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_ADSP | HAKIOS_HAS_WIFI_WCN6750)) || (b->rpmh.cmd_db != 0 &&
+		    HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_ADSP | HAKIOS_HAS_WIFI_WCN6750)) || (b->rpmh.cmd_db != 0 &&
 		    b->rpmh.cmd_db_size != 0 && b->rpmh.rsc != 0 && b->rpmh.tcs_offset != 0),
 		    "%s: a driver that asks RPMh for a supply without rpmh { }", b->name);
-		CHECK(!(b->features & (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_WIFI_WCN6750)) ||
-		    b->smmu.apps != 0, "%s: a driver that gives a device its addresses without smmu { }", b->name);
+		CHECK(!(b->features & (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_CAMERA_SM7325 |
+		    HAKIOS_HAS_WIFI_WCN6750)) || b->smmu.apps != 0,
+		    "%s: a driver that gives a device its addresses without smmu { }", b->name);
 		CHECK(!(b->features & (HAKIOS_HAS_ADSP | HAKIOS_HAS_WIFI_WCN6750)) || (b->ipc.aoss != 0 && b->ipc.ipcc != 0 &&
 		    b->ipc.smem != 0 && b->ipc.smem_size != 0 && b->ipc.smem_lock != 0),
 		    "%s: a driver that talks to another processor without ipc { }", b->name);
@@ -288,9 +289,12 @@ table(void)
 		    "voltage go together", b->name);
 		CHECK(b->storage.blocks == 0 || (b->storage.first_lba != 0 && b->storage.write_first != 0 &&
 		    b->storage.write_first < b->storage.blocks), "%s: a partition to write into that begins at 0, or from a block outside it", b->name);
-		CHECK(!(b->features & HAKIOS_HAS_SPEAKER_AW88261) || (b->speaker.sda != b->speaker.scl &&
+		CHECK(!(b->features & (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_SPEAKER_TFA9865)) || (b->speaker.sda != b->speaker.scl &&
 		    b->speaker.address[0] != 0 && b->speaker.address[1] != 0 && b->speaker.address[0] != b->speaker.address[1]),
 		    "%s: the speaker amplifiers' driver without their bus and addresses", b->name);
+		CHECK((b->features & (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_SPEAKER_TFA9865)) !=
+		    (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_SPEAKER_TFA9865),
+		    "%s: two speaker amplifier chips for the one speaker { }", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_TORCH_PM8350C) || (b->torch.flash != 0 && b->torch.temp_alarm != 0),
 		    "%s: the flashlight's driver without its peripherals", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_DDR_RPMH) || (b->rpmh.cmd_db != 0 && b->rpmh.cmd_db_size != 0 && b->rpmh.rsc != 0 &&

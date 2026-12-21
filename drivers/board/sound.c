@@ -170,6 +170,8 @@ static struct block tlmm = { "pin controller", 0, 0x100000 };   /* where: the So
 #define GPIO_IO(n)              (0x1000u * (n) + 4)     /* bit 0 in, bit 1 out */
 #define CFG_8MA                 (3u << 6)
 #define CFG_OUTPUT              (1u << 9)
+#define CFG_EGPIO_PRESENT       (1u << 11)
+#define CFG_EGPIO_ENABLE        (1u << 12)
 
 /*
  * The sound's four pins. Which pins of the SoC they are, and which of a pin's functions is the sound's,
@@ -204,8 +206,13 @@ pins_on(void)
 	}
 	pins_taken = true;
 	for (unsigned i = 0; i < TDM_PINS; i++) {
+		uint32_t cfg = tdm_pins[i].cfg | (uint32_t)hakios_board()->speaker.sound_function << 2;
+
+		if (found_cfg[i] & CFG_EGPIO_PRESENT) {
+			cfg |= CFG_EGPIO_PRESENT | CFG_EGPIO_ENABLE;
+		}
 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)hakios_board()->speaker.sound_function << 2);
+		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), cfg);
 	}
 }
 
@@ -250,6 +257,61 @@ tdm_clock_runs(void)
 	pin_activity(tdm_pins[0].pin, tdm_pins[0].name, &changes, &ones);
 	pin_activity(tdm_pins[1].pin, tdm_pins[1].name, &sync_changes, &sync_ones);
 	return changes > 100 && sync_changes > 4;
+}
+
+/* ---- speaker amplifier dispatch (AW88261 or TFA9865) ------------------------------------------------- */
+
+static bool
+speaker_is_tfa9865(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9865);
+}
+
+static bool
+speaker_prepare(const uint8_t *fw, uint64_t size)
+{
+	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_prepare(fw, size) : hakios_speaker_prepare(fw, size);
+}
+
+static bool
+speaker_start(void)
+{
+	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_start() : hakios_speaker_start();
+}
+
+static bool
+speaker_volume(uint32_t level_below, uint32_t step_ms)
+{
+	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_volume(level_below, step_ms) :
+	    hakios_speaker_volume(level_below, step_ms);
+}
+
+static bool
+speaker_healthy(void)
+{
+	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_healthy() : hakios_speaker_healthy();
+}
+
+static void
+speaker_stop(void)
+{
+	if (speaker_is_tfa9865()) {
+		hakios_speaker_tfa9865_stop();
+	} else {
+		hakios_speaker_stop();
+	}
+}
+
+static uint32_t
+speaker_monitor(bool tell)
+{
+	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_monitor(tell) : hakios_speaker_monitor(tell);
+}
+
+static bool
+use_gpr(void)
+{
+	return hakios_board() != NULL && hakios_board()->adsp.no_apr;
 }
 
 /* ---- APR ------------------------------------------------------------------------------------------- */
@@ -480,6 +542,8 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 
 #define AUDIO_STREAM            (hakios_board()->smmu.audio_stream[0])     /* the SoC file's smmu { } */
 #define AUDIO_STREAM_MASK       (hakios_board()->smmu.audio_stream[1])
+#define AUDIO_STREAM_ALT        (hakios_board()->smmu.audio_stream_alt[0])
+#define AUDIO_STREAM_ALT_MASK   (hakios_board()->smmu.audio_stream_alt[1])
 #define AUDIO_ADDRESSES         0x10000000ull   /* dt: qcom,iommu-dma-addr-pool of qcom,msm-audio-ion */
 #define AUDIO_STREAM_BITS       ((uint64_t)(AUDIO_STREAM & 0xf) << 32)    /* the stream's low bits, where the DSP takes them from */
 
@@ -491,8 +555,9 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES)
 
 static struct {
-	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
-	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+	bool found, on, passed, has_alt; /* passed: the boot chain lets the stream(s) through untranslated */
+	uint32_t page, pages, match, match_alt, context;
+	uint32_t old_smr, old_s2cr, old_smr_alt, old_s2cr_alt, old_sctlr;
 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
 } space;
 static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
@@ -502,6 +567,8 @@ static bool
 space_find(void)
 {
 	bool used[256] = { false };
+	bool has_alt = AUDIO_STREAM_ALT != 0;
+	bool primary_passed = false, alt_passed = false;
 	uint32_t scr0 = get(&apps_smmu, "scr0", SMMU_SCR0), idr0 = get(&apps_smmu, "idr0", SMMU_IDR0);
 	uint32_t idr1 = get(&apps_smmu, "idr1", SMMU_IDR1), matches = idr0 & 0xff, contexts = idr1 & 0xff;
 
@@ -517,31 +584,54 @@ space_find(void)
 		return false;
 	}
 	space.match = ~0u;
+	space.match_alt = ~0u;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ AUDIO_STREAM) & ~mask) == 0) {
+			if (((stream ^ AUDIO_STREAM) & ~(mask | AUDIO_STREAM_MASK)) == 0) {
 				say("sound: match register %u covers the audio stream already: stream %#x mask %#x, s2cr %#x\n", n,
 				    stream, mask, s2cr);
 				if ((s2cr >> 16 & 3) == 1) {
-					space.passed = true;
-					return true;
+					primary_passed = true;
+				} else {
+					say("sound: ... and does not let it through untranslated: it is somebody's, and is left alone\n");
+					return false;
 				}
-				say("sound: ... and does not let it through untranslated: it is somebody's, and is left alone\n");
-				return false;
+			}
+			if (has_alt && ((stream ^ AUDIO_STREAM_ALT) & ~(mask | AUDIO_STREAM_ALT_MASK)) == 0) {
+				say("sound: match register %u covers the alt audio stream already: stream %#x mask %#x, s2cr %#x\n", n,
+				    stream, mask, s2cr);
+				if ((s2cr >> 16 & 3) == 1) {
+					alt_passed = true;
+				} else {
+					say("sound: ... and does not let it through untranslated: it is somebody's, and is left alone\n");
+					return false;
+				}
 			}
 		} else if (space.match == ~0u) {
 			space.match = n;
 			space.old_smr = smr;
 			space.old_s2cr = s2cr;
+		} else if (has_alt && space.match_alt == ~0u) {
+			space.match_alt = n;
+			space.old_smr_alt = smr;
+			space.old_s2cr_alt = s2cr;
 		}
+	}
+	if (primary_passed && (!has_alt || alt_passed)) {
+		space.passed = true;
+		return true;
+	}
+	if (primary_passed || alt_passed) {
+		say("sound: only one of the audio streams is passed through untranslated: left alone\n");
+		return false;
 	}
 	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
 	}
-	if (space.match == ~0u || space.context >= contexts) {
+	if (space.match == ~0u || (has_alt && space.match_alt == ~0u) || space.context >= contexts) {
 		say("sound: the SMMU has no match register or no context left\n");
 		return false;
 	}
@@ -555,14 +645,21 @@ space_find(void)
 		apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
 		apps_smmu_context.base = 0;
 	}
-	say("sound: the boot chain has set nothing up for stream %#x; free: match register %u (smr %#x, s2cr %#x) and context %u, at "
-	    "%#x\n", AUDIO_STREAM, space.match, space.old_smr, space.old_s2cr, space.context, apps_smmu_context.phys);
+	if (has_alt) {
+		say("sound: the boot chain has set nothing up for streams %#x/%#x and %#x/%#x; free: match registers %u and %u and "
+		    "context %u, at %#x\n", AUDIO_STREAM, AUDIO_STREAM_MASK, AUDIO_STREAM_ALT, AUDIO_STREAM_ALT_MASK, space.match,
+		    space.match_alt, space.context, apps_smmu_context.phys);
+	} else {
+		say("sound: the boot chain has set nothing up for stream %#x; free: match register %u (smr %#x, s2cr %#x) and context %u, at "
+		    "%#x\n", AUDIO_STREAM, space.match, space.old_smr, space.old_s2cr, space.context, apps_smmu_context.phys);
+	}
 	space.old_sctlr = get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR);
 	if (space.old_sctlr & 1) {
 		say("sound: CONTEXT %u IS SWITCHED ON although no stream is sent through it: it is somebody's, and is left alone\n",
 		    space.context);
 		return false;
 	}
+	space.has_alt = has_alt;
 	space.found = true;
 	return true;
 }
@@ -651,6 +748,19 @@ space_on(void)
 		space_off();            /* (nobody uses it now: what was written is put back, not left behind) */
 		return false;
 	}
+	if (space.has_alt) {
+		uint32_t smr2 = SMMU_SMR(space.match_alt), s2cr2 = SMMU_S2CR(space.match_alt);
+		uint32_t sees2 = 1u << 31 | (uint32_t)AUDIO_STREAM_ALT_MASK << 16 | AUDIO_STREAM_ALT;
+
+		put(&apps_smmu, "s2cr (alt)", s2cr2, space.context);
+		put(&apps_smmu, "smr (alt)", smr2, sees2);
+		if (get(&apps_smmu, "smr (alt)", smr2) != sees2 || (get(&apps_smmu, "s2cr (alt)", s2cr2) & 0x300ff) != space.context) {
+			say("sound: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: alt stream %#x is not going through context %u\n",
+			    AUDIO_STREAM_ALT, space.context);
+			space_off();
+			return false;
+		}
+	}
 	say("sound: THE AUDIO STREAM GOES THROUGH CONTEXT %u of the SMMU, with our page tables\n", space.context);
 	return true;
 }
@@ -665,6 +775,10 @@ space_off(void)
 	say("sound: the audio stream and context %u of the SMMU are put back as they were found\n", space.context);
 	put(&apps_smmu, "smr", SMMU_SMR(space.match), space.old_smr);
 	put(&apps_smmu, "s2cr", SMMU_S2CR(space.match), space.old_s2cr);
+	if (space.has_alt) {
+		put(&apps_smmu, "smr (alt)", SMMU_SMR(space.match_alt), space.old_smr_alt);
+		put(&apps_smmu, "s2cr (alt)", SMMU_S2CR(space.match_alt), space.old_s2cr_alt);
+	}
 	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, space.old_sctlr);
 	get(&apps_smmu, "smr", SMMU_SMR(space.match));
 	space.on = false;
@@ -674,6 +788,7 @@ space_off(void)
 	 * not write its stream over somebody's.
 	 */
 	space.found = false;
+	space.has_alt = false;
 }
 
 /*
@@ -903,6 +1018,520 @@ stream_off(void)
 	}
 }
 
+/* ---- AudioReach / GPR: PRM clocks + APM graph (SM8450+ when adsp { no-apr; }) ------------------------- */
+
+#define GPR_APM_MODULE_IID                      0x00000001u
+#define GPR_PRM_MODULE_IID                      0x00000002u
+#define GPR_HOST_APM_PORT                       0x00002001u
+#define GPR_HOST_PRM_PORT                       0x00002002u
+#define GPR_HOST_DATA_PORT                      0x00002003u
+#define GPR_WAIT_MS                             2000u
+
+#define GPR_BASIC_RSP_RESULT                    0x02001005u
+#define PRM_CMD_REQUEST_HW_RSC                  0x0100100fu
+#define PRM_CMD_RELEASE_HW_RSC                  0x01001010u
+#define PRM_CMD_RSP_REQUEST_HW_RSC              0x02001002u
+#define PRM_CMD_RSP_RELEASE_HW_RSC              0x02001003u
+#define PRM_PARAM_ID_RSC_AUDIO_HW_CLK           0x0800102cu
+#define PRM_PARAM_ID_RSC_HW_CORE                0x08001032u
+#define PRM_HW_CORE_ID_LPASS                    1u
+#define PRM_CLK_ATTR_COUPLE_NO                  1u
+
+#define APM_CMD_GRAPH_OPEN                      0x01001000u
+#define APM_CMD_GRAPH_PREPARE                   0x01001001u
+#define APM_CMD_GRAPH_START                     0x01001002u
+#define APM_CMD_GRAPH_STOP                      0x01001003u
+#define APM_CMD_GRAPH_CLOSE                     0x01001004u
+#define APM_CMD_SET_CFG                         0x01001006u
+#define APM_CMD_SHARED_MEM_MAP_REGIONS          0x0100100cu
+#define APM_CMD_SHARED_MEM_UNMAP_REGIONS        0x0100100du
+#define APM_CMD_RSP_SHARED_MEM_MAP_REGIONS      0x02001001u
+
+#define APM_PARAM_ID_CONTAINER_CONFIG           0x08001000u
+#define APM_PARAM_ID_SUB_GRAPH_CONFIG           0x08001001u
+#define APM_PARAM_ID_MODULE_LIST                0x08001002u
+#define APM_PARAM_ID_MODULE_PROP                0x08001003u
+#define APM_PARAM_ID_MODULE_CONN                0x08001004u
+#define APM_PARAM_ID_SUB_GRAPH_LIST             0x08001005u
+#define APM_PARAM_ID_PCM_OUTPUT_FORMAT_CFG      0x08001008u
+#define APM_PARAM_ID_MEDIA_FORMAT               0x0800100cu
+#define APM_SG_PROP_ID_PERF_MODE                0x0800100eu
+#define APM_SG_PROP_ID_DIRECTION                0x0800100fu
+#define APM_SG_PROP_ID_SCENARIO_ID              0x08001010u
+#define APM_CONT_PROP_ID_CAPABILITY_LIST        0x08001011u
+#define APM_CONT_PROP_ID_GRAPH_POS              0x08001012u
+#define APM_CONT_PROP_ID_STACK_SIZE             0x08001013u
+#define APM_CONT_PROP_ID_PROC_DOMAIN            0x08001014u
+#define APM_MOD_PROP_ID_PORT_INFO               0x08001015u
+#define APM_PARAM_ID_HW_EP_MF_CFG               0x08001017u
+#define APM_PARAM_ID_HW_EP_FRAME_SIZE_FACTOR    0x08001018u
+#define APM_PARAM_ID_I2S_INTF_CFG               0x08001019u
+
+#define AR_MODULE_ID_WR_SHARED_MEM_EP           0x07001000u
+#define AR_MODULE_ID_PCM_CNV                    0x07001003u
+#define AR_MODULE_ID_I2S_SINK                   0x0700100au
+#define AR_DATA_CMD_WR_SHMEM_BUFFER_V2          0x0400100au
+#define AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2     0x05001004u
+
+#define AR_SG_ID                                0x4001u
+#define AR_CONT_STREAM_ID                       0x5001u
+#define AR_CONT_DEV_ID                          0x5002u
+#define AR_MOD_WR_SHMEM_IID                     0x6001u
+#define AR_MOD_PCM_CNV_IID                      0x6002u
+#define AR_MOD_I2S_SINK_IID                     0x6003u
+#define AR_PORT_OUT                             1u
+#define AR_PORT_IN                              2u
+#define AR_DATA_FMT_FIXED_POINT                 1u
+#define AR_MEDIA_FMT_PCM                        0x09001000u
+
+static bool prm_core_on, prm_clk_on, gpr_graph_open, gpr_graph_started;
+
+static uint32_t
+prm_mi2s_ibit_clock(uint32_t intf)
+{
+	static const uint32_t clocks[5] = { 0x100u, 0x102u, 0x104u, 0x106u, 0x10bu };
+
+	return intf < 5u ? clocks[intf] : clocks[0];
+}
+
+static bool
+gpr_command(const char *what, uint32_t src_port, uint32_t dst_port, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t wanted, uint32_t min_bytes, struct hakios_gpr_answer *answer)
+{
+	struct hakios_gpr_answer local;
+
+	if (answer == NULL) {
+		answer = &local;
+	}
+	snprintf(last_write, sizeof(last_write), "sent GPR %s (opcode %#x)", what, opcode);
+	if (!hakios_adsp_gpr_ready()) {
+		say("sound: %s: AudioReach GPR channel is not ready\n", what);
+		return false;
+	}
+	if (!hakios_adsp_gpr(src_port, dst_port, 0, opcode, payload, length, GPR_WAIT_MS, answer)) {
+		say("sound: %s (GPR opcode %#x to port %#x): NO ANSWER\n", what, opcode, dst_port);
+		return false;
+	}
+	if (answer->opcode == GPR_BASIC_RSP_RESULT && answer->copied >= 8u && answer->words[0] == opcode) {
+		say("sound: %s: %s%s\n", what, answer->words[1] == 0 ? "done" : "REFUSED: ", answer->words[1] == 0 ? "" :
+		    hakios_apr_status_name(answer->words[1]));
+		return answer->words[1] == 0 && wanted == 0;
+	}
+	if (wanted != 0 && answer->opcode == wanted && answer->copied >= min_bytes) {
+		return true;
+	}
+	say("sound: %s: unexpected GPR answer: opcode %#x, %u bytes (%u copied): %#x %#x\n", what, answer->opcode,
+	    answer->length, answer->copied, answer->words[0], answer->words[1]);
+	return false;
+}
+
+static bool
+prm_resource(const char *what, bool request, uint32_t param_id, const void *body, uint32_t body_len)
+{
+	uint8_t packet[16 + 16 + 32];
+	uint32_t *w = (uint32_t *)packet;
+	uint32_t opcode = request ? PRM_CMD_REQUEST_HW_RSC : PRM_CMD_RELEASE_HW_RSC;
+	uint32_t rsp = request ? PRM_CMD_RSP_REQUEST_HW_RSC : PRM_CMD_RSP_RELEASE_HW_RSC;
+	struct hakios_gpr_answer answer;
+
+	if (body_len > 32u) {
+		return false;
+	}
+	bzero(packet, sizeof(packet));
+	/* apm_cmd_header (16 bytes) */
+	w[3] = 16u + body_len;
+	/* apm_module_param_data (16 bytes) */
+	w[4] = GPR_PRM_MODULE_IID;
+	w[5] = param_id;
+	w[6] = body_len;
+	memcpy(packet + 32, body, body_len);
+	if (!gpr_command(what, GPR_HOST_PRM_PORT, GPR_PRM_MODULE_IID, opcode, packet, 32u + body_len, rsp, 8u, &answer)) {
+		return false;
+	}
+	if (answer.words[0] != param_id || answer.words[1] != 0) {
+		say("sound: %s: PRM REFUSED (param %#x, status %#x: %s)\n", what, answer.words[0], answer.words[1],
+		    hakios_apr_status_name(answer.words[1]));
+		return false;
+	}
+	say("sound: %s: done\n", what);
+	return true;
+}
+
+static bool
+gpr_port_on(void)
+{
+	uint32_t core_id = PRM_HW_CORE_ID_LPASS;
+	uint32_t clk_id = prm_mi2s_ibit_clock(TDM);
+	struct {
+		uint32_t num_clk_id;
+		uint32_t clk_id;
+		uint32_t clk_freq;
+		uint32_t clk_attri;
+		uint32_t clk_root;
+	} __attribute__((packed)) clk_req = { 1u, clk_id, RATE * SLOT_BITS * SLOTS, PRM_CLK_ATTR_COUPLE_NO, 0u };
+
+	say("sound: AudioReach MI2S interface %u (speaker { } tdm): PRM clock %#x at %u Hz\n", TDM, clk_id, clk_req.clk_freq);
+	announce("the DSP is asked for the LPASS HW core vote and MI2S bit clock (PRM)");
+	prm_core_on = prm_resource("LPASS HW core vote, on", true, PRM_PARAM_ID_RSC_HW_CORE, &core_id, sizeof(core_id));
+	if (!prm_core_on) {
+		return false;
+	}
+	prm_clk_on = prm_resource("MI2S bit clock at 3.072 MHz, on", true, PRM_PARAM_ID_RSC_AUDIO_HW_CLK, &clk_req,
+	    sizeof(clk_req));
+	return prm_clk_on;
+}
+
+static void
+gpr_port_off(void)
+{
+	if (prm_clk_on) {
+		uint32_t clk_rel[2] = { 1u, prm_mi2s_ibit_clock(TDM) };
+
+		prm_resource("MI2S bit clock, off", false, PRM_PARAM_ID_RSC_AUDIO_HW_CLK, clk_rel, sizeof(clk_rel));
+		prm_clk_on = false;
+	}
+	if (prm_core_on) {
+		uint32_t core_id = PRM_HW_CORE_ID_LPASS;
+
+		prm_resource("LPASS HW core vote, off", false, PRM_PARAM_ID_RSC_HW_CORE, &core_id, sizeof(core_id));
+		prm_core_on = false;
+	}
+}
+
+static bool
+gpr_sg_cmd(const char *what, uint32_t opcode)
+{
+	uint32_t pkt[10] = {
+		0u, 0u, 0u, 24u,                                /* apm_cmd_header */
+		GPR_APM_MODULE_IID, APM_PARAM_ID_SUB_GRAPH_LIST, 8u, 0u,
+		1u, AR_SG_ID,
+	};
+
+	return gpr_command(what, GPR_HOST_APM_PORT, GPR_APM_MODULE_IID, opcode, pkt, sizeof(pkt), 0, 0, NULL);
+}
+
+static void
+put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+static void
+put_le16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+}
+
+static bool
+gpr_graph_open_send(void)
+{
+	/*
+	 * 5 APM parameter blocks, each 8-byte aligned (64 + 144 + 72 + 96 + 56 = 432 bytes) behind
+	 * the 16-byte apm_cmd_header = 448 bytes total.
+	 */
+	uint8_t buf[16 + 432];
+	uint8_t *p;
+
+	bzero(buf, sizeof(buf));
+	put_le32(buf + 12, 432u);
+
+	/* 1. SUB_GRAPH_CONFIG (64 bytes, param_size = 48) */
+	p = buf + 16;
+	put_le32(p + 0, GPR_APM_MODULE_IID);
+	put_le32(p + 4, APM_PARAM_ID_SUB_GRAPH_CONFIG);
+	put_le32(p + 8, 48u);
+	put_le32(p + 16, 1u);                           /* num_sub_graphs */
+	put_le32(p + 20, AR_SG_ID);
+	put_le32(p + 24, 3u);                           /* num_sub_graph_prop */
+	put_le32(p + 28, APM_SG_PROP_ID_PERF_MODE);
+	put_le32(p + 32, 4u);
+	put_le32(p + 36, 1u);                           /* LOW_POWER */
+	put_le32(p + 40, APM_SG_PROP_ID_DIRECTION);
+	put_le32(p + 44, 4u);
+	put_le32(p + 48, 2u);                           /* RX */
+	put_le32(p + 52, APM_SG_PROP_ID_SCENARIO_ID);
+	put_le32(p + 56, 4u);
+	put_le32(p + 60, 1u);                           /* AUDIO_PLAYBACK */
+
+	/* 2. CONTAINER_CONFIG (144 bytes, param_size = 128; 20B hdr + 2 containers x 60 bytes + 4 pad) */
+	p = buf + 16 + 64;
+	put_le32(p + 0, GPR_APM_MODULE_IID);
+	put_le32(p + 4, APM_PARAM_ID_CONTAINER_CONFIG);
+	put_le32(p + 8, 128u);
+	put_le32(p + 16, 2u);                           /* num_containers */
+	/* Container 0: stream (PP, POS_STREAM=1, stack 4096, ADSP=2) */
+	put_le32(p + 20, AR_CONT_STREAM_ID);
+	put_le32(p + 24, 4u);
+	put_le32(p + 28, APM_CONT_PROP_ID_CAPABILITY_LIST);
+	put_le32(p + 32, 8u);
+	put_le32(p + 36, 1u);
+	put_le32(p + 40, 1u);                           /* CAP_ID_PP */
+	put_le32(p + 44, APM_CONT_PROP_ID_GRAPH_POS);
+	put_le32(p + 48, 4u);
+	put_le32(p + 52, 1u);                           /* GRAPH_POS_STREAM */
+	put_le32(p + 56, APM_CONT_PROP_ID_STACK_SIZE);
+	put_le32(p + 60, 4u);
+	put_le32(p + 64, 4096u);
+	put_le32(p + 68, APM_CONT_PROP_ID_PROC_DOMAIN);
+	put_le32(p + 72, 4u);
+	put_le32(p + 76, 2u);                           /* PROC_DOMAIN_ADSP */
+	/* Container 1: device endpoint (EP, POS_GLOBAL_DEV=4, stack 2048, ADSP=2) */
+	put_le32(p + 80, AR_CONT_DEV_ID);
+	put_le32(p + 84, 4u);
+	put_le32(p + 88, APM_CONT_PROP_ID_CAPABILITY_LIST);
+	put_le32(p + 92, 8u);
+	put_le32(p + 96, 1u);
+	put_le32(p + 100, 3u);                          /* CAP_ID_EP */
+	put_le32(p + 104, APM_CONT_PROP_ID_GRAPH_POS);
+	put_le32(p + 108, 4u);
+	put_le32(p + 112, 4u);                          /* GRAPH_POS_GLOBAL_DEV */
+	put_le32(p + 116, APM_CONT_PROP_ID_STACK_SIZE);
+	put_le32(p + 120, 4u);
+	put_le32(p + 124, 2048u);
+	put_le32(p + 128, APM_CONT_PROP_ID_PROC_DOMAIN);
+	put_le32(p + 132, 4u);
+	put_le32(p + 136, 2u);                          /* PROC_DOMAIN_ADSP */
+
+	/* 3. MODULE_LIST (72 bytes, param_size = 56; 20 + 28 + 20 = 68 + 4 pad) */
+	p = buf + 16 + 64 + 144;
+	put_le32(p + 0, GPR_APM_MODULE_IID);
+	put_le32(p + 4, APM_PARAM_ID_MODULE_LIST);
+	put_le32(p + 8, 56u);
+	put_le32(p + 16, 2u);                           /* num_modules_list */
+	/* list 0: container AR_CONT_STREAM_ID, 2 modules (WR_SHMEM, PCM_CNV) */
+	put_le32(p + 20, AR_SG_ID);
+	put_le32(p + 24, AR_CONT_STREAM_ID);
+	put_le32(p + 28, 2u);
+	put_le32(p + 32, AR_MODULE_ID_WR_SHARED_MEM_EP);
+	put_le32(p + 36, AR_MOD_WR_SHMEM_IID);
+	put_le32(p + 40, AR_MODULE_ID_PCM_CNV);
+	put_le32(p + 44, AR_MOD_PCM_CNV_IID);
+	/* list 1: container AR_CONT_DEV_ID, 1 module (I2S_SINK) */
+	put_le32(p + 48, AR_SG_ID);
+	put_le32(p + 52, AR_CONT_DEV_ID);
+	put_le32(p + 56, 1u);
+	put_le32(p + 60, AR_MODULE_ID_I2S_SINK);
+	put_le32(p + 64, AR_MOD_I2S_SINK_IID);
+
+	/* 4. MODULE_PROP (96 bytes, param_size = 80; 20 + 3 x 24 = 92 + 4 pad) */
+	p = buf + 16 + 64 + 144 + 72;
+	put_le32(p + 0, GPR_APM_MODULE_IID);
+	put_le32(p + 4, APM_PARAM_ID_MODULE_PROP);
+	put_le32(p + 8, 80u);
+	put_le32(p + 16, 3u);                           /* num_modules_prop_cfg */
+	/* WR_SHMEM: max_ip=0, max_op=1 */
+	put_le32(p + 20, AR_MOD_WR_SHMEM_IID);
+	put_le32(p + 24, 1u);
+	put_le32(p + 28, APM_MOD_PROP_ID_PORT_INFO);
+	put_le32(p + 32, 8u);
+	put_le32(p + 36, 0u);
+	put_le32(p + 40, 1u);
+	/* PCM_CNV: max_ip=1, max_op=1 */
+	put_le32(p + 44, AR_MOD_PCM_CNV_IID);
+	put_le32(p + 48, 1u);
+	put_le32(p + 52, APM_MOD_PROP_ID_PORT_INFO);
+	put_le32(p + 56, 8u);
+	put_le32(p + 60, 1u);
+	put_le32(p + 64, 1u);
+	/* I2S_SINK: max_ip=1, max_op=0 */
+	put_le32(p + 68, AR_MOD_I2S_SINK_IID);
+	put_le32(p + 72, 1u);
+	put_le32(p + 76, APM_MOD_PROP_ID_PORT_INFO);
+	put_le32(p + 80, 8u);
+	put_le32(p + 84, 1u);
+	put_le32(p + 88, 0u);
+
+	/* 5. MODULE_CONN (56 bytes, param_size = 40; 20 + 2 x 16 = 52 + 4 pad) */
+	p = buf + 16 + 64 + 144 + 72 + 96;
+	put_le32(p + 0, GPR_APM_MODULE_IID);
+	put_le32(p + 4, APM_PARAM_ID_MODULE_CONN);
+	put_le32(p + 8, 40u);
+	put_le32(p + 16, 2u);                           /* num_connections */
+	/* WR_SHMEM(out=1) -> PCM_CNV(in=2) */
+	put_le32(p + 20, AR_MOD_WR_SHMEM_IID);
+	put_le32(p + 24, AR_PORT_OUT);
+	put_le32(p + 28, AR_MOD_PCM_CNV_IID);
+	put_le32(p + 32, AR_PORT_IN);
+	/* PCM_CNV(out=1) -> I2S_SINK(in=2) */
+	put_le32(p + 36, AR_MOD_PCM_CNV_IID);
+	put_le32(p + 40, AR_PORT_OUT);
+	put_le32(p + 44, AR_MOD_I2S_SINK_IID);
+	put_le32(p + 48, AR_PORT_IN);
+
+	return gpr_command("AudioReach graph opened (WR_SHMEM -> PCM_CNV -> I2S_SINK)", GPR_HOST_APM_PORT,
+	    GPR_APM_MODULE_IID, APM_CMD_GRAPH_OPEN, buf, sizeof(buf), 0, 0, NULL);
+}
+
+static bool
+gpr_configure_modules(void)
+{
+	/* 1. I2S_SINK: I2S_INTF_CFG (32B) + HW_EP_MF_CFG (32B) + FRAME_SIZE_FACTOR (24B) = 88B + 16B hdr */
+	uint8_t i2s_pkt[16 + 88];
+	/* 2. PCM_CNV: PCM_OUTPUT_FORMAT_CFG (48B) + 16B hdr */
+	uint8_t pcm_pkt[16 + 48];
+	/* 3. WR_SHARED_MEM_EP: PARAM_ID_MEDIA_FORMAT (48B) + 16B hdr, sent to AR_MOD_WR_SHMEM_IID */
+	uint8_t shm_pkt[16 + 48];
+	uint8_t *p;
+
+	bzero(i2s_pkt, sizeof(i2s_pkt));
+	put_le32(i2s_pkt + 12, 88u);
+	/* PARAM_ID_I2S_INTF_CFG (32B, param_size=16) */
+	p = i2s_pkt + 16;
+	put_le32(p + 0, AR_MOD_I2S_SINK_IID);
+	put_le32(p + 4, APM_PARAM_ID_I2S_INTF_CFG);
+	put_le32(p + 8, 16u);
+	put_le32(p + 16, 0u);                           /* LPAIF = 0 */
+	put_le32(p + 20, TDM);                          /* I2S_INTF_TYPE_* */
+	put_le16(p + 24, 1u);                           /* I2S_SD0 */
+	put_le16(p + 26, 1u);                           /* CONFIG_I2S_WS_SRC_INTERNAL */
+	/* PARAM_ID_HW_EP_MF_CFG (32B, param_size=16) */
+	p = i2s_pkt + 16 + 32;
+	put_le32(p + 0, AR_MOD_I2S_SINK_IID);
+	put_le32(p + 4, APM_PARAM_ID_HW_EP_MF_CFG);
+	put_le32(p + 8, 16u);
+	put_le32(p + 16, RATE);
+	put_le16(p + 20, PORT_BITS);
+	put_le16(p + 22, 2u);
+	put_le32(p + 24, AR_DATA_FMT_FIXED_POINT);
+	/* PARAM_ID_HW_EP_FRAME_SIZE_FACTOR (24B, param_size=8) */
+	p = i2s_pkt + 16 + 64;
+	put_le32(p + 0, AR_MOD_I2S_SINK_IID);
+	put_le32(p + 4, APM_PARAM_ID_HW_EP_FRAME_SIZE_FACTOR);
+	put_le32(p + 8, 8u);
+	put_le32(p + 16, 1u);
+	if (!gpr_command("I2S_SINK configured (48 kHz, 32-bit stereo, SD0, internal WS)", GPR_HOST_APM_PORT,
+	    GPR_APM_MODULE_IID, APM_CMD_SET_CFG, i2s_pkt, sizeof(i2s_pkt), 0, 0, NULL)) {
+		return false;
+	}
+
+	bzero(pcm_pkt, sizeof(pcm_pkt));
+	put_le32(pcm_pkt + 12, 48u);
+	p = pcm_pkt + 16;
+	put_le32(p + 0, AR_MOD_PCM_CNV_IID);
+	put_le32(p + 4, APM_PARAM_ID_PCM_OUTPUT_FORMAT_CFG);
+	put_le32(p + 8, 32u);
+	put_le32(p + 16, AR_DATA_FMT_FIXED_POINT);
+	put_le32(p + 20, AR_MEDIA_FMT_PCM);
+	put_le32(p + 24, 20u);                          /* ALIGN(16 + 2, 4) */
+	put_le16(p + 28, PORT_BITS);                    /* bit_width */
+	put_le16(p + 30, 1u);                           /* PCM_LSB_ALIGNED */
+	put_le16(p + 32, PORT_BITS);                    /* bits_per_sample */
+	put_le16(p + 34, PORT_BITS - 1u);               /* q_factor */
+	put_le16(p + 36, 1u);                           /* PCM_LITTLE_ENDIAN */
+	put_le16(p + 38, 1u);                           /* PCM_INTERLEAVED */
+	put_le16(p + 40, 0u);                           /* reserved */
+	put_le16(p + 42, 2u);                           /* num_channels */
+	p[44] = PCM_CHANNEL_FL;
+	p[45] = PCM_CHANNEL_FR;
+	if (!gpr_command("PCM_CNV output format (32-bit stereo LE)", GPR_HOST_APM_PORT, GPR_APM_MODULE_IID,
+	    APM_CMD_SET_CFG, pcm_pkt, sizeof(pcm_pkt), 0, 0, NULL)) {
+		return false;
+	}
+
+	bzero(shm_pkt, sizeof(shm_pkt));
+	put_le32(shm_pkt + 12, 48u);
+	p = shm_pkt + 16;
+	put_le32(p + 0, AR_MOD_WR_SHMEM_IID);
+	put_le32(p + 4, APM_PARAM_ID_MEDIA_FORMAT);
+	put_le32(p + 8, 32u);
+	put_le32(p + 16, AR_DATA_FMT_FIXED_POINT);
+	put_le32(p + 20, AR_MEDIA_FMT_PCM);
+	put_le32(p + 24, 18u);                          /* sizeof(payload_media_fmt_pcm) + 2 */
+	put_le32(p + 28, RATE);
+	put_le16(p + 32, 16u);                          /* bit_width */
+	put_le16(p + 34, 1u);                           /* PCM_LSB_ALIGNED */
+	put_le16(p + 36, 16u);                          /* bits_per_sample */
+	put_le16(p + 38, 15u);                          /* q_factor */
+	put_le16(p + 40, 1u);                           /* PCM_LITTLE_ENDIAN */
+	put_le16(p + 42, 2u);                           /* num_channels */
+	p[44] = PCM_CHANNEL_FL;
+	p[45] = PCM_CHANNEL_FR;
+	return gpr_command("WR_SHMEM media format (16-bit stereo 48 kHz)", GPR_HOST_DATA_PORT, AR_MOD_WR_SHMEM_IID,
+	    APM_CMD_SET_CFG, shm_pkt, sizeof(shm_pkt), 0, 0, NULL);
+}
+
+static bool
+gpr_events(uint32_t src_port __unused, uint32_t dest_port, uint32_t opcode, uint32_t token, const uint32_t *payload,
+    uint32_t length)
+{
+	if (dest_port != GPR_HOST_DATA_PORT) {
+		return false;
+	}
+	if (opcode == AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2 && (token & WRITE_TOKEN)) {
+		if (length >= 16u && payload[3] != 0) {
+			OSIncrementAtomic((volatile SInt32 *)&write_errors);
+		}
+		OSIncrementAtomic((volatile SInt32 *)&written_done);
+		OSBitOrAtomic(1u << (token & 31u), &returned);
+		return true;
+	}
+	if (opcode == GPR_BASIC_RSP_RESULT && (token & WRITE_TOKEN)) {
+		OSIncrementAtomic((volatile SInt32 *)&write_errors);
+		OSIncrementAtomic((volatile SInt32 *)&written_done);
+		OSBitOrAtomic(1u << (token & 31u), &returned);
+		return true;
+	}
+	return false;
+}
+
+static bool
+gpr_stream_on(void)
+{
+	struct {
+		uint16_t pool, regions;
+		uint32_t property;
+		uint32_t low, high, size;
+	} __attribute__((packed)) map = { ASM_SHMEM_4K_POOL, 1, 0, (uint32_t)buffer_address,
+		                          (uint32_t)(buffer_address >> 32), BUFFER_BYTES };
+	struct hakios_gpr_answer answer;
+
+	announce("the DSP is given our periods and AudioReach playback graph (APM)");
+	if (!gpr_command("our periods, mapped for APM", GPR_HOST_APM_PORT, GPR_APM_MODULE_IID,
+	    APM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), APM_CMD_RSP_SHARED_MEM_MAP_REGIONS, 4u, &answer)) {
+		return false;
+	}
+	mapped = true;
+	map_handle = answer.words[0];
+	say("sound: our %u KB at %#llx are APM handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
+	if (!gpr_graph_open_send()) {
+		return false;
+	}
+	gpr_graph_open = true;
+	if (!gpr_configure_modules()) {
+		return false;
+	}
+	if (!gpr_sg_cmd("AudioReach graph prepared", APM_CMD_GRAPH_PREPARE) ||
+	    !gpr_sg_cmd("AudioReach graph started", APM_CMD_GRAPH_START)) {
+		return false;
+	}
+	gpr_graph_started = true;
+	return true;
+}
+
+static void
+gpr_stream_off(void)
+{
+	uint32_t handle = map_handle;
+
+	if (gpr_graph_started) {
+		gpr_sg_cmd("AudioReach graph stopped", APM_CMD_GRAPH_STOP);
+		gpr_graph_started = false;
+	}
+	if (gpr_graph_open) {
+		gpr_sg_cmd("AudioReach graph closed", APM_CMD_GRAPH_CLOSE);
+		gpr_graph_open = false;
+	}
+	if (mapped) {
+		gpr_command("our periods, unmapped from APM", GPR_HOST_APM_PORT, GPR_APM_MODULE_IID,
+		    APM_CMD_SHARED_MEM_UNMAP_REGIONS, &handle, sizeof(handle), 0, 0, NULL);
+		mapped = false;
+	}
+}
+
 /* ---- the test tone ----------------------------------------------------------------------------------- */
 
 /* 1 kHz at 48 kHz, -20 dBFS (a peak of 3277): one cycle */
@@ -932,10 +1561,21 @@ period_fill(unsigned period, bool silent)
 static bool
 period_write(unsigned period)
 {
-	uint32_t write[8] = { (uint32_t)(buffer_address + 4096 * period), (uint32_t)((buffer_address + 4096 * period) >> 32),
-		              map_handle, PERIOD_BYTES, period, 0, 0, 0 };
+	uint64_t addr = buffer_address + 4096ull * period;
 
-	return hakios_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_DATA_CMD_WRITE_V2, write, sizeof(write), 0, NULL);
+	if (use_gpr()) {
+		uint32_t write[11] = { (uint32_t)addr, (uint32_t)(addr >> 32), map_handle, PERIOD_BYTES, period, 0, 0,
+			               0, 0, 0, 0 };
+
+		return hakios_adsp_gpr(GPR_HOST_DATA_PORT, AR_MOD_WR_SHMEM_IID, WRITE_TOKEN | period,
+		    AR_DATA_CMD_WR_SHMEM_BUFFER_V2, write, sizeof(write), 0, NULL);
+	}
+	{
+		uint32_t write[8] = { (uint32_t)addr, (uint32_t)(addr >> 32), map_handle, PERIOD_BYTES, period, 0, 0, 0 };
+
+		return hakios_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_DATA_CMD_WRITE_V2, write, sizeof(write),
+		    0, NULL);
+	}
 }
 
 /*
@@ -1002,7 +1642,7 @@ play(uint32_t ms, bool amplifiers)
 		if (amplifiers && now - last_look >= 200000) {
 			last_look = now;
 			healthy_looks++;
-			if (!hakios_speaker_healthy()) {
+			if (!speaker_healthy()) {
 				ok = false;
 				tone_over = true;
 			}
@@ -1287,14 +1927,14 @@ watch(void)
 			if (muted) {
 				guard_off(true);
 				if (on) {
-					hakios_speaker_stop();
+					speaker_stop();
 					on = false;
-					if (!hakios_speaker_healthy()) {
+					if (!speaker_healthy()) {
 						give_up();      /* (the stop failed: both were powered down at once) */
 						given_up = true;
 					}
 				}
-			} else if (on && !hakios_speaker_volume(below + extra, 1)) {
+			} else if (on && !speaker_volume(below + extra, 1)) {
 				give_up();
 				on = false;
 				given_up = true;
@@ -1306,7 +1946,7 @@ watch(void)
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
-			if (!hakios_speaker_start() || !hakios_speaker_volume(below + extra, 1)) {
+			if (!speaker_start() || !speaker_volume(below + extra, 1)) {
 				say("sound: THE AMPLIFIERS DID NOT START\n");
 				give_up();
 				given_up = true;
@@ -1327,9 +1967,9 @@ watch(void)
 			say("sound: what Darwin wrote while they were on peaked at %u%% of full scale (%u)\n", darwin_peak * 100 / 32768,
 			    darwin_peak);
 			guard_off(false);
-			hakios_speaker_stop();
+			speaker_stop();
 			on = false;
-			if (!hakios_speaker_healthy()) {
+			if (!speaker_healthy()) {
 				give_up();              /* (the stop failed: both were powered down at once) */
 				given_up = true;
 				last_look = now_us();
@@ -1337,10 +1977,10 @@ watch(void)
 		} else if (given_up && now - last_look >= 200000) {
 			/* a power-down that did not read back, tried again (nothing, once it has) */
 			last_look = now;
-			hakios_speaker_stop();
+			speaker_stop();
 		} else if (on && now - last_look >= 200000) {
 			last_look = now;
-			if (!hakios_speaker_healthy()) {
+			if (!speaker_healthy()) {
 				give_up();
 				on = false;
 				given_up = true;
@@ -1349,7 +1989,7 @@ watch(void)
 				uint32_t wanted;
 
 				last_monitor = now;
-				wanted = hakios_speaker_monitor(monitor_looks++ % 10 == 0);
+				wanted = speaker_monitor(monitor_looks++ % 10 == 0);
 				if (wanted != monitor) {
 					say("sound: the amplifiers' watch asks for %u.%03u dB less (it was %u.%03u)\n", wanted / 8, wanted % 8 * 125,
 					    monitor / 8, monitor % 8 * 125);
@@ -1396,14 +2036,23 @@ take_down(void)
 	}
 	if (running && !taken_down) {
 		taken_down = true;
-		hakios_speaker_stop();
-		stream_off();
-		afe_off();
+		speaker_stop();
+		if (use_gpr()) {
+			gpr_stream_off();
+			gpr_port_off();
+		} else {
+			stream_off();
+			afe_off();
+		}
 		pins_off();
 		lck_mtx_lock(&hakios_smmu_lock);
 		shared_put(0);
 		lck_mtx_unlock(&hakios_smmu_lock);
-		hakios_adsp_apr_events(NULL);
+		if (use_gpr()) {
+			hakios_adsp_gpr_events(NULL);
+		} else {
+			hakios_adsp_apr_events(NULL);
+		}
 		say("sound: everything of the sound's is stopped and put back\n");
 	}
 	lck_mtx_unlock(&sound_lock);
@@ -1414,6 +2063,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	const uint8_t *acf = NULL;
 	uint64_t acf_size = 0;
+	const char *fw_name = speaker_is_tfa9865() ? "tfa98xx.cnt" : "aw882xx_acf.bin";
 	bool ok = false;
 
 	lck_mtx_lock(&sound_lock);
@@ -1424,15 +2074,15 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	if (level == 4) {
 		say("sound: level 4: what Darwin plays, through the port, a stream and the amplifiers, until the run ends\n");
 	} else {
-		say("sound: level %u: %s, for %u s\n", level, level == 1 ? "the speakers' TDM port" : level == 2 ?
+		say("sound: level %u: %s, for %u s\n", level, level == 1 ? "the speakers' TDM/MI2S port" : level == 2 ?
 		    "the port and a stream with a test tone, the amplifiers off" :
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
 	if (level >= 3) {
-		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+		acf = hakios_adsp_fw_file(fw_name, &acf_size);
 		if (acf == NULL) {
-			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
-			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
+			say("sound: no %s in fw/ of the small image nor /fw of the root: put the phone's %s into firmware/BOARD/fw/ "
+			    "(iOS 26/27) or fw-audio/ (16.5)\n", fw_name, fw_name);
 			goto out;
 		}
 	}
@@ -1444,11 +2094,15 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			goto out;
 		}
 		ok = false;
-		hakios_adsp_apr_events(events);
+		if (use_gpr()) {
+			hakios_adsp_gpr_events(gpr_events);
+		} else {
+			hakios_adsp_apr_events(events);
+		}
 	}
-	announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
+	announce("the TDM/MI2S pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
 	pins_on();
-	if (!afe_on()) {
+	if (!(use_gpr() ? gpr_port_on() : afe_on())) {
 		goto out;
 	}
 	sleep_ms(20);
@@ -1462,14 +2116,19 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		ok = true;
 		goto out;
 	}
-	if (!stream_on()) {
+	if (!(use_gpr() ? gpr_stream_on() : stream_on())) {
 		goto out;
+	}
+	if (use_gpr()) {
+		sleep_ms(20);
+		say("sound: after AudioReach start: %s\n", tdm_clock_runs() ?
+		    "THE TDM CLOCK AND FRAME SYNC RUN at the pins" : "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
 	}
 	if (level == 4) {
 		thread_t feeder;
 
-		announce("the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
-		if (!hakios_speaker_prepare(acf, acf_size)) {
+		announce("the amplifiers, set up from Android's profile, powered down until Darwin plays");
+		if (!speaker_prepare(acf, acf_size)) {
 			goto out;
 		}
 		hakios_adsp_fw_free(acf, acf_size);
@@ -1502,13 +2161,13 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (level >= 3) {
 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
-		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
-		if (!hakios_speaker_prepare(acf, acf_size) || !hakios_speaker_start()) {
+		announce("the amplifiers, set up from Android's profile, then started at the lowest volume");
+		if (!speaker_prepare(acf, acf_size) || !speaker_start()) {
 			goto out;
 		}
 	}
 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
-	if (level >= 3 && !hakios_speaker_volume(below, 50)) {
+	if (level >= 3 && !speaker_volume(below, 50)) {
 		goto out;
 	}
 	if (level >= 3) {
@@ -1537,9 +2196,9 @@ hakios_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9865)) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9865\"\n");
 		level = 0;
 		return;
 	}
@@ -1595,5 +2254,9 @@ hakios_sound_dsp_down(void)
 void
 hakios_sound_quiesce(void)
 {
-	hakios_speaker_quiesce();
+	if (speaker_is_tfa9865()) {
+		hakios_speaker_tfa9865_quiesce();
+	} else {
+		hakios_speaker_quiesce();
+	}
 }

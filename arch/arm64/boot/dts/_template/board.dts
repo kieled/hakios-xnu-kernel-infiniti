@@ -24,9 +24,9 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, haptic-aw86927,
-	// haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c, camera-sm7325, wifi-wcn6750, mic-wcd938x,
-	// modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, speaker-tfa9865,
+	// haptic-aw86927, haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c, camera-sm7325,
+	// wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -135,13 +135,14 @@
 		// codec-reset = <83>;          // the codec's node: reset-gpios (qcom,wcd-rst-gpio-node's pin in vendor trees)
 	// };
 
-	// The speaker's two amplifiers, for the feature "speaker-aw88261": Awinic AW88261 on two of the SoC's
-	// pins (I2C by hand), each with an address and an interrupt pin of its own.
+	// The speaker's two amplifiers, for "speaker-aw88261" (Awinic AW88261) or "speaker-tfa9865" (NXP TFA9865)
+	// on two of the SoC's pins (I2C by hand), each with an address and optional interrupt or active-low reset pin.
 	// speaker {
 		// sda = <12>;                  // the I2C bus's data line: the first pin of the bus's pinctrl node
 		// scl = <13>;                  // ... and its clock, the second
-		// addresses = <0x35 0x34>;     // the two aw882xx_smartpa@NN nodes' reg; the first is the one with sound-channel 0
-		// interrupts = <102 45>;       // ... and their irq-gpio, in the same order
+		// addresses = <0x35 0x34>;     // the two amplifier nodes' reg; the first is channel 0
+		// interrupts = <102 45>;       // required for speaker-aw88261 (optional otherwise): their irq-gpio
+		// resets = <2 160>;            // optional: active-low reset GPIOs (e.g. TFA9865 reset-gpio)
 		// sound-pins = <97 100 98 99>; // the pins the sound goes to them on (the MI2S or TDM port's pinctrl nodes):
 		//                              // bit clock, frame sync (word select), data in, data out
 		// sound-function = <1>;        // which of those pins' functions that is (pinctrl-SOC.c: "mi2s0_sck" is function 1)

@@ -139,7 +139,13 @@ hakios_drivers_init(void)
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}
-	if (CONFIG_SPEAKER_AMPS) {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9865)) {
+		if (CONFIG_SPEAKER_TFA9865) {
+			hakios_speaker_tfa9865_init();  /* boot-arg speaker_probe=N: NXP TFA9865 speaker amplifiers */
+		} else {
+			hakios_say("speaker: this board's NXP TFA9865 amplifiers have no driver in this kernel (CONFIG_SPEAKER_TFA9865)\n");
+		}
+	} else if (CONFIG_SPEAKER_AMPS) {
 		hakios_speaker_init();  /* boot-arg speaker_probe=N: a look at the speaker amplifiers */
 	}
 	if (hakios_board_has(HAKIOS_HAS_HAPTIC_QCOM_HV)) {

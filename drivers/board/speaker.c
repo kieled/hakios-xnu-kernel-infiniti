@@ -130,8 +130,11 @@ show_pins(void)
 	for (unsigned i = 0; i < 2; i++) {
 		char what[40];
 
+		if (hakios_board()->speaker.interrupt[i] < 0) {
+			continue;
+		}
 		snprintf(what, sizeof(what), "the amplifier %#x's interrupt", hakios_board()->speaker.address[i]);
-		show_pin(hakios_board()->speaker.interrupt[i], what);
+		show_pin((unsigned)hakios_board()->speaker.interrupt[i], what);
 	}
 }
 

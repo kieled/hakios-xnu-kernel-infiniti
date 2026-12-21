@@ -70,6 +70,7 @@ enum {
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics TCM touch controller on SPI, wired as touch { } says (board/synaptics.c) */
 	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics (HAP530_HV rev 5.x) over SPMI (board/haptic_qcom_hv.c) */
+	HAKIOS_HAS_SPEAKER_TFA9865 = 1u << 25,  /* two NXP TFA9865 smart amplifiers on I2C (board/speaker_tfa9865.c, board/sound.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -174,7 +175,7 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t audio_stream[2], audio_stream_alt[2], wifi_stream[2], camera_stream[2];
 		uint16_t fastrpc_stream[2], fastrpc_stream_alt[2];
 		uint8_t fastrpc_sid, fastrpc_sid_pos;   /* FastRPC CB SID and shift in DSP IOVA (0: legacy low-4-bits << 32) */
 	} smmu;
@@ -342,7 +343,8 @@ struct hakios_board {
 	struct {
 		uint8_t sda, scl;               /* the bus's two lines, pins of the SoC */
 		uint8_t address[2];             /* each one's I2C address; the first plays the sound's slot 0 */
-		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
+		int16_t interrupt[2];           /* each one's interrupt pin (only looked at; -1: none) */
+		int16_t reset[2];               /* each one's active-low reset pin (-1: none) */
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */

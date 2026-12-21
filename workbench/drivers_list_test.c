@@ -22,7 +22,7 @@ STARTS(hakios_ft5x06_init) STARTS(hakios_synaptics_init)
 STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
 STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
 STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
-STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_haptic_init) STARTS(hakios_haptic_qcom_hv_init)
+STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_speaker_tfa9865_init) STARTS(hakios_haptic_init) STARTS(hakios_haptic_qcom_hv_init)
 STARTS(hakios_imu_init) STARTS(hakios_torch_init)
 STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
 
@@ -73,13 +73,13 @@ times(const char *name)
 }
 
 static void
-all_once_with_haptic(const char *touch, const char *haptic)
+all_once_with_drivers(const char *touch, const char *haptic, const char *speaker)
 {
 	static const char *const every[] = {
 		"hakios_bt_uart_init ", "hakios_input_init ", "hakios_board_init ", "hakios_scmi_perf_init ", "hakios_cpufreq_init ", "hakios_virtio_input_init ", "hakios_prof_start ",
 		"hakios_buttons_init ", "hakios_rtc_init ", "hakios_battery_init ", "hakios_ufs_init ", "hakios_net_init ", "hakios_adreno_init ",
 		"hakios_backlight_init ", "hakios_thermal_init ", "hakios_wifi_init ", "hakios_adsp_init ", "hakios_mpss_init ", "hakios_audio_init ",
-		"hakios_virtio_sound_init ", "hakios_speaker_init ", "hakios_imu_init ", "hakios_torch_init ", "hakios_camera_init ",
+		"hakios_virtio_sound_init ", "hakios_imu_init ", "hakios_torch_init ", "hakios_camera_init ",
 		"hakios_virtio_blk_init ", "hakios_sparse_init ", "hakios_apfs_check_init ", "hakios_bt_wcn6750_init ", "hakios_hid_init ",
 	};
 
@@ -92,6 +92,8 @@ all_once_with_haptic(const char *touch, const char *haptic)
 	CHECK(times("hakios_synaptics_init ") == (strcmp(touch, "hakios_synaptics_init ") == 0), "the Synaptics driver: %s", started);
 	CHECK(times("hakios_haptic_init ") == (strcmp(haptic, "hakios_haptic_init ") == 0), "the AW86927 haptic driver: %s", started);
 	CHECK(times("hakios_haptic_qcom_hv_init ") == (strcmp(haptic, "hakios_haptic_qcom_hv_init ") == 0), "the QCOM HV haptic driver: %s", started);
+	CHECK(times("hakios_speaker_init ") == (strcmp(speaker, "hakios_speaker_init ") == 0), "the AW88261 speaker driver: %s", started);
+	CHECK(times("hakios_speaker_tfa9865_init ") == (strcmp(speaker, "hakios_speaker_tfa9865_init ") == 0), "the TFA9865 speaker driver: %s", started);
 	/* what the order is for */
 	before("hakios_input_init ", "hakios_virtio_input_init ");    /* the queue before whoever feeds it */
 	before("hakios_input_init ", "hakios_buttons_init ");
@@ -113,12 +115,13 @@ all_once_with_haptic(const char *touch, const char *haptic)
 		before("hakios_board_init ", touch);
 	}
 	before("hakios_board_init ", haptic);
+	before("hakios_board_init ", speaker);
 }
 
 static void
 all_once(const char *touch)
 {
-	all_once_with_haptic(touch, "hakios_haptic_init ");
+	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ");
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */
@@ -209,9 +212,9 @@ board_with_synaptics_and_hv_haptic(void)
 	board = "phone-cmd";
 	boot_args = "touchscreen=1 haptic=1";
 	use_override_features = true;
-	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV;
+	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV | HAKIOS_HAS_SPEAKER_TFA9865;
 	hakios_drivers_init();
-	all_once_with_haptic("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ");
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ");
 	CHECK(!logged("touch:"), "nothing is said of a board with Synaptics: %s", log_text);
 }
 

@@ -265,6 +265,14 @@ config SPEAKER_AMPS
 	help
 	  The amplifiers found on their bus and their state said (board/speaker.c, speaker_probe=).
 
+config SPEAKER_TFA9865
+	bool "NXP TFA9865 smart speaker amplifiers on I2C"
+	default y
+	select QCOM_TLMM
+	help
+	  Two NXP TFA9865 smart speaker amplifiers on I2C, configured from tfa98xx.cnt
+	  (board/speaker_tfa9865.c, the board's "speaker-tfa9865", speaker_probe= / sound=).
+
 config HAPTIC
 	bool "The vibration motor's driver chip"
 	default y

@@ -54,6 +54,7 @@ bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
+void hakios_speaker_tfa9865_init(void); /* boot-arg speaker_probe=N: a look at NXP TFA9865 speaker amplifiers */
 void hakios_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/board/haptic.c) */
 void hakios_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
 void hakios_haptic_qcom_hv_init(void);    /* boot-arg haptic=N: Qualcomm PMIC HV-Haptics (bsd/dev/board/haptic_qcom_hv.c) */
@@ -77,6 +78,18 @@ void hakios_speaker_stop(void);        /* faded out, muted, powered down, in And
 void hakios_speaker_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
 /* the amplifiers' own temperature and battery voltage read (every second while they play): the reduction they call for */
 uint32_t hakios_speaker_monitor(bool tell);
+
+/*
+ * Two NXP TFA9865 smart amplifiers on I2C (bsd/dev/board/speaker_tfa9865.c), configured from
+ * tfa98xx.cnt (feature "speaker-tfa9865"). Same playback lifecycle as hakios_speaker_*.
+ */
+bool hakios_speaker_tfa9865_prepare(const uint8_t *cnt, uint64_t size);
+bool hakios_speaker_tfa9865_start(void);
+bool hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms);
+bool hakios_speaker_tfa9865_healthy(void);
+void hakios_speaker_tfa9865_stop(void);
+void hakios_speaker_tfa9865_quiesce(void);
+uint32_t hakios_speaker_tfa9865_monitor(bool tell);
 
 /*
  * The speakers' guard (bsd/dev/board/guard.c): what the samples go through in the feeder on their
