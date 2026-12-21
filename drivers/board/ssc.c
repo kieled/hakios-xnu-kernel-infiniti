@@ -60,7 +60,9 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
 #define EVENT_ATTRIBUTES        128u
 #define EVENT_LOOKUP            768u            /* from the lookup sensor */
 #define EVENT_CONFIG            768u            /* from a sensor: the stream as it runs */
+#define EVENT_STEP_CONFIG       775u            /* pedometer: SNS_STEP_EVENT_CONFIG */
 #define EVENT_SAMPLE            1025u
+#define EVENT_STEP              1028u           /* pedometer: SNS_STEP_EVENT {1 step_count} */
 #define EVENT_PROXIMITY         769u
 
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
@@ -69,17 +71,18 @@ static LCK_GRP_DECLARE(ssc_lock_group, "hakios-ssc");
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
 
 static const struct {
-	const char *type;               /* the hub's data type */
+	const char *type;               /* the hub's primary data type */
+	const char *alt[3];             /* fallback data types on boards whose sensor hub names them differently */
 	const char *name;               /* ours, for the log */
 	bool on_change;                 /* reports when its value changes (514), not at a rate (513) */
 } kinds[HAKIOS_MOTION_SENSORS] = {
-	[HAKIOS_MOTION_ACCEL] = { "accel", "accelerometer", false },
-	[HAKIOS_MOTION_GYRO] = { "gyro", "gyroscope", false },
-	[HAKIOS_MOTION_MAG] = { "mag", "magnetometer", false },
-	[HAKIOS_MOTION_LIGHT] = { "ambient_light", "light sensor", true },
-	[HAKIOS_MOTION_PROXIMITY] = { "proximity", "proximity sensor", true },
-	[HAKIOS_MOTION_STEPS] = { "pedometer", "step counter", true },
-	[HAKIOS_MOTION_PICKUP] = { "pickup", "pick-up gesture", true },
+	[HAKIOS_MOTION_ACCEL] = { "accel", { NULL }, "accelerometer", false },
+	[HAKIOS_MOTION_GYRO] = { "gyro", { NULL }, "gyroscope", false },
+	[HAKIOS_MOTION_MAG] = { "mag", { NULL }, "magnetometer", false },
+	[HAKIOS_MOTION_LIGHT] = { "ambient_light", { "wise_rgb", "ambient_light_rear", "lux_aod" }, "light sensor", true },
+	[HAKIOS_MOTION_PROXIMITY] = { "proximity", { NULL }, "proximity sensor", true },
+	[HAKIOS_MOTION_STEPS] = { "pedometer", { NULL }, "step counter", true },
+	[HAKIOS_MOTION_PICKUP] = { "pickup", { "pick_up_motion", NULL }, "pick-up gesture", true },
 };
 
 /* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation and the brightness at the start */
@@ -198,6 +201,37 @@ static const char *
 sign_of(long long v)
 {
 	return v < 0 ? "-" : "";
+}
+
+/* An unsigned integer as IEEE 754 single-precision float bits, without floating-point instructions. */
+static uint32_t
+u32_to_float_bits(uint32_t n)
+{
+	unsigned msb;
+	uint32_t mantissa;
+
+	if (n == 0) {
+		return 0;
+	}
+	msb = 31u - (unsigned)__builtin_clz(n);
+	if (msb <= 23u) {
+		mantissa = (n << (23u - msb)) & 0x7fffffu;
+	} else {
+		unsigned shift = msb - 23u;
+		uint32_t half = 1u << (shift - 1u);
+		uint32_t rem = n & ((1u << shift) - 1u);
+
+		mantissa = n >> shift;
+		if (rem > half || (rem == half && (mantissa & 1u))) {
+			mantissa++;
+			if (mantissa == (1u << 24)) {
+				mantissa >>= 1;
+				msb++;
+			}
+		}
+		mantissa &= 0x7fffffu;
+	}
+	return ((127u + msb) << 23) | mantissa;
 }
 
 #define MILLI(bits) sign_of(milli(bits)), (magnitude(milli(bits)) / 1000), (int)(magnitude(milli(bits)) % 1000)
@@ -394,9 +428,9 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	return ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
 }
 
-/* The lookup of data type TYPE: the default sensor of it; UPDATES: the hub tells again when that changes. */
+/* The lookup of data type TYPE: UPDATES asks the hub to notify again on changes; DEFAULT_ONLY asks for the default sensor. */
 static int
-ask_lookup(const char *type, bool updates)
+ask_lookup(const char *type, bool updates, bool default_only)
 {
 	uint8_t body[48];
 	struct pb p = { body, sizeof(body), 0, false };
@@ -405,7 +439,7 @@ ask_lookup(const char *type, bool updates)
 	pb_tag(&p, 2, 0);
 	pb_varint(&p, updates ? 1 : 0);
 	pb_tag(&p, 3, 0);
-	pb_varint(&p, 1);                       /* the default one only */
+	pb_varint(&p, default_only ? 1 : 0);
 	return p.overflow ? EMSGSIZE : ssc_request(SSC_LOOKUP_ID, SSC_LOOKUP_ID, MSG_LOOKUP, body, p.length);
 }
 
@@ -447,6 +481,20 @@ sensor_of(uint64_t low, uint64_t high)
 	return -1;
 }
 
+static bool
+kind_matches(unsigned s, const uint8_t *type, size_t type_length)
+{
+	if (strlen(kinds[s].type) == type_length && memcmp(kinds[s].type, type, type_length) == 0) {
+		return true;
+	}
+	for (unsigned a = 0; a < 3 && kinds[s].alt[a] != NULL; a++) {
+		if (strlen(kinds[s].alt[a]) == type_length && memcmp(kinds[s].alt[a], type, type_length) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* The lookup's answer {1 the type, 2 the ids}: the first id is the type's sensor. */
 static void
 lookup_event(const uint8_t *data, size_t length)
@@ -457,6 +505,7 @@ lookup_event(const uint8_t *data, size_t length)
 	const uint8_t *bytes, *type = NULL;
 	size_t n, type_length = 0;
 	unsigned ids = 0;
+	char name[32];
 
 	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
 		if (field == 1 && wire == 2) {
@@ -468,14 +517,13 @@ lookup_event(const uint8_t *data, size_t length)
 	}
 	{
 		/* (every answer said once per type and count: the probes of other types as well as ours) */
-		static struct { char type[24]; unsigned ids; } said[16];
-		char name[24];
+		static struct { char type[32]; unsigned ids; } said[32];
 		size_t k = type_length < sizeof(name) - 1 ? type_length : sizeof(name) - 1;
 		bool known = false;
 
 		memcpy(name, type != NULL ? (const char *)type : "", type != NULL ? k : 0);
 		name[type != NULL ? k : 0] = 0;
-		for (unsigned i = 0; i < 16; i++) {
+		for (unsigned i = 0; i < 32; i++) {
 			if (said[i].type[0] != 0 && strcmp(said[i].type, name) == 0) {
 				known = said[i].ids == ids;
 				said[i].ids = ids;
@@ -492,15 +540,13 @@ lookup_event(const uint8_t *data, size_t length)
 		}
 	}
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS && type != NULL; s++) {
-		if (strlen(kinds[s].type) == type_length && memcmp(kinds[s].type, type, type_length) == 0) {
+		if (kind_matches(s, type, type_length)) {
 			ssc.sensor[s].lookups++;
 			if (ids != 0 && !ssc.sensor[s].found) {
 				ssc.sensor[s].low = low;
 				ssc.sensor[s].high = high;
 				ssc.sensor[s].found = true;
-			}
-			if (ids != 0) {
-				tell("ssc: the hub's %s (\"%s\"): id %#llx %#llx\n", kinds[s].name, kinds[s].type, low, high);
+				tell("ssc: the hub's %s (\"%s\"): id %#llx %#llx\n", kinds[s].name, name, low, high);
 			}
 		}
 	}
@@ -618,7 +664,6 @@ config_event(unsigned s, const uint8_t *data, size_t length)
 		if (field == 1 && wire == 5) {
 			lck_mtx_lock(&ssc_lock);
 			ssc.motion.rate[s] = (uint32_t)value;
-			ssc.motion.streaming |= 1u << s;
 			lck_mtx_unlock(&ssc_lock);
 		} else if (field == 5 && wire == 2) {
 			size_t k = n < sizeof(mode) - 1 ? n : sizeof(mode) - 1;
@@ -627,6 +672,9 @@ config_event(unsigned s, const uint8_t *data, size_t length)
 			mode[k] = 0;
 		}
 	}
+	lck_mtx_lock(&ssc_lock);
+	ssc.motion.streaming |= 1u << s;
+	lck_mtx_unlock(&ssc_lock);
 	tell("ssc: the %s streams at %s%lld.%03d Hz%s%s\n", kinds[s].name, MILLI(ssc.motion.rate[s]), mode[0] ? ", mode " : "", mode);
 }
 
@@ -668,8 +716,9 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
 	lck_mtx_unlock(&ssc_lock);
 	if (s == HAKIOS_MOTION_LIGHT) {
 		long long millilux = milli(v[0]);
+		const char *source = ssc.sensor[s].name[0] != 0 ? ssc.sensor[s].name : "ssc-als";
 
-		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, "stk3a5x");
+		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, source);
 	}
 	if (count <= 2 && s == HAKIOS_MOTION_PROXIMITY) {
 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
@@ -744,6 +793,40 @@ proximity_event(uint64_t hub_time, const uint8_t *data, size_t length)
 	}
 }
 
+/* The step counter's own event {1 step_count (varint)}: kept as float bits in v[0] (sys/board/motion.h). */
+static void
+step_event(uint64_t hub_time, const uint8_t *data, size_t length)
+{
+	struct pr r = { data, data + length };
+	unsigned field, wire;
+	uint64_t value, steps = 0;
+	const uint8_t *bytes;
+	size_t n;
+	bool seen = false;
+	uint32_t count;
+
+	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+		if (field == 1 && wire == 0) {
+			steps = value;
+			seen = true;
+		}
+	}
+	if (!seen) {
+		say_raw(HAKIOS_MOTION_STEPS, EVENT_STEP, data, length);
+		return;
+	}
+	{
+		uint32_t v[3] = { u32_to_float_bits(steps > 0xffffffffull ? 0xffffffffu : (uint32_t)steps), 0, 0 };
+
+		lck_mtx_lock(&ssc_lock);
+		count = keep_sample(HAKIOS_MOTION_STEPS, hub_time, v, 3);
+		lck_mtx_unlock(&ssc_lock);
+	}
+	if (count <= 4) {
+		tell("ssc: steps %u: %llu\n", count, steps);
+	}
+}
+
 /* The events of one report {1 the sensor's id, 2 each event {1 message, 2 time, 3 bytes}}. */
 static void
 report(const uint8_t *data, size_t length)
@@ -785,6 +868,12 @@ report(const uint8_t *data, size_t length)
 					gesture_event((unsigned)s, (uint32_t)message, hub_time, body, body_length);
 				} else if (message == EVENT_PROXIMITY && s == HAKIOS_MOTION_PROXIMITY) {
 					proximity_event(hub_time, body, body_length);
+				} else if (message == EVENT_STEP && s == HAKIOS_MOTION_STEPS) {
+					step_event(hub_time, body, body_length);
+				} else if (message == EVENT_STEP_CONFIG && s == HAKIOS_MOTION_STEPS) {
+					lck_mtx_lock(&ssc_lock);
+					ssc.motion.streaming |= 1u << HAKIOS_MOTION_STEPS;
+					lck_mtx_unlock(&ssc_lock);
 				} else if (message == EVENT_SAMPLE) {
 					sample_event((unsigned)s, hub_time, body, body_length);
 				} else if (message == EVENT_ATTRIBUTES) {
@@ -952,7 +1041,14 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			round++;
 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 				if (!ssc.sensor[s].found) {
-					ask_lookup(kinds[s].type, true);
+					ask_lookup(kinds[s].type, true, true);
+					if (round >= 2) {
+						unsigned alt_idx = round - 2;
+
+						if (alt_idx < 3 && kinds[s].alt[alt_idx] != NULL) {
+							ask_lookup(kinds[s].alt[alt_idx], true, false);
+						}
+					}
 				}
 			}
 		}
@@ -987,11 +1083,18 @@ out:
 void
 hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 {
-	uint32_t on = 0;
+	uint32_t on = 0, mask = 0;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0) {
 		return;
+	}
+	/*
+	 * boot-arg sensors_wanted=MASK: initial bitmask of sensors to stream (bits match
+	 * HAKIOS_MOTION_*, e.g. 0x7f for all seven); default 0x69 (accel, light, steps, pick-up).
+	 */
+	if (PE_parse_boot_argn("sensors_wanted", &mask, sizeof(mask))) {
+		wanted = mask & ((1u << HAKIOS_MOTION_SENSORS) - 1u);
 	}
 	if (transport == NULL || ssc.runs) {
 		return;

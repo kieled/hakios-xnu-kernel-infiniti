@@ -46,6 +46,7 @@
 #include <sys/board/motion.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include "board.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -153,14 +154,17 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
 
 #define FRPC_STREAM             0x1803
-#define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
 #define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
 
 static struct {
-	bool found, on;
-	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+	bool found, on, has_alt;
+	uint16_t stream_id, stream_mask;
+	uint16_t alt_id, alt_mask;
+	uint8_t sid, sid_pos;
+	uint32_t page, pages, match, match_alt, context;
+	uint32_t old_smr, old_s2cr, old_smr_alt, old_s2cr_alt, old_sctlr;
 	vm_offset_t tables;             /* the root, one of the second level, POOL_PAGES / 512 of the third */
 } space;
 static vm_offset_t pool;                /* POOL_PAGES of ours */
@@ -169,9 +173,31 @@ static uint32_t pool_used = CALL_BYTES; /* what apps_mem has given the DSP, behi
 static bool
 space_find(void)
 {
+	const struct hakios_board *board = hakios_board();
 	bool used[256] = { false };
-	uint32_t scr0 = get(&apps_smmu, SMMU_SCR0), idr0 = get(&apps_smmu, SMMU_IDR0), idr1 = get(&apps_smmu, SMMU_IDR1);
-	uint32_t matches = idr0 & 0xff, contexts = idr1 & 0xff;
+	uint32_t scr0, idr0, idr1, matches, contexts;
+
+	if (board != NULL && board->smmu.apps != 0) {
+		apps_smmu.phys = board->smmu.apps;
+	}
+	if (board != NULL && board->smmu.fastrpc_stream[0] != 0) {
+		space.stream_id = board->smmu.fastrpc_stream[0];
+		space.stream_mask = board->smmu.fastrpc_stream[1];
+	} else {
+		space.stream_id = FRPC_STREAM;
+		space.stream_mask = 0;
+	}
+	space.has_alt = board != NULL && board->smmu.fastrpc_stream_alt[0] != 0;
+	space.alt_id = space.has_alt ? board->smmu.fastrpc_stream_alt[0] : 0;
+	space.alt_mask = space.has_alt ? board->smmu.fastrpc_stream_alt[1] : 0;
+	space.sid = (board != NULL && board->smmu.fastrpc_sid != 0) ? board->smmu.fastrpc_sid : (uint8_t)(space.stream_id & 0xf);
+	space.sid_pos = (board != NULL && board->smmu.fastrpc_sid_pos != 0) ? board->smmu.fastrpc_sid_pos : 32;
+
+	scr0 = get(&apps_smmu, SMMU_SCR0);
+	idr0 = get(&apps_smmu, SMMU_IDR0);
+	idr1 = get(&apps_smmu, SMMU_IDR1);
+	matches = idr0 & 0xff;
+	contexts = idr1 & 0xff;
 
 	if (scr0 & 1u << 3) {
 		tell("fastrpc: this SMMU numbers its streams with 16 bits, which nothing here is written for\n");
@@ -184,26 +210,36 @@ space_find(void)
 		return false;
 	}
 	space.match = ~0u;
+	space.match_alt = ~0u;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = get(&apps_smmu, SMMU_SMR(n)), s2cr = get(&apps_smmu, SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ FRPC_STREAM) & ~mask) == 0) {
-				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
-				    "somebody's, and is left alone\n", n, FRPC_STREAM, stream, mask, s2cr);
+			if (((stream ^ space.stream_id) & ~(mask | space.stream_mask)) == 0) {
+				tell("fastrpc: match register %u covers stream %#x/%#x already (stream %#x mask %#x, s2cr %#x): it is "
+				    "somebody's, and is left alone\n", n, space.stream_id, space.stream_mask, stream, mask, s2cr);
+				return false;
+			}
+			if (space.has_alt && ((stream ^ space.alt_id) & ~(mask | space.alt_mask)) == 0) {
+				tell("fastrpc: match register %u covers alt stream %#x/%#x already (stream %#x mask %#x, s2cr %#x): it is "
+				    "somebody's, and is left alone\n", n, space.alt_id, space.alt_mask, stream, mask, s2cr);
 				return false;
 			}
 		} else if (space.match == ~0u) {
 			space.match = n;
 			space.old_smr = smr;
 			space.old_s2cr = s2cr;
+		} else if (space.has_alt && space.match_alt == ~0u) {
+			space.match_alt = n;
+			space.old_smr_alt = smr;
+			space.old_s2cr_alt = s2cr;
 		}
 	}
 	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
 	}
-	if (space.match == ~0u || space.context >= contexts) {
+	if (space.match == ~0u || (space.has_alt && space.match_alt == ~0u) || space.context >= contexts) {
 		tell("fastrpc: the SMMU has no match register or no context left\n");
 		return false;
 	}
@@ -223,6 +259,7 @@ space_on(void)
 {
 	uint64_t *root, *second, table_root;
 	uint32_t thirds = POOL_PAGES / 512, smr = SMMU_SMR(space.match), s2cr = SMMU_S2CR(space.match);
+	uint32_t smr_val = (1u << 31) | ((uint32_t)space.stream_mask << 16) | space.stream_id;
 
 	if (kmem_alloc(kernel_map, &space.tables, (2 + thirds) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -269,15 +306,31 @@ space_on(void)
 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
 	space.on = true;
 	put(&apps_smmu, s2cr, space.context);
-	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
-	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+	put(&apps_smmu, smr, smr_val);
+	if (get(&apps_smmu, smr) != smr_val || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
-		    space.context);
+		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x/%#x is not going through context %u\n",
+		    space.stream_id, space.stream_mask, space.context);
 		return false;
 	}
-	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
-	    FRPC_STREAM, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
+	if (space.has_alt) {
+		uint32_t smr2 = SMMU_SMR(space.match_alt), s2cr2 = SMMU_S2CR(space.match_alt);
+		uint32_t smr2_val = (1u << 31) | ((uint32_t)space.alt_mask << 16) | space.alt_id;
+
+		put(&apps_smmu, s2cr2, space.context);
+		put(&apps_smmu, smr2, smr2_val);
+		if (get(&apps_smmu, smr2) != smr2_val || (get(&apps_smmu, s2cr2) & 0x300ff) != space.context) {
+			tell("fastrpc: THE SMMU DID NOT TAKE ALT STREAM %#x/%#x on match register %u\n", space.alt_id, space.alt_mask,
+			    space.match_alt);
+			return false;
+		}
+		tell("fastrpc: streams %#x/%#x (SMR %u) and %#x/%#x (SMR %u) go through context %u of the SMMU (sid %u << %u): %u KB at %#llx\n",
+		    space.stream_id, space.stream_mask, space.match, space.alt_id, space.alt_mask, space.match_alt, space.context,
+		    space.sid, space.sid_pos, POOL_PAGES * 4, FRPC_ADDRESSES);
+	} else {
+		tell("fastrpc: stream %#x/%#x goes through context %u of the SMMU (match register %u, sid %u << %u): %u KB of ours at %#llx for the DSP\n",
+		    space.stream_id, space.stream_mask, space.context, space.match, space.sid, space.sid_pos, POOL_PAGES * 4, FRPC_ADDRESSES);
+	}
 	return true;
 }
 
@@ -308,6 +361,10 @@ space_off(void)
 	space_faults("at the end");
 	put(&apps_smmu, SMMU_SMR(space.match), space.old_smr);
 	put(&apps_smmu, SMMU_S2CR(space.match), space.old_s2cr);
+	if (space.has_alt) {
+		put(&apps_smmu, SMMU_SMR(space.match_alt), space.old_smr_alt);
+		put(&apps_smmu, SMMU_S2CR(space.match_alt), space.old_s2cr_alt);
+	}
 	put(&apps_smmu_context, SMMU_CB_SCTLR, space.old_sctlr);
 	space.on = false;
 }
@@ -316,7 +373,7 @@ space_off(void)
 static uint64_t
 dsp_address(vm_offset_t at)
 {
-	return FRPC_STREAM_BITS | (FRPC_ADDRESSES + (at - pool));
+	return ((uint64_t)space.sid << space.sid_pos) | (FRPC_ADDRESSES + (at - pool));
 }
 
 static void
@@ -441,7 +498,7 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 	}
 	flush(pool, at);
 	frpc.sequence = frpc.sequence >= 255 ? 1 : frpc.sequence + 1;
-	frpc.context = (uint64_t)frpc.sequence << 4 | SENSORS_PD;
+	frpc.context = (uint64_t)frpc.sequence << 6 | SENSORS_PD;
 	frpc.answered = false;
 	message = (struct frpc_message){
 		.process = kernel ? 0 : OUR_PROCESS, .thread = OUR_PROCESS + 1, .context = frpc.context, .handle = handle,
@@ -516,7 +573,7 @@ file_slot(void)
 static const uint8_t *
 file_bytes(const char *path, uint64_t *size)
 {
-	char name[200];
+	char name[256];
 
 	snprintf(name, sizeof(name), "sensors/%s", path);
 	return hakios_adsp_fw_file(name, size);
@@ -1073,6 +1130,7 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		args[2] = (struct frpc_arg){ prim_out, sizeof(prim_out) };
 		args[3] = (struct frpc_arg){ in_packed, NEXT_IN };
 		error = frpc_call(HANDLE_LISTENER, SCALARS(4, 2, 2), args, false, &value);
+		space_faults("during serve");
 		if (error != 0 || value != 0) {
 			tell("fastrpc: next2: %s (the DSP says %d): the sensors' domain is no longer served\n", error ? "NOT ANSWERED" : "refused",
 			    value);

@@ -19,6 +19,7 @@ struct elf_segment {
 #define MDT_SEGMENT             32                              /* one entry of the table */
 #define MDT_LOAD                1                               /* a segment's type: one that is loaded */
 #define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)      /* the segment that is the block of hashes */
+#define MDT_RELOCATABLE         0x08000000u                     /* p_flags: segment paddr is relocated to reserved memory */
 
 /*
  * How many segments the header file describes, when it is one: a 32-bit little-endian ELF whose table of
@@ -61,6 +62,13 @@ mdt_loaded(const struct elf_segment *segment)
 	return segment->type == MDT_LOAD && !MDT_HASH(segment->flags) && segment->memory_size != 0;
 }
 
+/* Is this a relocatable segment (Linux: QCOM_MDT_RELOCATABLE)? */
+static inline bool
+mdt_relocatable(const struct elf_segment *segment)
+{
+	return (segment->flags & MDT_RELOCATABLE) != 0;
+}
+
 /* Does a loaded segment lie wholly in the memory [base, base + size), with no more in its file than in memory? */
 static inline bool
 mdt_within(const struct elf_segment *segment, uint64_t base, uint64_t size)
@@ -97,6 +105,30 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 	*hashes = seen == 1 ? found.file_size : 0;
 	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
+}
+
+/*
+ * Like mdt_header_whole(), but also accepts split-ELF headers (SM8550..SM8850) where the hash segment's
+ * ELF p_offset points into the unsplit image (>= table_end) while the .mdt file stores the hash segment
+ * immediately after the program header table (table_end + hash_file_size == size).
+ */
+static inline bool
+mdt_header_whole_split(const uint8_t *header, uint32_t count, uint64_t size, uint32_t *hashes)
+{
+	struct elf_segment segment, found = { 0 };
+	uint64_t table_end = MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count;
+	uint32_t seen = 0;
+
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (MDT_HASH(segment.flags)) {
+			found = segment;
+			seen++;
+		}
+	}
+	*hashes = seen == 1 ? found.file_size : 0;
+	return seen == 1 && found.file_size != 0 && found.offset >= table_end &&
+	       table_end + found.file_size == size;
 }
 
 #endif /* HAKIOS_MDT_H */

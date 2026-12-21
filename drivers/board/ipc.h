@@ -53,6 +53,8 @@ qmp_box_usable(uint32_t box, uint32_t size, uint64_t block)
 }
 
 /* the doorbells' registers */
+#define IPCC_CONFIG             0x08            /* bit 0: CLEAR_ON_RECV_RD */
+#define IPCC_CLEAR_ON_RECV_RD   1u
 #define IPCC_SEND               0x0c            /* write client << 16 | signal: ring it */
 #define IPCC_RECEIVED           0x10            /* who rang us, the same way; all ones: nobody */
 #define IPCC_ENABLE             0x14            /* write: hear that client's signal */

@@ -175,6 +175,8 @@ struct hakios_board {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
 		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t fastrpc_stream[2], fastrpc_stream_alt[2];
+		uint8_t fastrpc_sid, fastrpc_sid_pos;   /* FastRPC CB SID and shift in DSP IOVA (0: legacy low-4-bits << 32) */
 	} smmu;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
@@ -364,7 +366,11 @@ struct hakios_board {
 		const char *firmware;           /* the root's directory with the DSP's image (adsp.mdt and its parts) */
 		uint32_t memory;                /* where its reserved memory is */
 		uint32_t memory_size;           /* how much of it the image may take */
+		uint32_t dtb_memory;            /* optional split ADSP DTB reserved memory (adsp_dtb.mdt); 0: none */
+		uint32_t dtb_memory_size;
+		uint32_t dtb_pas_id;            /* TrustZone PAS id for adsp_dtb.mdt (e.g. 0x24); 0: none */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
+		uint8_t no_apr;                 /* 1: audio uses GPR/AudioReach instead of APR; skip step 11 */
 	} adsp;
 
 	/* the microphones' codec (board: mic { }) */
