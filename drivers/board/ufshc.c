@@ -97,6 +97,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UFSHC_UTMRLBAU      0x74
 #define UFSHC_UTMRLDBR      0x78
 #define UFSHC_UTMRLRSR      0x80
+#define UFSHC_CONFIG        0xb0        /* UFSHCI 4.0 CONFIG: bit 0 = MCQE (0 = legacy single-doorbell UTRL) */
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
 #define CAP_64AS            (1u << 24)
@@ -1633,8 +1634,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "no device present or the transfer list not ready";
 	} else if ((rsr & 1) == 0) {
 		no = "the transfer list is not running";
-	} else if (ver < 0x200 || ver >= 0x400) {
-		no = "a controller version other than 2.x or 3.x";
+	} else if (ver < 0x200 || ver > 0x400) {
+		no = "a controller version other than 2.x, 3.x or 4.0";
+	} else if (ver >= 0x400 && (hc_read(UFSHC_CONFIG) & 1u) != 0) {
+		no = "controller is in MCQ mode (not legacy single-doorbell UTRL)";
 	} else if (CAP_NUTRS(cap) < SLOTS) {
 		no = "fewer than 32 slots";
 	} else if ((cap & CAP_64AS) == 0) {
