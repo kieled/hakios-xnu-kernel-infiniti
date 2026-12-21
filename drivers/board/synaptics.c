@@ -191,6 +191,8 @@ pmic_write(vm_offset_t ch, uint8_t reg, uint8_t val)
 static const uint8_t avdd_regs[] = { 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 };
 static uint8_t avdd_saved[sizeof(avdd_regs)];
 static bool avdd_changed;
+static uint32_t analog_pin_cfg, analog_pin_io;
+static bool analog_pin_saved;
 
 static bool
 avdd_map_spmi(bool want_write)
@@ -296,6 +298,11 @@ avdd_off(void)
 	if (WIRED->analog_supply != NULL) {
 		supply_off(WIRED->analog_supply, &analog_supply_at);
 	}
+	if (analog_pin_saved && WIRED->analog_enable >= 0) {
+		wr(GPIO_IO((unsigned)WIRED->analog_enable), analog_pin_io & 2);
+		wr(GPIO_CFG((unsigned)WIRED->analog_enable), analog_pin_cfg);
+		analog_pin_saved = false;
+	}
 }
 
 /* ---- clocks (GCC) ------------------------------------------------------------------------------ */
@@ -323,8 +330,24 @@ avdd_off(void)
 
 #include "qcom_cc.h"
 
+static void
+synaptics_gcc_lock(void)
+{
+	if (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+		hakios_gcc_lock();
+	}
+}
+
+static void
+synaptics_gcc_unlock(void)
+{
+	if (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+		hakios_gcc_unlock();
+	}
+}
+
 static uint32_t se_source_hz, se_clock_select;
-static struct hakios_cc gcc_cc = { .name = "gcc" };
+static struct hakios_cc gcc_cc = { .name = "gcc", .vote_lock = synaptics_gcc_lock, .vote_unlock = synaptics_gcc_unlock };
 static struct hakios_cc_journal gcc_journal;
 
 #define GENI_SPI_NAME           "synaptics"
@@ -785,6 +808,11 @@ pins_record(void)
 		pin_number[i] = pins[i];
 		pin_found_cfg[i] = rd(GPIO_CFG(pins[i]));
 		pin_found_io[i] = rd(GPIO_IO(pins[i]));
+	}
+	if (WIRED->analog_enable_ppid == 0 && WIRED->analog_supply == NULL && WIRED->analog_enable >= 0) {
+		analog_pin_cfg = rd(GPIO_CFG((unsigned)WIRED->analog_enable));
+		analog_pin_io = rd(GPIO_IO((unsigned)WIRED->analog_enable));
+		analog_pin_saved = true;
 	}
 	__atomic_store_n(&pins_found, true, __ATOMIC_SEQ_CST);
 }

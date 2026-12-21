@@ -548,6 +548,11 @@ class Check(Sandbox):
                 ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000001>;\n\t};\n};\n', 'whole pages'),
                 ('/ {\n\tadsp {\n\t\tfirmware = "/fw/../etc";\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000000>;\n\t};\n};\n', 'without slashes'),
                 ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0x86700123>;\n\t\tmemory-size = <0x3000000>;\n\t};\n};\n', 'on a page'),
+                ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0xff000000>;\n\t\tmemory-size = <0x2000000>;\n\t};\n};\n', 'overflows 32 bits'),
+                ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0xa1400000>;\n\t\tmemory-size = <0x5000000>;\n\t\tdtb-memory = <0xa1380000>;\n\t\tdtb-memory-size = <0x80000>;\n\t\tdtb-pas-id = <0x24>;\n\t};\n};\n', None),
+                ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0xa1400000>;\n\t\tmemory-size = <0x5000000>;\n\t\tdtb-memory = <0xa1380000>;\n\t\tdtb-memory-size = <0x80000>;\n\t\tdtb-pas-id = <1>;\n\t};\n};\n', 'must not be 0 or 1'),
+                ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0xa1400000>;\n\t\tmemory-size = <0x5000000>;\n\t\tdtb-memory = <0xa1400000>;\n\t\tdtb-memory-size = <0x80000>;\n\t\tdtb-pas-id = <0x24>;\n\t};\n};\n', 'overlaps memory'),
+                ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0xa1400000>;\n\t\tmemory-size = <0x5000000>;\n\t\tdtb-memory = <0xfffc0000>;\n\t\tdtb-memory-size = <0x80000>;\n\t\tdtb-pas-id = <0x24>;\n\t};\n};\n', 'overflows 32 bits'),
                 ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory-size = <0x3000000>;\n\t};\n};\n', '"memory" is missing'),
                 ('/ {\n\tadsp {\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000000>;\n\t};\n};\n', '"firmware" is missing')):
             with self.subTest(section=section):
@@ -560,6 +565,55 @@ class Check(Sandbox):
         self.assertIn('.adsp = { .firmware = "fw-audio-phone", .memory = 0x86700000, .memory_size = 0x03000000, '
                       '.charge_counter_divisor = 1 },',
                       boards.table_text(*boards.load()))
+
+    def test_audit_schema_invariants(self):
+        # core-mpidr validation and platforms.h emission
+        self.soc('core-shift = <8>;', 'core-shift = <8>;\n\t\tcore-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10100>;')
+        self.assertEqual(self.problems(), '')
+        plat = boards.platforms_text(*boards.load())
+        self.assertIn('.has_core_mpidr = 1,', plat)
+        self.assertIn('.core_mpidr = { 0x0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100 },', plat)
+        self.soc('core-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10100>;', 'core-mpidr = <0x0 0x100>;')
+        self.assertIn('core-mpidr has 2 entries, platform has 8 cores', self.problems())
+        self.soc('core-mpidr = <0x0 0x100>;', 'core-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10000>;')
+        self.assertIn('distinct 24-bit MPIDR values', self.problems())
+        self.soc('core-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10000>;\n\t\t', '')
+        # FastRPC stream validation
+        self.soc('\tthermal {', '\tsmmu {\n\t\tapps = <0x15000000>;\n\t\tfastrpc-stream = <0x1005 0x80>;\n'
+                 '\t\tfastrpc-stream-alt = <0x1045 0x20>;\n\t\tfastrpc-sid = <5>;\n\t\tfastrpc-sid-pos = <56>;\n\t};\n\tthermal {')
+        self.assertEqual(self.problems(), '')
+        self.soc('fastrpc-stream-alt = <0x1045 0x20>;', 'fastrpc-stream-alt = <0x1085 0x20>;')
+        self.assertIn('must not overlap', self.problems())
+        self.soc('fastrpc-stream-alt = <0x1085 0x20>;', 'fastrpc-stream-alt = <0x1045 0x20>;')
+        self.soc('fastrpc-sid = <5>;', 'fastrpc-sid = <0>;')
+        self.assertIn('fastrpc-sid is 1 to 255', self.problems())
+        self.soc('fastrpc-sid = <0>;', 'fastrpc-sid = <5>;')
+        self.soc('fastrpc-sid-pos = <56>;', 'fastrpc-sid-pos = <16>;')
+        self.assertIn('fastrpc-sid-pos is a bit shift, 32 to 56', self.problems())
+        self.soc('fastrpc-sid-pos = <16>;', 'fastrpc-sid-pos = <56>;')
+        # SPMI cnfg-bus1 and haptic-hv / haptic mutual exclusion
+        self.soc('\tthermal {', '\tspmi {\n\t\tcore = <0xc400000>;\n\t\tcnfg = <0xc42a000>;\n'
+                 '\t\tobserver = <0xc4c0000>;\n\t\tchannels = <0xc900000>;\n\t\tcnfg-bus1 = <0xc43b000>;\n\t};\n\tthermal {')
+        self.assertIn('cnfg-bus1 goes with channel-map', self.problems())
+        self.soc('cnfg-bus1 = <0xc43b000>;', 'channel-map = <0xc403000>;\n\t\tcnfg-bus1 = <0xc43b001>;')
+        self.assertIn('cnfg-bus1 is a nonzero page address', self.problems())
+        self.soc('cnfg-bus1 = <0xc43b001>;', 'cnfg-bus1 = <0xc43b000>;')
+        self.assertEqual(self.problems(), '')
+        path = self.dir / 'devices/phone/board.dts'
+        base_board = path.read_text()
+        path.write_text(base_board + '/ {\n\thaptic-hv {\n\t\tcfg-ppid = <0x7f0>;\n\t\tptn-ppid = <0x7f1>;\n'
+                        '\t\tspmi-bus = <1>;\n\t\tvmax-mv = <1600>;\n\t\tlra-period-us = <7692>;\n\t};\n};\n')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.spmi_bus_set = true, .spmi_bus = 1,', boards.table_text(*boards.load()))
+        self.soc('\t\tcnfg-bus1 = <0xc43b000>;\n', '')
+        self.assertIn('spmi-bus = 1 needs cnfg-bus1', self.problems())
+        self.soc('channel-map = <0xc403000>;', 'channel-map = <0xc403000>;\n\t\tcnfg-bus1 = <0xc43b000>;')
+        # Haptic mutual exclusion
+        self.soc('\tthermal {', '\tpins {\n\t\ttlmm = <0xf100000>;\n\t};\n\tthermal {')
+        path.write_text(base_board.replace('"cpufreq-epss"', '"haptic-aw86927", "haptic-qcom-hv"') +
+                        '/ {\n\thaptic {\n\t\tsda = <1>;\n\t\tscl = <2>;\n\t\treset = <3>;\n\t\tinterrupt = <4>;\n\t\tf0-calibration = <1>;\n\t};\n'
+                        '\thaptic-hv {\n\t\tcfg-ppid = <0x7f0>;\n\t\tptn-ppid = <0x7f1>;\n\t\tvmax-mv = <1600>;\n\t\tlra-period-us = <7692>;\n\t};\n};\n')
+        self.assertIn('drivers of different haptic motors', self.problems())
 
     def test_a_gpu_is_described_in_full(self):
         path = self.dir / 'devices/phone/board.dts'

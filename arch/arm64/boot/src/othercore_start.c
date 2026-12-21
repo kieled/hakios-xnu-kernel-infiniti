@@ -61,15 +61,8 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 static int
 uefi_has_other_active_core(uint64_t this_mpidr)
 {
-	for (int core = 0; core < PLAT->cores; core++) {
-		uint64_t mpidr = (uint64_t)core << PLAT->core_shift;
-
-		if (mpidr != this_mpidr && psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0) == 0) {
-			return 1;
-		}
-	}
-	for (int core = 0; core < PLAT->cores; core++) {
-		uint64_t mpidr = (1ULL << 16) | ((uint64_t)core << PLAT->core_shift);
+	for (int core = 0; core < PLAT->cores && core < 8; core++) {
+		uint64_t mpidr = platform_core_mpidr(PLAT, core);
 
 		if (mpidr != this_mpidr && psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0) == 0) {
 			return 1;

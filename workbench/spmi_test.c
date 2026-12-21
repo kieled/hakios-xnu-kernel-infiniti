@@ -440,15 +440,54 @@ statuses(void)
 	CHECK(SAME(hakios_spmi_problem(STATUS_DONE | STATUS_DENIED | STATUS_FAILURE), SPMI_SAYS_DENIED), "refused comes before failed");
 }
 
+/* version 8 bus 1: cnfg_bus1 selects bus 1's owner table; rejected if cnfg_bus1 is absent */
+static void
+v8_bus1(void)
+{
+	static struct hakios_board copy;
+
+	version_8();
+	copy = *hakios_board();
+	found = &copy;
+	spmi.bus_channels[0] = 24;
+	spmi.bus_channels[1] = 40;
+	CHECK(!hakios_spmi_map_bus(&arb, 1), "bus 1 refused without cnfg_bus1");
+	copy.spmi.cnfg_bus1 = copy.spmi.cnfg + 0x10000;
+	spmi.cnfg_bus1 = copy.spmi.cnfg_bus1;
+	spmi_channel(24 + 5, &chip, 3);
+	spmi_channel(24 + 9, &chip, 3);
+	spmi.owner_bus1[9] = 0;
+	spmi.owner_bus1[5] = 2;
+	CHECK(hakios_spmi_map_bus(&arb, 1) && arb.first == 24 && arb.channels == 40, "bus 1 mapped with cnfg_bus1");
+	CHECK(SPMI_ID_OF(hakios_spmi_channel_map(&arb, 9)) == chip.id, "bus 1 channel map offset by bus 0 count");
+	CHECK(hakios_spmi_channel_owner(&arb, 9) == 0 && hakios_spmi_channel_owner(&arb, 5) == 2,
+	    "owners read from cnfg_bus1: %u, %u", hakios_spmi_channel_owner(&arb, 9), hakios_spmi_channel_owner(&arb, 5));
+	CHECK(hakios_spmi_write(hakios_spmi_map_write(&arb, 9), 0x46, 0x55) == NULL && spmi_get(&chip, 0x46) == 0x55,
+	    "write through bus 1 channel uses owner_bus1");
+	CHECK(spmi.elsewhere == 0 && spmi.past_the_table == 0, "no stray accesses");
+}
+
+/* version 7 explicit bus selection: only the SoC's configured bus is accepted */
+static void
+v7_map_bus(void)
+{
+	version_7(1, 1);
+	CHECK(hakios_spmi_map_bus(&arb, 1), "v7 bus 1 matches board->spmi.bus == 1");
+	CHECK(!hakios_spmi_map_bus(&arb, 0), "v7 bus 0 rejected when board->spmi.bus == 1");
+	version_7(0, 0);
+	CHECK(hakios_spmi_map_bus(&arb, 0), "v7 bus 0 matches board->spmi.bus == 0");
+	CHECK(!hakios_spmi_map_bus(&arb, 1), "v7 bus 1 rejected when board->spmi.bus == 0");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "mapped", mapped }, { "channels_not_said", channels_not_said }, { "another_soc", another_soc }, { "no_arbiter", no_arbiter }, { "another_version", another_version },
 		{ "reads", reads }, { "writes", writes }, { "channel_found", channel_found }, { "several_written", several_written }, { "no_answer", no_answer }, { "statuses", statuses },
-		{ "v8_mapped", v8_mapped }, { "v8_reads_and_writes", v8_reads_and_writes }, { "v8_not_taken", v8_not_taken },
+		{ "v8_mapped", v8_mapped }, { "v8_reads_and_writes", v8_reads_and_writes }, { "v8_not_taken", v8_not_taken }, { "v8_bus1", v8_bus1 },
 		{ "v7_mapped", v7_mapped }, { "v7_reads_and_writes", v7_reads_and_writes }, { "v7_first_bus", v7_first_bus },
-		{ "v7_not_taken", v7_not_taken }, { "second_bus_of_version_5", second_bus_of_version_5 },
+		{ "v7_not_taken", v7_not_taken }, { "v7_map_bus", v7_map_bus }, { "second_bus_of_version_5", second_bus_of_version_5 },
 	};
 
 	if (argc < 2) {

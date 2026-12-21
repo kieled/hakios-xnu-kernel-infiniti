@@ -316,7 +316,7 @@ static const struct {
 	{ "sysctl", "NAME[=VALUE]... | -a [PREFIX] the kernel's values, set if given; all of them", command_sysctl },
 	{ "vm", "the virtual memory's pages and faults (host_statistics64)", command_vm },
 	{ "random", "[KB] the kernel's random bytes (getentropy, /dev/random), their values counted", command_random },
-	{ "dmesg", "[LINES] the kernel's latest messages", command_dmesg },
+	{ "dmesg", "[LINES|FILTER] the kernel's latest messages", command_dmesg },
 	{ "uptime", "how long the kernel has run", command_uptime },
 	{ "date", "the date and time, UTC", command_date },
 	{ NULL, "files", NULL },

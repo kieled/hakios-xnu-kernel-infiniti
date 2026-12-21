@@ -14,10 +14,11 @@ static struct spmi_peripheral en;
 static bool on_second_bus;
 static struct spmi_peripheral namesake;
 static unsigned namesake_reads;
-static uint32_t engine[0x1000], clocks[0x60000 / 4];
+static uint32_t engine[0x1000], clocks[0x100000 / 4];
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
 static unsigned loopbacks, rx_cancels;
-static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
+static unsigned rpmh_locks, spmi_locks, gcc_locks, lock_at_return, power_steps;
+static bool peri_mode, peri_bus1, peri_keep_on, peri_no_wakeup, peri_woke;
 static bool in_return, silent, wrong_protocol, stuck_clock, stuck_tx, bad_reset, short_version, cc_version, garbled;
 /* the engine's clocks off until the driver votes for them, and its registers read meanwhile (none is to be: such a read
  * can hang the bus); the engine's command cancelled or aborted, and started */
@@ -71,6 +72,8 @@ void hakios_rpmh_lock(void) { rpmh_locks++; lock_at_return += in_return; }
 void hakios_rpmh_unlock(void) { CHECK(rpmh_locks > 0, "RPMh lock balanced"); rpmh_locks--; }
 void hakios_spmi_lock(void) { spmi_locks++; lock_at_return += in_return; }
 void hakios_spmi_unlock(void) { CHECK(spmi_locks > 0, "SPMI lock balanced"); spmi_locks--; }
+void hakios_gcc_lock(void) { gcc_locks++; lock_at_return += in_return; }
+void hakios_gcc_unlock(void) { CHECK(gcc_locks > 0, "GCC lock balanced"); gcc_locks--; }
 
 static void
 pmic_looked(struct spmi_peripheral *p __unused, uint8_t reg)
@@ -88,7 +91,9 @@ pmic_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 {
 	CHECK(pmic_reads == 0x7f, "all seven GPIO registers inspected before writes");
 	CHECK(in_return || spmi_locks == 1, "SPMI write serialized");
-	CHECK(reg == 0x44 || reg == 0x40 || reg == 0x46, "only GPIO output/mode/enable written: %#x", reg);
+	CHECK(reg == 0x44 || reg == 0x40 || reg == 0x46 ||
+	    (b->bluetooth.enable_power_source_set && (reg == 0x41 || reg == 0x42)),
+	    "only GPIO output/mode/enable/power-source written: %#x", reg);
 	CHECK(reg != 0x44 || value == 0 || value == 0x80, "valid output source");
 	CHECK(power_steps == 7, "six supplies then RF clock before enable (%u)", power_steps);
 	p->reg[reg] = value;
@@ -158,6 +163,40 @@ peer(void)
 		done_after = tx_size;
 		return;
 	}
+	if (peri_mode && !loopback) {
+		static const uint8_t peri_cmd[] = { 0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00 };
+		static const uint8_t peri_evt[] = {
+			0x34, 0x00, 0xff, 20, 0x00, 0x01, 0x00, 0xf0, 0xff, 0x00, 0x05, 0x00,
+			0x50, 0x77, 0x00, 0x00, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11,
+		};
+		if (!peri_woke && tx_size == 1 && tx[0] == 0xfd) {
+			if (!peri_no_wakeup) {
+				rx[0] = 0xfc;
+				rx_size = 1;
+				rx_pos = 0;
+				peri_woke = true;
+			} else {
+				rx_size = 0;
+				rx_pos = 0;
+			}
+			engine[0x610 / 4] = 1;
+			return;
+		}
+		if (peri_woke && tx_size == sizeof(peri_cmd) && !memcmp(tx, peri_cmd, sizeof(peri_cmd))) {
+			tx_commands++;
+			memcpy(rx, peri_evt, sizeof(peri_evt));
+			rx_size = sizeof(peri_evt);
+			rx_pos = 0;
+			engine[0x610 / 4] = 1;
+			return;
+		}
+		if (peri_no_wakeup) {
+			rx_size = 0;
+			rx_pos = 0;
+			engine[0x610 / 4] = 1;
+			return;
+		}
+	}
 	if (loopback) {
 		static const uint8_t probe[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
 		loopbacks++;
@@ -165,8 +204,8 @@ peer(void)
 		CHECK(engine[0x22c / 4] == 3, "TX/RX and RFR/CTS loopback enabled");
 	}
 	CHECK(loopbacks >= 1 && loopbacks <= 4, "one probe per UART configuration");
-	CHECK(read_starts == 2 * loopbacks - loopback, "RX setup and loopback restart before TX (%u)", read_starts);
-	CHECK(rx_cancels == 2 * loopbacks - 1 - loopback, "RX cancelled after probe and between configurations (%u)", rx_cancels);
+	CHECK(read_starts == 2 * loopbacks - loopback + (peri_mode ? 1u : 0u), "RX setup and loopback restart before TX (%u)", read_starts);
+	CHECK(rx_cancels == 2 * loopbacks - 1 - loopback + (peri_mode ? 1u : 0u), "RX cancelled after probe and between configurations (%u)", rx_cancels);
 	CHECK(engine[0x25c / 4] == (loopbacks % 2 ? 0u : 2u) && engine[0x2ac / 4] == 0,
 	    "CTS/RTS enabled in first/third configuration, CTS ignored in second/fourth");
 	CHECK(engine[0x48 / 4] == (loopbacks <= 2 ? 0x41u : 0x21u) && engine[0x4c / 4] == engine[0x48 / 4],
@@ -176,8 +215,10 @@ peer(void)
 	    (loopback || !engine[0x22c / 4]) && engine[0x294 / 4] == 160, "UART 8N1, loopback disabled for HCI, stale count");
 	CHECK(!(engine[0x258 / 4] & 1) && !engine[0xe18 / 4] && engine[0x810 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 3 &&
 	    engine[0x814 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 2 && !engine[0x80c / 4], "FIFO mode/watermarks");
+	static const uint32_t peri_pulls[4] = { 0, 1, 3, 0 };
 	for (unsigned i = 0; i < 4; i++) {
-		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == (uint32_t)b->bluetooth.uart_function << 2, "board UART pin function");
+		uint32_t expect_cfg = ((uint32_t)b->bluetooth.uart_function << 2) | (b->bluetooth.peri_rom ? peri_pulls[i] : 0u);
+		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == expect_cfg, "board UART pin function");
 	}
 	if (loopback) {
 		/* Internal engine loopback works even when the external controller is silent. */
@@ -293,9 +334,9 @@ hakios_test_rd(vm_offset_t address)
 		return engine[reg / 4];
 	}
 	if (address == b->bluetooth.wrapper + 4) {
-		return sw_low ? 0x20040000 : 0x20050000;
+		return peri_mode ? 0x30000000 : sw_low ? 0x20040000 : 0x20050000;
 	}
-	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x60000) {
+	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x100000) {
 		unsigned reg = (unsigned)(address - b->clocks.gcc);
 		if (stuck_clock && reg == b->bluetooth.clocks[2]) {
 			return 1u << 31;
@@ -332,6 +373,9 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
 			known |= allowed[i] == reg;
 		}
+		if (b->bluetooth.peri_rom && reg == 0x240) {
+			known = true;
+		}
 		CHECK(known, "write to defined GENI register %#x", reg);
 		if (reg == 0x618) {
 			engine[0x610 / 4] &= ~value;
@@ -350,9 +394,12 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		} else if (reg == 0x630) {
 			CHECK(value == 1u << 27, "UART RX opcode");
 			read_starts++;
+			engine[0x40 / 4] |= 1u << 12;
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;
+			engine[0x40 / 4] &= ~(1u << 12);
+			engine[0x640 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;
 			engine[reg / 4] = value;
 		} else if (reg == 0x700) {
 			CHECK(fifo_words < 16, "a word written to a full TX FIFO");
@@ -371,9 +418,12 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		}
 		return;
 	}
-	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x60000) {
+	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x100000) {
 		unsigned reg = (unsigned)(address - b->clocks.gcc);
-		if (reg == b->bluetooth.vote_register || (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16)) {
+		if (reg == b->bluetooth.vote_register) {
+			CHECK(in_return || gcc_locks == 1, "GCC vote register serialized");
+			clocks[reg / 4] = value;
+		} else if (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16) {
 			clocks[reg / 4] = reg == b->bluetooth.clock_source && !rcg_stuck ? value & ~1u : value;
 		} else {
 			unexpected++;
@@ -462,31 +512,67 @@ setup(void)
 {
 	board = "phone-video";
 	b = hakios_board();
-	if (on_second_bus) {
-		/* the same phone on a chip with the arbiter of workbench/devices/phone-buses: version 7, the second
-		 * bus, this system the arbiter's second */
+	if (on_second_bus || peri_mode) {
 		static struct hakios_board copy;
 
 		copy = *b;
-		for (unsigned i = 0; i < hakios_board_count; i++) {
-			if (!strcmp(hakios_boards[i].name, "phone-buses")) {
-				copy.spmi = hakios_boards[i].spmi;
+		if (on_second_bus) {
+			/* the same phone on a chip with the arbiter of workbench/devices/phone-buses: version 7, the second
+			 * bus, this system the arbiter's second */
+			for (unsigned i = 0; i < hakios_board_count; i++) {
+				if (!strcmp(hakios_boards[i].name, "phone-buses")) {
+					copy.spmi = hakios_boards[i].spmi;
+				}
+			}
+			CHECK(copy.spmi.bus == 1 && copy.spmi.channels, "the arbiter of the phone with two buses");
+		}
+		if (peri_mode) {
+			copy.bluetooth.peri_rom = true;
+			if (peri_keep_on) {
+				copy.bluetooth.supply_keep_on = 1u << 4;
+			}
+			if (peri_bus1) {
+				copy.spmi.core = 0xc400000;
+				copy.spmi.channel_map = 0xc410000;
+				copy.spmi.cnfg = 0xc420000;
+				copy.spmi.cnfg_bus1 = 0xc430000;
+				copy.spmi.observer = 0xc440000;
+				copy.spmi.channels = 0xc460000;
+				copy.spmi.ee = 0;
+				copy.bluetooth.enable_bus_set = true;
+				copy.bluetooth.enable_bus = 1;
+				copy.bluetooth.enable_power_source_set = true;
+				copy.bluetooth.enable_power_source = 1;
 			}
 		}
-		CHECK(copy.spmi.bus == 1 && copy.spmi.channels, "the arbiter of the phone with two buses");
 		found = b = &copy;
 	}
 	spmi.core = b->spmi.core;
 	spmi.cnfg = b->spmi.cnfg;
+	spmi.cnfg_bus1 = b->spmi.cnfg_bus1;
+	spmi.channel_map = b->spmi.channel_map;
 	spmi.channels = b->spmi.channels;
 	spmi.ee = b->spmi.ee;
-	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
+	spmi.observer = b->spmi.channel_map ? b->spmi.observer : b->spmi.observer + 0x10000 * spmi.ee;
+	if (peri_bus1) {
+		spmi.version = 0x80000000;
+		spmi.bus_channels[0] = 24;
+		spmi.bus_channels[1] = 40;
+	}
 	en.id = b->bluetooth.enable_ppid;
 	en.reg[5] = 0x10;
 	en.looked_at = pmic_looked;
 	en.written = pmic_written;
-	spmi_channel(3, &en, 3);          /* another system's alias first */
-	spmi_channel(7, &en, spmi.ee);
+	if (peri_bus1) {
+		/* on v8 bus 1, channels follow bus 0 (24..63), and owner comes from cnfg_bus1 */
+		spmi_channel(24 + 3, &en, 3);
+		spmi_channel(24 + 7, &en, 3);
+		spmi.owner_bus1[3] = 3;
+		spmi.owner_bus1[7] = spmi.ee;
+	} else {
+		spmi_channel(3, &en, 3);          /* another system's alias first */
+		spmi_channel(7, &en, spmi.ee);
+	}
 	if (on_second_bus) {
 		/* 24 channels of the first bus before the second's 40: the arbiter's channels 3 and 7 are the first
 		 * bus's, of a GPIO at the same address, the second of them this system's to write as well */
@@ -560,7 +646,7 @@ packing_and_clock(void)
 	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
 	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = (((b->bluetooth.peri_rom ? 0u : 7u) + i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&
@@ -687,7 +773,8 @@ main(int argc, char **argv)
 	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice",
+	    "peri_ok", "peri_no_wakeup", "peri_bus1_power_source", "peri_keep_on" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -724,6 +811,10 @@ main(int argc, char **argv)
 		odd_name = "nothing.lvl";       /* (the RF clock's name nowhere in the database) */
 	}
 	on_second_bus = !strcmp(scenario, "second_bus");
+	peri_mode = !strncmp(scenario, "peri_", 5);
+	peri_no_wakeup = !strcmp(scenario, "peri_no_wakeup");
+	peri_bus1 = !strcmp(scenario, "peri_bus1_power_source");
+	peri_keep_on = !strcmp(scenario, "peri_keep_on");
 	setup();
 	boot_args = "bt=1";
 	if (!strcmp(scenario, "enable_not_ours")) {
@@ -802,7 +893,7 @@ main(int argc, char **argv)
 		}
 		if (!strcmp(scenario, "not_darwins")) { start_error = ENXIO; }
 		run();
-		if (wrong_protocol || spmi.version == 0x80000000 || !strcmp(scenario, "look") || !strcmp(scenario, "look_clocks_off") ||
+		if (wrong_protocol || !strcmp(scenario, "unsupported_arbiter") || !strcmp(scenario, "look") || !strcmp(scenario, "look_clocks_off") ||
 		    refused != NULL) {
 			CHECK(!en.writes && !rsc.writes && !model.writes && !tx_commands, "inspection/refusal performs no hardware changes");
 			if (clocks_off_until_voted) {
@@ -850,6 +941,30 @@ main(int argc, char **argv)
 			}
 			if (short_version) {
 				CHECK(logged("version response too short (7 bytes)"), "how short, said: %s", log_text);
+			}
+		} else if (peri_mode) {
+			if (peri_no_wakeup) {
+				CHECK(logged("Peri wakeup (0xfd) got no 0xfc reply") && logged("bring-up stopped; powering down") && !en.reg[0x44],
+				    "peri wakeup timeout powers down: %s", log_text);
+			} else {
+				CHECK(logged("Peri WAKE_ACK (0xfc)") &&
+				    logged("Peri product id 0x7750, patch version 0x1234, ROM version 0x5678, SoC id 0x11223344") &&
+				    logged("identification complete"), "peri ROM identified: %s", log_text);
+				CHECK(engine[0x240 / 4] == 0x431c && engine[0x260 / 4] == 0x0004380e && engine[0x264 / 4] == 0x000c3e0e,
+				    "QUPv3 3.x IO_MACRO and Peri packing");
+				if (peri_bus1) {
+					CHECK(en.reg[0x41] == 1 && en.reg[0x42] == 0x05, "enable_power_source written: %#x/%#x", en.reg[0x41], en.reg[0x42]);
+				}
+				unsigned count = rpmh_count;
+				quiesce();
+				if (peri_keep_on) {
+					CHECK(rpmh_count == count + 6, "keep_on rail skipped on quiesce (%u)", rpmh_count - count);
+					for (unsigned i = count; i < rpmh_count; i++) {
+						CHECK(votes[i].address != 0x40404, "supply 4 (keep_on) never voted off");
+					}
+				} else {
+					CHECK(rpmh_count == count + 7, "all rails and RF clock released (%u)", rpmh_count - count);
+				}
 			}
 		} else {
 			CHECK(logged("product id 0x7750, patch version 0x1234, ROM version 0x5678, SoC id 0x11223344"), "decoded version: %s", log_text);
@@ -899,7 +1014,7 @@ main(int argc, char **argv)
 		CHECK(!spmi.past_the_table, "%u reads of the first bus's part of the tables", spmi.past_the_table);
 	}
 	CHECK(!unexpected && !spmi.elsewhere && !model.elsewhere && !rsc.elsewhere, "all traffic inside declared register models");
-	CHECK(!rsc.changed_while_sent && !spmi.denied && !rpmh_locks && !spmi_locks && canary_whole(), "shared transports and database intact");
+	CHECK(!rsc.changed_while_sent && !spmi.denied && !rpmh_locks && !spmi_locks && !gcc_locks && canary_whole(), "shared transports and database intact");
 	fprintf(stderr, "%-20s %s\n", scenario, failures ? "FAILED" : "ok");
 	return failures ? 1 : 0;
 }

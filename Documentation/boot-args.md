@@ -329,8 +329,8 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `haptic` | haptic=5 Configure and serve Darwin's /dev/hakios-haptic (AHSFirmwareReadyNotifier): short taps via FIFO (2-cycle click, ~15.4 ms) and continuous vibrations via DIRECT_PLAY (capped at HAPTIC_MAX_MS = 1000 ms, matching board/haptic.c). |
 | `haptic_effect` | haptic_effect=N For haptic=2/4 FIFO mode: 1=4 samples (~31 ms, effect_0), 2=2 samples (~15 ms, effect_2), |
-| `haptic_mode` | haptic_ms=N Override DIRECT_PLAY duration in ms for haptic_mode=1 (10..250 ms, default 60). |
-| `haptic_ms` | haptic_ms=N Override DIRECT_PLAY duration in ms for haptic_mode=1 (10..250 ms, default 60). |
+| `haptic_mode` | haptic_mode=0\|1 0 (default): FIFO tap; 1: DIRECT_PLAY sine pulse (haptic=2/4). |
+| `haptic_ms` | haptic_ms=N Override DIRECT_PLAY duration in ms in DIRECT_PLAY mode (10..250 ms, default 60). |
 | `haptic_pattern` | haptic_pattern=1 For haptic=2/4: play a distinct multi-pulse on/off rhythm (3 FIFO knocks, 2 DIRECT_PLAY buzzes, 3 FIFO knocks; ~2 s total). |
 | `haptic_settle` | haptic_settle=N Frames at 48 kHz to inspect before a tap starts in haptic=5 (default 256). |
 | `haptic_tap_gain` | haptic_tap_gain=N Fixed tap scale 1..128 for haptic=5 (0 = follow Darwin loudness). |

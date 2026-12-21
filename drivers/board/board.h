@@ -69,7 +69,7 @@ enum {
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics TCM touch controller on SPI, wired as touch { } says (board/synaptics.c) */
-	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics (HAP530_HV/HAP525_HV) over SPMI (board/haptic_qcom_hv.c) */
+	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics (HAP530_HV rev 5.x) over SPMI (board/haptic_qcom_hv.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -253,7 +253,8 @@ struct hakios_board {
 		uint16_t ptn_ppid;              /* HAPTICS_PATTERN peripheral (e.g. 0x7f1) */
 		uint16_t hbst_ppid;             /* HAPTICS_HBOOST peripheral (e.g. 0x7f2); 0: none */
 		uint16_t sdam_ppid;             /* optional hap_cfg_sdam on bus 0 (e.g. 0x09d); 0: none */
-		uint8_t spmi_bus;               /* SPMI bus of cfg/ptn/hbst (0 or 1); 0: primary bus */
+		bool spmi_bus_set;              /* true: board explicitly selected spmi_bus */
+		uint8_t spmi_bus;               /* SPMI bus of cfg/ptn/hbst (0 or 1); when unset, board default bus */
 		uint16_t vmax_mv;               /* steady/DIRECT_PLAY max drive voltage in mV (e.g. 1600) */
 		uint16_t tap_vmax_mv;           /* short FIFO tap max drive voltage in mV (e.g. 3600); 0: use vmax_mv */
 		uint16_t lra_period_us;         /* nominal LRA resonant period in microseconds (e.g. 7692) */
@@ -317,9 +318,11 @@ struct hakios_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
-		uint8_t enable_bus;             /* SPMI bus of enable_ppid (0 or 1); 0: primary bus */
+		bool enable_bus_set;            /* true: board explicitly selected enable_bus */
+		uint8_t enable_bus;             /* SPMI bus of enable_ppid (0 or 1); when unset, board default bus */
 		bool enable_power_source_set;   /* true: configure PMIC GPIO DIG_VIN_CTL (0x41) and disable pull (0x42) */
 		uint8_t enable_power_source;    /* PMIC GPIO power-source (VIN0..VIN3) when enable_power_source_set */
+		bool peri_rom;                  /* true: WCN786x Peri ROM handshake (0xFD wakeup + Peri GETVER) */
 		uint8_t supply_count;
 		uint8_t supply_keep_on;         /* bitmask of supplies[] shared with other subsystems: leave enable vote on at cleanup */
 		const char *supplies[8], *rf_clock;

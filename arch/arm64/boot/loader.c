@@ -60,6 +60,38 @@
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 
+/*
+ * OnePlus/Oplus UEFI (PhoenixDxe) arms a private 60-second EVT_TIMER event
+ * ("Phoenix:Set uefi watchdog time is 60") that calls ResetSystem() unless
+ * ExitBootServices() runs or EFI_OPPO_PHOENIX_PROTOCOL->disable_timer() (+0x18)
+ * cancels and closes it. Disarm it once here so USB-bench sessions stay alive
+ * indefinitely while the Haven virtual watchdog still guards against hangs.
+ */
+static void
+disarm_phoenix_watchdog(void)
+{
+	static const efi_guid phoenix_guid = {
+		0x7d2a39f3, 0x0f8c, 0x47a0, { 0x9b, 0x51, 0xf2, 0x69, 0xb4, 0xba, 0xf9, 0x93 }
+	};
+	struct {
+		uint64_t revision;
+		void *fn1;
+		void *fn2;
+		efi_status (EFIAPI *disable_timer)(void);
+	} *phoenix = NULL;
+
+	if (!EFI_ERROR(BS->locate_protocol(&phoenix_guid, NULL, (void **)&phoenix)) &&
+	    phoenix != NULL && phoenix->disable_timer != NULL) {
+		efi_status ps = phoenix->disable_timer();
+
+		if (EFI_ERROR(ps)) {
+			print("phoenix: failed to disable 60s UEFI watchdog timer (status=%x)\n", ps);
+		} else {
+			print("phoenix: disabled 60s UEFI watchdog timer\n");
+		}
+	}
+}
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -72,29 +104,7 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
 	console_banner();
-	/*
-	 * OnePlus/Oplus UEFI (PhoenixDxe) arms a private 60-second EVT_TIMER event
-	 * ("Phoenix:Set uefi watchdog time is 60") that calls ResetSystem() unless
-	 * ExitBootServices() runs or EFI_OPPO_PHOENIX_PROTOCOL->disable_timer() (+0x18)
-	 * cancels and closes it. Disarm it once here so USB-bench sessions stay alive
-	 * indefinitely while the Haven virtual watchdog still guards against hangs.
-	 */
-	{
-		static const efi_guid phoenix_guid = {
-			0x7d2a39f3, 0x0f8c, 0x47a0, { 0x9b, 0x51, 0xf2, 0x69, 0xb4, 0xba, 0xf9, 0x93 }
-		};
-		struct {
-			uint64_t revision;
-			void *fn1;
-			void *fn2;
-			efi_status (EFIAPI *disable_timer)(void);
-		} *phoenix = NULL;
-		if (!EFI_ERROR(BS->locate_protocol(&phoenix_guid, NULL, (void **)&phoenix)) &&
-		    phoenix != NULL && phoenix->disable_timer != NULL) {
-			efi_status ps = phoenix->disable_timer();
-			print("phoenix: disabled 60s UEFI watchdog timer (status=%x)\n", ps);
-		}
-	}
+	disarm_phoenix_watchdog();
 	print("XNULOADER v3  |  UEFI recovery\n");
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);

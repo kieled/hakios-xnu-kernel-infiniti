@@ -65,6 +65,8 @@ void hakios_hid_post(uint32_t type, uint32_t device, uint64_t time, const void *
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void hakios_rpmh_lock(void);          /* APPS DRV2/TCS0 transaction; thread context only */
 void hakios_rpmh_unlock(void);
+void hakios_gcc_lock(void);           /* shared GCC clock vote register RMW; thread context only */
+void hakios_gcc_unlock(void);
 void hakios_fts_init(void);             /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
 void hakios_ft5x06_init(void);          /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
 void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */

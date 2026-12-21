@@ -751,6 +751,8 @@ rproc_bw(bool on)
  * CE0/SN2/SN0/SH1 on SM8850 (kaanapali.c). Keepalive SN0 stays at a modest floor on release, and SH1
  * (shared with APPS/GIC) is never cleared.
  */
+static bool crypto_bw_held;
+
 static void
 crypto_bw(bool on)
 {
@@ -762,6 +764,9 @@ crypto_bw(bool on)
 	uint32_t sh1 = bcm_address("SH1");
 	const char *problem;
 
+	if (!on && !crypto_bw_held) {
+		return;
+	}
 	if (ce0 != 0) {
 		addrs[n] = ce0;
 		vals[n++] = on ? BCM_VOTE(0x3fff, 0x3fff) : BCM_COMMIT;
@@ -779,10 +784,12 @@ crypto_bw(bool on)
 		vals[n++] = BCM_VOTE(0, 1);
 	}
 	if (n == 0) {
+		crypto_bw_held = false;
 		return;
 	}
 	need(&rsc);
 	problem = hakios_rpmh_send_shared(rsc.base, hakios_board()->rpmh.tcs_offset, addrs, vals, n, leaving);
+	crypto_bw_held = on && problem == NULL;
 	printf("adsp: %u: RPMh crypto_ddr %s (%u BCMs): %s%s\n", step, on ? "on" : "off", n,
 	    problem == NULL ? "done" : "FAILED: ", problem != NULL ? problem : "");
 }
@@ -1318,12 +1325,33 @@ image_mdata_release(struct adsp_image *img, bool unlock)
 	}
 }
 
+/* Shut down the split DTB PAS image when running; only clear dtb_started on confirmed TrustZone success. */
+static bool
+dtb_pas_shutdown(void)
+{
+	uint64_t dtb_ans = ~0ull;
+	int32_t dtb_res;
+
+	if (adsp_dtb_pas_id == 0 || !dtb_started) {
+		return true;
+	}
+	dtb_res = scm("to shut the audio DSP's DTB down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, adsp_dtb_pas_id, 0, 0, &dtb_ans);
+	if (dtb_res != 0 || dtb_ans != 0) {
+		printf("adsp: %u: TRUSTZONE DOES NOT SHUT THE AUDIO DSP'S DTB DOWN (pas %#x): returns %d, answer %#llx\n",
+		    step, adsp_dtb_pas_id, dtb_res, dtb_ans);
+		return false;
+	}
+	dtb_started = false;
+	return true;
+}
+
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
 dsp_shutdown(const char *why)
 {
 	uint64_t answer = ~0ull;
 	int32_t result;
+	bool dtb_ok;
 
 	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
 	if (!leaving) {
@@ -1338,16 +1366,7 @@ dsp_shutdown(const char *why)
 		    answer);
 		return false;
 	}
-	if (adsp_dtb_pas_id != 0 && dtb_started) {
-		uint64_t dtb_ans = ~0ull;
-		int32_t dtb_res = scm("to shut the audio DSP's DTB down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, adsp_dtb_pas_id, 0, 0,
-		    &dtb_ans);
-
-		if (dtb_res != 0 || dtb_ans != 0) {
-			printf("adsp: %u: DTB PAS shutdown returned %d, answer %#llx\n", step, dtb_res, dtb_ans);
-		}
-		dtb_started = false;
-	}
+	dtb_ok = dtb_pas_shutdown();
 	crypto_bw(false);
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
 	need_ipcc();
@@ -1358,7 +1377,9 @@ dsp_shutdown(const char *why)
 	}
 	dsp_started = false;
 	image_mdata_release(&image, false);
-	image_mdata_release(&dtb_image, false);
+	if (dtb_ok) {
+		image_mdata_release(&dtb_image, false);
+	}
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
 	if (rproc_bw_asked) {
 		rproc_bw(false);
@@ -1368,7 +1389,7 @@ dsp_shutdown(const char *why)
 		rails(0);
 		rails_asked = false;
 	}
-	return true;
+	return dtb_ok;
 }
 
 /* ---- step 4: TrustZone takes the header ------------------------------------------------------------ */
@@ -1718,6 +1739,10 @@ step_start(void)
 		printf("adsp: %u: the image is not in place\n", step);
 		return false;
 	}
+	if (dtb_started) {
+		printf("adsp: %u: the audio DSP's DTB was left running after a failed shutdown: not restarting\n", step);
+		return false;
+	}
 	PE_parse_boot_argn("adsp_wait", &wait_seconds, sizeof(wait_seconds));
 	bzero(&last, sizeof(last));
 	have = dsp_words(&last);
@@ -1776,15 +1801,13 @@ step_start(void)
 	}
 	if (!image_written) {
 		if (!image_pas_init(&image) || !image_write_segments(&image)) {
-			image_mdata_release(&image, image.pas_inited);
-			if (adsp_dtb_pas_id != 0 && dtb_started) {
-				uint64_t dtb_ans = ~0ull;
+			bool dtb_ok;
 
-				(void)scm("to shut the audio DSP's DTB down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, adsp_dtb_pas_id, 0, 0,
-				    &dtb_ans);
-				dtb_started = false;
+			image_mdata_release(&image, image.pas_inited);
+			dtb_ok = dtb_pas_shutdown();
+			if (dtb_ok) {
+				image_mdata_release(&dtb_image, false);
 			}
-			image_mdata_release(&dtb_image, false);
 			crypto_bw(false);
 			mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
 			rproc_bw(false);
@@ -1802,16 +1825,15 @@ step_start(void)
 	image_written = false;
 	dtb_written = false;
 	if (result != 0 || answer != 0) {
+		bool dtb_ok;
+
 		printf("adsp: %u: TRUSTZONE DOES NOT START THE AUDIO DSP: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
 		image_mdata_release(&image, true);
-		if (adsp_dtb_pas_id != 0 && dtb_started) {
-			uint64_t dtb_ans = ~0ull;
-
-			(void)scm("to shut the audio DSP's DTB down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, adsp_dtb_pas_id, 0, 0, &dtb_ans);
-			dtb_started = false;
+		dtb_ok = dtb_pas_shutdown();
+		if (dtb_ok) {
+			image_mdata_release(&dtb_image, false);
 		}
-		image_mdata_release(&dtb_image, false);
 		crypto_bw(false);
 		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
 		rproc_bw(false);
@@ -3578,6 +3600,8 @@ static bool (*const steps[STEPS])(void) = {
 
 static bool keep;                       /* the DSP and the link stay up while the system runs (adsp_keep, adsp=1) */
 
+extern void hakios_fastrpc_quiesce(void);
+
 static void
 steps_over(uint32_t done)
 {
@@ -3587,14 +3611,18 @@ steps_over(uint32_t done)
 	} else if (dsp_started) {
 		dsp_shutdown("the steps are over");
 	} else {
-		/* Unlock any PAS metadata initialized in step 4 if steps stopped before step 7 (AUTH_AND_RESET). */
-		if (image.pas_inited || dtb_image.pas_inited) {
+		/* Unlock any PAS metadata initialized in step 4 if steps stopped before step 7 (AUTH_AND_RESET),
+		 * and retry DTB shutdown if an earlier teardown left it running. */
+		if (image.pas_inited || dtb_image.pas_inited || dtb_started) {
 			crypto_bw(true);
+		}
+		if (dtb_started) {
+			(void)dtb_pas_shutdown();
 		}
 		if (image.pas_inited || image.mdata != 0) {
 			image_mdata_release(&image, image.pas_inited);
 		}
-		if (dtb_image.pas_inited || dtb_image.mdata != 0) {
+		if (!dtb_started && (dtb_image.pas_inited || dtb_image.mdata != 0)) {
 			image_mdata_release(&dtb_image, dtb_image.pas_inited);
 		}
 		crypto_bw(false);
@@ -3627,6 +3655,12 @@ hakios_adsp_stop(void)
 		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
 		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
 		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
+	} else if (dtb_started) {
+		crypto_bw(true);
+		if (dtb_pas_shutdown()) {
+			image_mdata_release(&dtb_image, false);
+		}
+		crypto_bw(false);
 	}
 	lck_mtx_unlock(&dsp_lock);
 }
@@ -3635,13 +3669,22 @@ hakios_adsp_stop(void)
 void
 hakios_adsp_quiesce(void)
 {
+	bool down = true;
+
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
-	if (!dsp_started) {
-		return;
-	}
 	leaving = true;
 	new_from = ~0u;
-	dsp_shutdown("the kernel is on its way back to the loader");
+	if (dsp_started) {
+		down = dsp_shutdown("the kernel is on its way back to the loader");
+	} else if (dtb_started) {
+		crypto_bw(true);
+		down = dtb_pas_shutdown();
+		crypto_bw(false);
+	}
+	/* Restore FastRPC's SMMU match/context registers only once the DSP is confirmed off. */
+	if (down) {
+		hakios_fastrpc_quiesce();
+	}
 }
 
 static void

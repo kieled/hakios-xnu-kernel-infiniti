@@ -94,6 +94,12 @@ struct hakios_cc {
 	 */
 	bool                    (*put)(const struct hakios_cc *cc, uint32_t offset, uint32_t value, uint32_t check,
 	    const char *name);
+	/*
+	 * Optional serialization for shared vote registers (e.g. GCC QUP vote registers written by
+	 * concurrent peripheral drivers). Bypassed by the driver's callback during single-CPU loader return.
+	 */
+	void                    (*vote_lock)(void);
+	void                    (*vote_unlock)(void);
 };
 
 #ifndef HAKIOS_CC_JOURNAL_SIZE
@@ -264,6 +270,7 @@ hakios_cc_vote_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint3
     const char *name)
 {
 	uint32_t was;
+	bool ok = true;
 
 	if (!hakios_cc_mapped(cc, name)) {
 		return false;
@@ -272,6 +279,9 @@ hakios_cc_vote_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint3
 		hakios_say("cc: %s %s: no bit %u in a vote register\n", cc->name, name, bit);
 		return false;
 	}
+	if (cc->vote_lock != NULL) {
+		cc->vote_lock();
+	}
 	was = rd(cc->base + vote);
 	if (!(was & 1u << bit)) {
 		struct hakios_cc_entry *e = hakios_cc_note(j, cc, name, CC_KIND_VOTE, vote, was);
@@ -279,9 +289,13 @@ hakios_cc_vote_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint3
 		if (e != NULL) {
 			e->bit = 1u << bit;
 		}
-		if (!hakios_cc_write(cc, vote, was | 1u << bit, 1u << bit, name)) {
-			return false;
-		}
+		ok = hakios_cc_write(cc, vote, was | 1u << bit, 1u << bit, name);
+	}
+	if (cc->vote_unlock != NULL) {
+		cc->vote_unlock();
+	}
+	if (!ok) {
+		return false;
 	}
 	if (cbcr != 0 && !hakios_cc_wait(cc, cbcr, CC_CBCR_OFF, 0, CC_BRANCH_US)) {
 		hakios_say("cc: %s %s (vote %#x bit %u) does not come on: %#x\n", cc->name, name, vote, bit, rd(cc->base + cbcr));
@@ -300,9 +314,13 @@ static inline bool __attribute__((unused))
 hakios_cc_votes_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint32_t vote, uint32_t mask, const char *name)
 {
 	uint32_t was;
+	bool ok;
 
 	if (!hakios_cc_mapped(cc, name)) {
 		return false;
+	}
+	if (cc->vote_lock != NULL) {
+		cc->vote_lock();
 	}
 	was = rd(cc->base + vote);
 	if (mask & ~was) {
@@ -318,7 +336,11 @@ hakios_cc_votes_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint
 			}
 		}
 	}
-	return hakios_cc_write(cc, vote, was | mask, mask, name);
+	ok = hakios_cc_write(cc, vote, was | mask, mask, name);
+	if (cc->vote_unlock != NULL) {
+		cc->vote_unlock();
+	}
+	return ok;
 }
 
 /* An RCG's configuration: which of its parents, the divider in halves (2: divide by 1; 0: bypass), and
@@ -548,7 +570,13 @@ hakios_cc_undo(struct hakios_cc_journal *j)
 			wr(cc->base + e->offset, rd(cc->base + e->offset) & ~CC_CBCR_ENABLE);
 			break;
 		case CC_KIND_VOTE:
+			if (cc->vote_lock != NULL) {
+				cc->vote_lock();
+			}
 			wr(cc->base + e->offset, rd(cc->base + e->offset) & ~e->bit);
+			if (cc->vote_unlock != NULL) {
+				cc->vote_unlock();
+			}
 			break;
 		case CC_KIND_RCG:
 			if (e->bit != 0) {

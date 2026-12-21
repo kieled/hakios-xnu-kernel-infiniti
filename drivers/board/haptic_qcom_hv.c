@@ -1,5 +1,5 @@
 /*
- * Qualcomm PMIC High-Voltage Haptics (HAP530_HV / HAP525_HV, "qcom,hv-haptics") over SPMI.
+ * Qualcomm PMIC High-Voltage Haptics (HAP530_HV rev 5.x, "qcom,hv-haptics") over SPMI.
  *
  * Register layout, HAP530_HV workarounds, and playback sequences follow Qualcomm's
  * drivers/input/misc/qcom-hv-haptics.c (OnePlus SM8850 kernel, PMIH010x@7:
@@ -21,7 +21,7 @@
  * Optional debug/tuning boot-args:
  *   haptic_mode=0|1   0 (default): FIFO tap; 1: DIRECT_PLAY sine pulse (haptic=2/4).
  *   haptic_vmax=N     Override drive VMAX in mV for haptic=2/4 (clamped to board max).
- *   haptic_ms=N       Override DIRECT_PLAY duration in ms for haptic_mode=1 (10..250 ms, default 60).
+ *   haptic_ms=N       Override DIRECT_PLAY duration in ms in DIRECT_PLAY mode (10..250 ms, default 60).
  *   haptic_effect=N   For haptic=2/4 FIFO mode: 1=4 samples (~31 ms, effect_0), 2=2 samples (~15 ms, effect_2),
  *                     3=3 samples (~23 ms, effect_3), 4=6 samples (~46 ms, effect_1).
  *   haptic_pattern=1  For haptic=2/4: play a distinct multi-pulse on/off rhythm
@@ -296,6 +296,16 @@ static uint32_t max_vmax_mv = 3600;
 static bool is_hv_driver = true;
 static bool clamp_at_5v;
 
+static const uint8_t cfg_saved_regs[] = {
+	HAP_CFG_DRV_WF_SEL, HAP_CFG_BRAKE_MODE_CFG, HAP_CFG_AUTO_SHUTDOWN_CFG,
+	HAP_CFG_AUTORES_CFG, HAP_CFG_DRV_DUTY_CFG, HAP_CFG_CAL_EN,
+	HAP_CFG_TLRA_OL_HIGH, HAP_CFG_TLRA_OL_LOW, HAP_CFG_VMAX,
+	HAP_CFG_VMAX_HDRM, HAP_CFG_TRIG_PRIORITY,
+};
+static uint8_t cfg_saved_vals[sizeof(cfg_saved_regs)];
+static uint8_t saved_en_ctl, saved_mmap_fifo;
+static bool hw_saved, mmap_fifo_changed;
+
 static void
 give_up(const char *why)
 {
@@ -455,8 +465,9 @@ find_periph(const struct hakios_spmi *bus, struct hv_periph *p, bool map_write)
 	if (map_write && ours) {
 		p->write = hakios_spmi_map_write(bus, p->channel);
 	}
-	say("haptic: %s (PPID 0x%03x): bus %s ch %u (global %u), owner EE %u%s\n",
-	    p->name, p->id, bus == &arb_sdam ? "0" : (hakios_board()->haptic_hv.spmi_bus ? "1" : "0"),
+	say("haptic: %s (PPID 0x%03x): bus %u ch %u (global %u), owner EE %u%s\n",
+	    p->name, p->id,
+	    bus == &arb_sdam ? 0u : (hakios_board()->haptic_hv.spmi_bus_set ? hakios_board()->haptic_hv.spmi_bus : hakios_board()->spmi.bus),
 	    p->channel, bus->first + p->channel, hakios_spmi_channel_owner(bus, p->channel),
 	    ours ? " (writable)" : " (read-only)");
 }
@@ -769,6 +780,48 @@ stop_play(uint8_t src)
 	return ok;
 }
 
+static void
+restore_hw(void)
+{
+	if (!arb_mapped || !p_cfg.writable || p_cfg.write == 0) {
+		active_hw = false;
+		hw_saved = false;
+		mmap_fifo_changed = false;
+		return;
+	}
+	if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, p_cfg.channel)) == p_cfg.id) {
+		uint8_t zero = 0x00;
+
+		(void)send_bytes_raw(&p_cfg, HAP_CFG_SPMI_PLAY, &zero, 1);
+		playing_now = false;
+		(void)wait_hpwr_disabled(20);
+		if (mmap_fifo_changed && p_ptn.writable && p_ptn.write != 0) {
+			(void)send_bytes_raw(&p_ptn, HAP_PTN_MMAP_FIFO, &saved_mmap_fifo, 1);
+		}
+		if (hw_saved) {
+			for (size_t i = 0; i < sizeof(cfg_saved_regs); i++) {
+				(void)send_bytes_raw(&p_cfg, cfg_saved_regs[i], &cfg_saved_vals[i], 1);
+			}
+			if (saved_en_ctl & HAPTICS_EN_BIT) {
+				wait_us(500);
+			}
+			(void)send_bytes_raw(&p_cfg, HAP_CFG_EN_CTL, &saved_en_ctl, 1);
+		} else {
+			uint8_t prio = 0;
+			uint8_t hdrm = (uint8_t)(VMAX_HDRM_DEFAULT_MV / VMAX_HDRM_STEP_MV);
+
+			if (get_reg(&p_cfg, HAP_CFG_TRIG_PRIORITY, &prio) && (prio & SWR_IGNORE_BIT) != 0) {
+				prio = (uint8_t)(prio & ~SWR_IGNORE_BIT);
+				(void)send_bytes_raw(&p_cfg, HAP_CFG_TRIG_PRIORITY, &prio, 1);
+			}
+			(void)send_bytes_raw(&p_cfg, HAP_CFG_VMAX_HDRM, &hdrm, 1);
+		}
+	}
+	active_hw = false;
+	hw_saved = false;
+	mmap_fifo_changed = false;
+}
+
 static bool
 configure_hw(void)
 {
@@ -793,13 +846,25 @@ configure_hw(void)
 		max_vmax_mv = 5000u;    /* conservative safety ceiling */
 	}
 
-	/* Ensure module is enabled */
-	if (!get_reg(&p_cfg, HAP_CFG_EN_CTL, &en)) {
+	/* Snapshot every register we may modify so partial failure or quiesce restores firmware state. */
+	if (!get_reg(&p_cfg, HAP_CFG_EN_CTL, &en) || !get_reg(&p_ptn, HAP_PTN_MMAP_FIFO, &mmap_fifo)) {
 		return false;
 	}
+	saved_en_ctl = en;
+	saved_mmap_fifo = mmap_fifo;
+	for (size_t i = 0; i < sizeof(cfg_saved_regs); i++) {
+		if (!get_reg(&p_cfg, cfg_saved_regs[i], &cfg_saved_vals[i])) {
+			return false;
+		}
+	}
+	hw_saved = true;
+	mmap_fifo_changed = false;
+
+	/* Ensure module is enabled */
 	if (!(en & HAPTICS_EN_BIT)) {
 		say("haptic: enabling HAP_CFG_EN_CTL (was 0x%02x)\n", en);
 		if (!module_enable(true)) {
+			restore_hw();
 			return false;
 		}
 	}
@@ -811,6 +876,7 @@ configure_hw(void)
 	    !put_bits(&p_cfg, HAP_CFG_AUTO_SHUTDOWN_CFG, EN_WFHOLD_FIFO_BIT, 0) ||
 	    !put_reg(&p_cfg, HAP_CFG_AUTORES_CFG, 0x32) ||
 	    !put_reg(&p_cfg, HAP_CFG_DRV_DUTY_CFG, 0x56)) {
+		restore_hw();
 		return false;
 	}
 
@@ -842,27 +908,32 @@ configure_hw(void)
 	uint32_t tlra_code = tlra_us / TLRA_STEP_US;
 	if (!put_reg(&p_cfg, HAP_CFG_TLRA_OL_HIGH, (uint8_t)((tlra_code >> 8) & 0x0fu)) ||
 	    !put_reg(&p_cfg, HAP_CFG_TLRA_OL_LOW, (uint8_t)(tlra_code & 0xffu))) {
+		restore_hw();
 		return false;
 	}
 
 	/* Ensure FIFO memory partition is enabled (if UEFI left it off, allocate 1024 bytes) */
-	if (!get_reg(&p_ptn, HAP_PTN_MMAP_FIFO, &mmap_fifo)) {
-		return false;
-	}
 	if (!(mmap_fifo & MMAP_FIFO_EXIST_BIT)) {
 		uint8_t val = MMAP_FIFO_EXIST_BIT | ((1024u / HAP530_MMAP_FIFO_LEN_LSB) - 1u);
 
 		say("haptic: configuring PTN MMAP_FIFO <- 0x%02x (1024B)\n", val);
+		mmap_fifo_changed = true;
 		if (!put_reg(&p_ptn, HAP_PTN_MMAP_FIFO, val)) {
+			restore_hw();
 			return false;
 		}
 	}
 
 	/* Initial VMAX = nominal steady VMAX, then restore headroom to 1500 mV */
 	if (!set_vmax_mv(b->haptic_hv.vmax_mv) || !set_vmax_hdrm_mv(VMAX_HDRM_DEFAULT_MV)) {
+		restore_hw();
 		return false;
 	}
-	return healthy("after configure");
+	if (!healthy("after configure")) {
+		restore_hw();
+		return false;
+	}
+	return true;
 }
 
 /* ---- FIFO short tap & DIRECT_PLAY playback --------------------------------------------------------- */
@@ -1257,13 +1328,16 @@ haptic_hv_thread(__unused void *parameter, __unused wait_result_t result)
 	    level == 3 ? "configure only, no playback" :
 	    level == 5 ? "Darwin Actuator service" : "configure and play one short effect");
 
-	if (!hakios_spmi_map_bus(&arb, b->haptic_hv.spmi_bus)) {
-		say("haptic: failed to map SPMI bus %u (arb version 0x%08x)\n", b->haptic_hv.spmi_bus, arb.version);
+	bool mapped = b->haptic_hv.spmi_bus_set ? hakios_spmi_map_bus(&arb, b->haptic_hv.spmi_bus) : hakios_spmi_map(&arb);
+	uint32_t bus_num = b->haptic_hv.spmi_bus_set ? b->haptic_hv.spmi_bus : b->spmi.bus;
+
+	if (!mapped) {
+		say("haptic: failed to map SPMI bus %u (arb version 0x%08x)\n", bus_num, arb.version);
 		goto done;
 	}
 	arb_mapped = true;
 	say("haptic: SPMI bus %u mapped: version 0x%08x, %u channels (first %u), EE %u\n",
-	    b->haptic_hv.spmi_bus, arb.version, arb.channels, arb.first, arb.system);
+	    bus_num, arb.version, arb.channels, arb.first, arb.system);
 
 	p_cfg.id = b->haptic_hv.cfg_ppid;
 	p_ptn.id = b->haptic_hv.ptn_ppid;
@@ -1380,6 +1454,9 @@ haptic_hv_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 
 done:
+	if (level != 3 && (active_hw || hw_saved)) {
+		restore_hw();
+	}
 	say("haptic: done\n");
 	thread_terminate(current_thread());
 }
@@ -1417,21 +1494,11 @@ hakios_haptic_qcom_hv_init(void)
 void
 hakios_haptic_qcom_hv_quiesce(void)
 {
-	if (!active_hw || !arb_mapped || !p_cfg.writable || p_cfg.write == 0) {
+	if ((!active_hw && !hw_saved) || !arb_mapped || !p_cfg.writable || p_cfg.write == 0) {
 		return;
 	}
 	leaving = true;
-	if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, p_cfg.channel)) == p_cfg.id) {
-		(void)hakios_spmi_write(p_cfg.write, HAP_CFG_SPMI_PLAY, 0x00);
-		playing_now = false;
-		(void)wait_hpwr_disabled(20);
-		uint8_t prio = 0;
-		if (hakios_spmi_read(hakios_spmi_observer(&arb, p_cfg.channel), HAP_CFG_TRIG_PRIORITY, &prio, 1) == NULL &&
-		    (prio & SWR_IGNORE_BIT) != 0) {
-			(void)hakios_spmi_write(p_cfg.write, HAP_CFG_TRIG_PRIORITY, (uint8_t)(prio & ~SWR_IGNORE_BIT));
-		}
-		(void)hakios_spmi_write(p_cfg.write, HAP_CFG_VMAX_HDRM, (uint8_t)(VMAX_HDRM_DEFAULT_MV / VMAX_HDRM_STEP_MV));
-	}
+	restore_hw();
 	if (level == 5) {
 		say("haptic: quiesced (%u taps, %u vibrations, %u cut, %llu frames)\n",
 		    taps, loops, capped, written_frames);

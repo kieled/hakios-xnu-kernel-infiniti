@@ -31,7 +31,23 @@ static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, 
 static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_io_macro;
 static uint32_t tx_depth_words = 16, s_irq_seen;
 static uint8_t saved_enable[6];                 /* regs 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 before enable_power_source */
-static struct hakios_cc gcc_cc = { .name = "gcc" };
+static void
+gcc_lock(void)
+{
+	if (!returning) {
+		hakios_gcc_lock();
+	}
+}
+
+static void
+gcc_unlock(void)
+{
+	if (!returning) {
+		hakios_gcc_unlock();
+	}
+}
+
+static struct hakios_cc gcc_cc = { .name = "gcc", .vote_lock = gcc_lock, .vote_unlock = gcc_unlock };
 static struct hakios_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
 static unsigned rails_added;
 static bool rf_added;
@@ -165,8 +181,8 @@ engine_ready(void)
 static bool
 inspect(void)
 {
-	struct hakios_spmi arb = { 0 };         /* (all of it set by hakios_spmi_map_bus; a compiler that cannot see so is told) */
-	bool mapped = hakios_spmi_map_bus(&arb, W->enable_bus);
+	struct hakios_spmi arb = { 0 };         /* (all of it set by hakios_spmi_map*; a compiler that cannot see so is told) */
+	bool mapped = W->enable_bus_set ? hakios_spmi_map_bus(&arb, W->enable_bus) : hakios_spmi_map(&arb);
 	static const uint8_t regs[] = { 0x05, 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 };
 
 	hakios_say("bt-uart: GCC votes %#x, halt %#x %#x %#x; RCG cmd %#x cfg %#x\n", rd(VOTE),
@@ -263,7 +279,7 @@ static bool
 release_reset(void)
 {
 	/* Match Linux hci_qca / btpower: hold BT_EN low briefly, then assert high and wait for sw-ctrl. */
-	sleep_ms(20);
+	sleep_ms(W->peri_rom ? 20 : 10);
 	hakios_say("bt-uart: sw-ctrl before BT_EN high: %u\n", gpio_get(W->sw_ctrl));
 	if (!pmic_write(0x44, 0x80)) {
 		return false;
@@ -273,7 +289,7 @@ release_reset(void)
 		sleep_ms(1);
 	}
 	hakios_say("bt-uart: sw-ctrl %s after wait (200 ms maximum)\n", gpio_get(W->sw_ctrl) ? "high" : "low");
-	sleep_ms(50);
+	sleep_ms(W->peri_rom ? 50 : 100);
 	return true;
 }
 
@@ -347,10 +363,11 @@ uart_init(unsigned sampling, bool flow)
 	}
 	tx_depth_words = depth;
 	pins_changed = true;
-	/* Match phone.dts qupv3_se18_4uart_pins: CTS no-pull, RTS pull-down, TX pull-up (idle high), RX no-pull. */
-	static const uint32_t uart_pulls[4] = { PULL_NONE, PULL_DOWN, PULL_UP, PULL_NONE };
+	/* Peri ROM (WCN786x on QUPv3 4.x) uses board-matching pulls (CTS none, RTS down, TX up, RX none);
+	 * legacy boards keep PULL_NONE on all four UART pins. */
+	static const uint32_t peri_pulls[4] = { PULL_NONE, PULL_DOWN, PULL_UP, PULL_NONE };
 	for (unsigned i = 0; i < 4; i++) {
-		gpio_configure(W->uart_pins[i], W->uart_function, uart_pulls[i], 2, false);
+		gpio_configure(W->uart_pins[i], W->uart_function, W->peri_rom ? peri_pulls[i] : PULL_NONE, 2, false);
 	}
 	uart_changed = true;
 	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
@@ -369,12 +386,14 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0xe1c), 0xf);
 	wr(SE(0x614), 0x7fc0007f);
 	wr(SE(0x644), 0x7fc0007f);
-	/* Qualcomm msm_geni_serial_port_setup(): HS-UART requires SE_UART_IO_MACRO_CTRL (0x240) = 0x431c. */
-	if (!io_macro_saved) {
-		saved_io_macro = rd(SE(0x240));
-		io_macro_saved = true;
+	/* QUPv3 3.x+ / Peri HS-UART requires SE_UART_IO_MACRO_CTRL (0x240) = 0x431c. */
+	if (W->peri_rom || (qup_ver >> 28) >= 3) {
+		if (!io_macro_saved) {
+			saved_io_macro = rd(SE(0x240));
+			io_macro_saved = true;
+		}
+		wr(SE(0x240), 0x431c);
 	}
-	wr(SE(0x240), 0x431c);
 	wr(SE(0x22c), 0);
 	wr(SE(0x25c), flow ? 0 : 2);      /* UART_CTS_MASK clear: hardware flow control; set: CTS ignored */
 	wr(SE(0x268), 8);
@@ -385,18 +404,26 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	/* Linux geni_se_config_packing(8, 4, false, true, true): start bits 0,8,16,24; direction=0 (LSB-first), length=7, stop on entry 3. */
-	wr(SE(0x260), 0x0004380e);
-	wr(SE(0x264), 0x000c3e0e);
-	wr(SE(0x284), 0x0004380e);
-	wr(SE(0x288), 0x000c3e0e);
+	if (W->peri_rom) {
+		/* QUPv3 4.x LSB-first 8-bit packing (start bits 0,8,16,24; length 7; stop on entry 3). */
+		wr(SE(0x260), 0x0004380e);
+		wr(SE(0x264), 0x000c3e0e);
+		wr(SE(0x284), 0x0004380e);
+		wr(SE(0x288), 0x000c3e0e);
+	} else {
+		/* Legacy packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
+		wr(SE(0x260), 0x0007b8ee);
+		wr(SE(0x264), 0x000fbeee);
+		wr(SE(0x284), 0x0007b8ee);
+		wr(SE(0x288), 0x000fbeee);
+	}
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), 0);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
 	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
-	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, FIFOs %u/%u, IO_MACRO %#x->%#x, RX started\n",
-	    flow ? "CTS/RTS" : "no flow control", sampling, div, depth, rx_depth, saved_io_macro, rd(SE(0x240)));
+	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, FIFOs %u/%u, RX started\n",
+	    flow ? "CTS/RTS" : "no flow control", sampling, div, depth, rx_depth);
 	return true;
 }
 
@@ -543,7 +570,10 @@ uart_state(const char *when)
 static void
 uart_stop_rx(void)
 {
-	if (rd(SE(0x40)) & (1u << 12)) {
+	if (!W->peri_rom) {
+		wr(SE(0x634), 1u << 2);         /* S_CMD_CTRL: cancel */
+		bt_wait_us(2000);
+	} else if (rd(SE(0x40)) & (1u << 12)) {
 		wr(SE(0x634), 1u << 2);         /* S_CMD_CTRL: cancel */
 		for (unsigned i = 0; i < 1000 && !(rd(SE(0x640)) & (1u << 4)); i++) {
 			bt_wait_us(10);
@@ -575,12 +605,13 @@ uart_loopback(void)
 	uint64_t deadline;
 	unsigned got = 0;
 
-	/* Switch to internal loopback before flushing RX so a break/low RX line while BT_EN is low
-	 * cannot leave a stale byte in the RX FIFO ahead of the probe. */
 	wr(SE(0x22c), 3);
 	bt_wait_us(1000);
-	uart_stop_rx();
-	wr(SE(0x630), START);
+	if (W->peri_rom) {
+		/* Flush any break/low RX line noise accumulated while BT_EN was held low. */
+		uart_stop_rx();
+		wr(SE(0x630), START);
+	}
 	if (transmit(probe, sizeof(probe))) {
 		deadline = now_us() + 100000;
 		while (got < sizeof(probe) && receive_byte(&back[got], deadline)) {
@@ -1087,17 +1118,17 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	if (!inspect() || mode == -1) {
 		goto done;
 	}
-	if (!supplies_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
+	if (!supplies_on() || (!W->peri_rom && !release_reset()) || !clocks_on() || (!engine_looked_at && !engine_ready())) {
 		goto failed;
 	}
-	/* Set up the UART and verify internal loopback while BT_EN is still low so TX idles high
-	 * before the controller comes out of reset (matching bt_wcn6750.c and Linux hci_qca.c). */
-	{
+	if (W->peri_rom) {
+		/* WCN786x ("Ganges"/"Brahma"): set up the UART and verify internal loopback while BT_EN is still
+		 * low so TX idles high before the controller comes out of reset, then run the Peri ROM handshake. */
 		uint32_t qup_ver = rd(wrapper + 4);
 		unsigned primary_sampling = qup_ver >= 0x20050000 ? 16 : 32;
 		bool got_version = false, got_reset = false, peri_awake;
 
-		hakios_say("bt-uart: QUP HW version %#x (primary sampling %u)\n", qup_ver, primary_sampling);
+		hakios_say("bt-uart: QUP HW version %#x (Peri ROM, primary sampling %u)\n", qup_ver, primary_sampling);
 		if (!uart_init(primary_sampling, true)) {
 			goto failed;
 		}
@@ -1110,14 +1141,12 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		uart_stop_rx();
 		wr(SE(0x630), START);
 
-		/* WCN786x ("Ganges"/"Brahma") boots into Peri ROM expecting 0xFD wakeup + Peri GETVER (0x31 0x00 ...). */
 		s_irq_seen = 0;
 		peri_awake = peri_wakeup();
 		uart_state(peri_awake ? "after peri wakeup" : "peri wakeup no reply");
 		got_version = peri_getver();
 		uart_state(got_version ? "peri getver answered" : "peri getver no answer");
 
-		/* Standard H4 fallback for WCN399x/6750/7850 chips that answer directly without Peri. */
 		if (!got_version) {
 			s_irq_seen = 0;
 			hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER (CTS/RTS)\n");
@@ -1138,6 +1167,33 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			if (!transmit(getver, sizeof(getver)) || !wait_event(true, 300)) {
 				goto failed;
 			}
+		}
+	} else {
+		/* Standard H4 ROM: oversampling (16 from QUP 2.5, 32 before) and CTS depend on the board;
+		 * try each configuration in turn after internal loopback, then query EDL_PATCH_GETVER. */
+		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
+		bool answered = false;
+
+		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
+		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
+			if (w > 0) {
+				uart_stop_rx();
+			}
+			if (!uart_init(ways[w].sampling, ways[w].flow)) {
+				goto failed;
+			}
+			uart_state("after setup");
+			uart_loopback();
+			hakios_say("bt-uart: sending HCI_Reset\n");
+			answered = transmit(reset, sizeof(reset)) && wait_event(false, 500);
+			uart_state(answered ? "answered" : "no answer");
+		}
+		if (!answered) {
+			goto failed;
+		}
+		hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+		if (!transmit(getver, sizeof(getver)) || !wait_event(true, 500)) {
+			goto failed;
 		}
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {

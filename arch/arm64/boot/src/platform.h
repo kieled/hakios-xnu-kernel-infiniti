@@ -16,6 +16,8 @@ struct platform {
 	int uefi_charger_noself;         /* ChargerEx/QcomCharger protocol functions omit the leading `This` pointer */
 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
+	int has_core_mpidr;              /* 1 when core_mpidr[] gives each logical core's MPIDR explicitly (multi-cluster SoCs) */
+	uint32_t core_mpidr[8];          /* explicit MPIDR per logical core index 0..cores-1 when has_core_mpidr != 0 */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
@@ -40,3 +42,30 @@ struct platform {
  * (bsd/dev/board/board.c).
  */
 #include "platforms.h"
+
+static inline uint64_t
+platform_core_mpidr(const struct platform *p, int core)
+{
+	if (p->has_core_mpidr) {
+		return (uint64_t)p->core_mpidr[core];
+	}
+	return (uint64_t)core << p->core_shift;
+}
+
+static inline int
+platform_core_index(const struct platform *p, uint64_t mpidr)
+{
+	if (p->has_core_mpidr) {
+		for (int i = 0; i < p->cores && i < 8; i++) {
+			if ((uint64_t)p->core_mpidr[i] == mpidr) {
+				return i;
+			}
+		}
+		return -1;
+	}
+	if ((mpidr & ~((uint64_t)0xff << p->core_shift)) != 0) {
+		return -1;
+	}
+	int idx = (int)(mpidr >> p->core_shift);
+	return (idx >= 0 && idx < p->cores) ? idx : -1;
+}

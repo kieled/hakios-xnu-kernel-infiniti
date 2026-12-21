@@ -336,12 +336,26 @@ not_listed_not_asked(void)
 	CHECK(rsc.writes == 0 && rsc.elsewhere == 0 && database_maps == 0, "nothing mapped, read or written");
 }
 
+/* explicit ddr=2 votes even without cpufreq=1 (e.g. SCMI-perf platforms) */
+static void
+explicit_without_cpufreq(void)
+{
+	phone("phone-cmd", true);
+	boot_args = "ddr=2";
+	hakios_ddr_init(false);
+	CHECK(rsc.triggers == 1 && rsc.sends == 3, "explicit ddr=2 without cpufreq: %u, %u", rsc.triggers, rsc.sends);
+	CHECK(rsc.sent[0].address == 0x50000 && rsc.sent[0].data == VOTE(0x3fff), "MC0 voted");
+	hakios_ddr_quiesce();
+	CHECK(rsc.triggers == 2 && rsc.sends == 5, "quiesced cleanly");
+	as_found();
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "not_listed_not_asked", not_listed_not_asked }, { "the_most", the_most }, { "given_back", given_back }, { "other_votes", other_votes }, { "rest_too_much", rest_too_much }, { "too_much", too_much },
-		{ "not_asked", not_asked }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
+		{ "not_asked", not_asked }, { "explicit_without_cpufreq", explicit_without_cpufreq }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
 		{ "one_missing", one_missing }, { "no_database", no_database }, { "another_soc", another_soc }, { "not_listed", not_listed },
 	};
 

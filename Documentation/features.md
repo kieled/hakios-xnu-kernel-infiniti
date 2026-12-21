@@ -12,7 +12,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | Feature | SoC file | Board file | Started with |
 |---|---|---|---|
 | `cpufreq-epss` | `cpufreq { }` | nothing | `cpufreq=1` |
-| `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 with cpufreq=1 votes` |
+| `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 votes (automatic with cpufreq=1)` |
 | `battery-uefi` | nothing | nothing | `battery=1` |
 | `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up` | `buttons=1` |
 | `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp=1` |

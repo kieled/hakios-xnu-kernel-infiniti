@@ -104,6 +104,7 @@ void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport __unused) { }
 void hakios_ssc_dsp_down(void) { }
 void hakios_fastrpc_dsp_up(void) { }
 void hakios_fastrpc_dsp_down(void) { }
+void hakios_fastrpc_quiesce(void) { }
 void hakios_fastrpc_input(const uint8_t *data __unused, uint32_t length __unused) { }
 void loader_return(void) { }
 

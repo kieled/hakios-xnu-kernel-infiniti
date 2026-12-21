@@ -56,6 +56,7 @@ extern void loader_log_putc(char c);
 
 static LCK_GRP_DECLARE(frpc_lock_group, "hakios-fastrpc");
 static LCK_MTX_DECLARE(tell_lock, &frpc_lock_group);
+static bool quiescing;
 
 static int tell(const char *format, ...) __printflike(1, 2);
 
@@ -69,6 +70,12 @@ tell(const char *format, ...)
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
+	if (quiescing) {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
+		return length;
+	}
 	lck_mtx_lock(&tell_lock);
 	for (const char *c = line; *c != 0; c++) {
 		loader_log_putc(*c);
@@ -192,6 +199,10 @@ space_find(void)
 	space.alt_mask = space.has_alt ? board->smmu.fastrpc_stream_alt[1] : 0;
 	space.sid = (board != NULL && board->smmu.fastrpc_sid != 0) ? board->smmu.fastrpc_sid : (uint8_t)(space.stream_id & 0xf);
 	space.sid_pos = (board != NULL && board->smmu.fastrpc_sid_pos != 0) ? board->smmu.fastrpc_sid_pos : 32;
+	if (space.sid_pos < 32 || space.sid_pos > 56) {
+		tell("fastrpc: invalid fastrpc-sid-pos %u (must be 32..56): left alone\n", space.sid_pos);
+		return false;
+	}
 
 	scr0 = get(&apps_smmu, SMMU_SCR0);
 	idr0 = get(&apps_smmu, SMMU_IDR0);
@@ -1221,4 +1232,15 @@ hakios_fastrpc_dsp_down(void)
 	lck_mtx_lock(&hakios_smmu_lock);
 	space_off();
 	lck_mtx_unlock(&hakios_smmu_lock);
+}
+
+/* Panic/return path: one core, interrupts off, no lock, no sleep (called after ADSP is confirmed off). */
+void
+hakios_fastrpc_quiesce(void)
+{
+	quiescing = true;
+	frpc.wanted = false;
+	if (space.on) {
+		space_off();
+	}
 }

@@ -6,6 +6,7 @@
  *
  *   qcom_cc_test SCENARIO
  */
+#include <pthread.h>
 #include "fakekernel.h"
 
 #include "cc_model.h"
@@ -337,6 +338,51 @@ unmapped_and_reset(void)
 	CHECK(cc_model.reg[0].writes == 2 && cc_model_value(0x71000) == 0x10, "held and let go: %#x", cc_model_value(0x71000));
 }
 
+/* concurrent voters sharing one vote register serialize through vote_lock / vote_unlock */
+static pthread_mutex_t shared_vote_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void shared_vote_lock(void) { pthread_mutex_lock(&shared_vote_mtx); }
+static void shared_vote_unlock(void) { pthread_mutex_unlock(&shared_vote_mtx); }
+
+static void *
+vote_worker(void *arg)
+{
+	static const struct hakios_cc locked_gcc = {
+		.name = "gcc", .base = CC_MODEL_BASE,
+		.vote_lock = shared_vote_lock, .vote_unlock = shared_vote_unlock,
+	};
+	uint32_t mask = *(uint32_t *)arg;
+
+	for (unsigned i = 0; i < 500; i++) {
+		struct hakios_cc_journal j = { 0 };
+		CHECK(hakios_cc_votes_on(&j, &locked_gcc, 0x52018, mask, "worker"), "cast %#x", mask);
+		hakios_cc_undo(&j);
+	}
+	return NULL;
+}
+
+static void
+concurrent_shared_votes(void)
+{
+	pthread_t t1, t2;
+	uint32_t m1 = (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 17);
+	uint32_t m2 = (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
+	int r1, r2;
+
+	fresh();
+	cc_model_add(0x52018, CCM_VOTE, 1u << 30);
+	r1 = pthread_create(&t1, NULL, vote_worker, &m1);
+	r2 = pthread_create(&t2, NULL, vote_worker, &m2);
+	CHECK(r1 == 0 && r2 == 0, "threads started");
+	if (r1 == 0) {
+		pthread_join(t1, NULL);
+	}
+	if (r2 == 0) {
+		pthread_join(t2, NULL);
+	}
+	CHECK(cc_model_value(0x52018) == (1u << 30), "preexisting bit preserved after concurrent votes: %#x",
+	    cc_model_value(0x52018));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -347,6 +393,7 @@ main(int argc, char **argv)
 		{ "undo_only_what_changed", undo_only_what_changed }, { "a_drivers_own_write", a_drivers_own_write },
 		{ "a_full_journal", a_full_journal },
 		{ "unmapped_and_reset", unmapped_and_reset },
+		{ "concurrent_shared_votes", concurrent_shared_votes },
 	};
 
 	if (argc < 2) {

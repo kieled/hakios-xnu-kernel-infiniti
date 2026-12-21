@@ -100,7 +100,7 @@ struct hakios_spmi {
 	uint32_t        system;         /* who we are to the arbiter: the device tree's "qcom,ee" */
 	uint32_t        version;
 	uint32_t        channels;       /* how many to look through: the bus's own, counted from 0 */
-	uint32_t        first;          /* version 7: the arbiter's number of the bus's channel 0; 0 otherwise */
+	uint32_t        first;          /* version 7/8 bus 1: the arbiter's number of the bus's channel 0; 0 otherwise */
 };
 
 /* an arbiter mapped as version 7's (no table of channels apart, and the version says so) */
@@ -136,10 +136,11 @@ hakios_spmi_map_v7(struct hakios_spmi *arb, const struct hakios_board *board)
 }
 
 /*
- * Map the arbiter the board has and read its version. False if the board has none, or one of a
- * version this code does not know: `version' says which, 0 for no arbiter (a board nobody described
- * has none). False as well for a SoC file that names a second bus (`bus') of an arbiter that is not of
- * version 7: only that one is known here to have two.
+ * Map a specific SPMI bus of the board's arbiter and read its version. False if the board has no
+ * arbiter, an unknown version, or does not describe the requested bus:
+ *   - version 5: only bus 0
+ *   - version 7: only the single bus whose cnfg owner table the SoC file describes (`spmi.bus`)
+ *   - version 8: bus 0 (`cnfg`), or bus 1 when `cnfg_bus1` is described
  */
 static inline bool
 hakios_spmi_map_bus(struct hakios_spmi *arb, uint32_t bus)
@@ -182,6 +183,9 @@ hakios_spmi_map_bus(struct hakios_spmi *arb, uint32_t bus)
 	}
 	arb->version = rd(arb->core + ARB_VERSION);
 	if (hakios_spmi_is_v7(arb)) {
+		if (bus != board->spmi.bus) {
+			return false;
+		}
 		return hakios_spmi_map_v7(arb, board);
 	}
 	arb->cnfg = ml_io_map(board->spmi.cnfg, ARB_CNFG_SIZE);

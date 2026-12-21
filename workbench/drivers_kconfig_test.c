@@ -18,27 +18,44 @@ STARTS(hakios_bt_uart_init)
 STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
 STARTS(hakios_scmi_perf_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
-STARTS(hakios_ft5x06_init)
+STARTS(hakios_ft5x06_init) STARTS(hakios_synaptics_init)
 STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
 STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
 STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
-STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_haptic_init) STARTS(hakios_imu_init) STARTS(hakios_torch_init)
+STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_haptic_init) STARTS(hakios_haptic_qcom_hv_init)
+STARTS(hakios_imu_init) STARTS(hakios_torch_init)
 STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
 
-/* a kernel of a fragment that leaves the GPU, two of the touch screens' drivers, the modem and QEMU's disk out */
+/* a kernel of a fragment that leaves the GPU, three of the touch screens' drivers, HV-haptics, the modem and QEMU's disk out */
 #define CONFIG_ADRENO_A6XX      0
 #define CONFIG_TOUCH_GOODIX     0
 #define CONFIG_TOUCH_FT5X06     0
+#define CONFIG_TOUCH_SYNAPTICS  0
+#define CONFIG_HAPTIC_QCOM_HV   0
 #define CONFIG_MODEM_SM7325     0
 #define CONFIG_VIRTIO_BLK       0
 #define CONFIG_APFS_CHECK       0
-#define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
+#define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 TOUCH_SYNAPTICS HAPTIC_QCOM_HV ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
 #define KCONFIG_MADE_OF         "test.config"
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
 #define APFS 1
+#define hakios_board_init real_board_init
 #include "board/board.c"
+#undef hakios_board_init
+static uint32_t override_features;
+static bool use_override_features;
+void hakios_board_init(void);
+void hakios_board_init(void) {
+	real_board_init();
+	if (use_override_features && found != NULL) {
+		static struct hakios_board copy;
+		copy = *found;
+		copy.features = override_features;
+		found = &copy;
+	}
+}
 #include "board/drivers.c"
 
 static int failures;
@@ -58,7 +75,7 @@ off_is_not_started(void)
 	CHECK(strstr(started, "hakios_wifi_init") != NULL && strstr(started, "hakios_ufs_init") != NULL &&
 	    strstr(started, "hakios_cpufreq_init") != NULL && strstr(started, "hakios_bt_uart_init") != NULL,
 	    "the others are: %s", started);
-	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
+	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 TOUCH_SYNAPTICS HAPTIC_QCOM_HV ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
 	    "said first: %s", log_text);
 }
 
@@ -94,12 +111,30 @@ touch_driver_kept(void)
 	CHECK(strstr(started, "hakios_fts_init") != NULL && !logged("touch:"), "started, nothing said: %s / %s", started, log_text);
 }
 
+static void
+synaptics_and_hv_haptic_left_out(void)
+{
+	board = "phone-cmd";
+	boot_args = "touchscreen=1 haptic=1";
+	use_override_features = true;
+	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV;
+	hakios_drivers_init();
+	CHECK(strstr(started, "hakios_synaptics_init") == NULL, "synaptics not started: %s", started);
+	CHECK(strstr(started, "hakios_haptic_qcom_hv_init") == NULL && strstr(started, "hakios_haptic_init") == NULL,
+	    "neither haptic driver started: %s", started);
+	CHECK(logged("touch: this board's Synaptics touch screen has no driver in this kernel (CONFIG_TOUCH_SYNAPTICS)"),
+	    "synaptics said: %s", log_text);
+	CHECK(logged("haptic: this board's Qualcomm HV-Haptics has no driver in this kernel (CONFIG_HAPTIC_QCOM_HV)"),
+	    "hv-haptics said: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "off_is_not_started", off_is_not_started }, { "touch_driver_left_out", touch_driver_left_out },
 		{ "touch_i2c_driver_left_out", touch_i2c_driver_left_out }, { "touch_driver_kept", touch_driver_kept },
+		{ "synaptics_and_hv_haptic_left_out", synaptics_and_hv_haptic_left_out },
 	};
 
 	if (argc < 2) {

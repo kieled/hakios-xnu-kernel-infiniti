@@ -49,11 +49,12 @@ static struct spmi_model {
 	uint32_t core, cnfg, observer, channels;        /* observer: this system's part of the block */
 	uint32_t channel_map;           /* version 8: where its table of channels is (its cnfg a word a channel, its observer
 	                                 * and write channels closer together); 0: version 5 */
+	uint32_t cnfg_bus1;             /* version 8: optional bus 1 owner table */
 	bool v7;                        /* version 7: two buses, of which the test's SoC file names `bus' */
 	uint32_t bus, bus_channels[2];  /* ... and how many channels the arbiter says each bus has; the second's follow the first's */
 	uint32_t version, ee;
 	uint32_t says_channels;         /* what the arbiter says of its number of channels, if not the model's own */
-	uint32_t map[SPMI_CHANNELS], owner[SPMI_CHANNELS];
+	uint32_t map[SPMI_CHANNELS], owner[SPMI_CHANNELS], owner_bus1[SPMI_CHANNELS];
 	struct spmi_peripheral *peripheral[SPMI_PERIPHERALS];
 	uint32_t status[SPMI_CHANNELS], data0[SPMI_CHANNELS], data1[SPMI_CHANNELS];     /* a channel's read */
 	uint32_t wstatus[SPMI_CHANNELS], wdata0[SPMI_CHANNELS], wdata1[SPMI_CHANNELS];  /* ... and its write */
@@ -149,6 +150,7 @@ spmi_model_has(uintptr_t address)
 
 	return (spmi.core != 0 && address >= spmi.core && address < spmi.core + 0x2800) ||
 	       (spmi.cnfg != 0 && address >= spmi.cnfg && address < spmi.cnfg + tables) ||
+	       (spmi.cnfg_bus1 != 0 && address >= spmi.cnfg_bus1 && address < spmi.cnfg_bus1 + tables) ||
 	       (spmi.channel_map != 0 && address >= spmi.channel_map && address < spmi.channel_map + tables) ||
 	       (spmi.observer != 0 && address >= spmi.observer && address < spmi.observer + 0x80 * SPMI_CHANNELS) ||
 	       (spmi.channels != 0 && address >= spmi.channels && address < spmi.channels + 0x10000ull * SPMI_CHANNELS);
@@ -179,24 +181,32 @@ spmi_get(struct spmi_peripheral *p, uint8_t reg)
 static inline uint32_t
 spmi_v8_rd(uintptr_t address)
 {
-	uint32_t said = spmi.says_channels ? spmi.says_channels - 1 : SPMI_CHANNELS;
+	uint32_t bus0 = spmi.bus_channels[0] ? spmi.bus_channels[0] : (spmi.says_channels ? spmi.says_channels - 1 : SPMI_CHANNELS);
+	uint32_t bus1 = spmi.bus_channels[1];
+	uint32_t total = bus0 + bus1;
 
 	if (address >= spmi.core && address < spmi.core + 0x1100) {
 		uint32_t reg = (uint32_t)(address - spmi.core);
 
-		return reg == 0x000 ? spmi.version : reg == 0x004 ? said : 0;
+		return reg == 0x000 ? spmi.version : reg == 0x004 ? bus0 : reg == 0x008 ? bus1 : 0;
 	}
 	if (address >= spmi.channel_map && address < spmi.channel_map + 0x8000) {
 		uint32_t n = (uint32_t)(address - spmi.channel_map) / 4;
 
-		spmi.past_the_table += n >= said;
+		spmi.past_the_table += n >= total;
 		return n < SPMI_CHANNELS ? spmi.map[n] >> 8 : 0;
 	}
 	if (address >= spmi.cnfg && address < spmi.cnfg + 0x8000) {
 		uint32_t n = (uint32_t)(address - spmi.cnfg) / 4;
 
-		spmi.past_the_table += n >= said;
+		spmi.past_the_table += n >= bus0;
 		return n < SPMI_CHANNELS ? spmi.owner[n] : 0;
+	}
+	if (spmi.cnfg_bus1 != 0 && address >= spmi.cnfg_bus1 && address < spmi.cnfg_bus1 + 0x8000) {
+		uint32_t n = (uint32_t)(address - spmi.cnfg_bus1) / 4;
+
+		spmi.past_the_table += n >= bus1;
+		return n < SPMI_CHANNELS ? spmi.owner_bus1[n] : 0;
 	}
 	if (address >= spmi.observer && address < spmi.observer + 0x20 * SPMI_CHANNELS) {
 		uint32_t channel = (uint32_t)(address - spmi.observer) / 0x20, reg = (uint32_t)(address - spmi.observer) % 0x20;
@@ -348,9 +358,12 @@ spmi_model_wr(uintptr_t address, uint32_t value)
 		} else if (reg == 0x00 && !(value & 1u << 27)) {
 			/* a write of one to eight bytes, by the system the channel is of */
 			spmi.transfers++;
+			uint32_t bus0 = spmi.bus_channels[0] ? spmi.bus_channels[0] : SPMI_CHANNELS;
+			uint32_t ch_owner = (spmi.channel_map && spmi.cnfg_bus1 != 0 && spmi.bus_channels[1] != 0 && channel >= bus0) ?
+			    spmi.owner_bus1[channel - bus0] : spmi.owner[channel];
 			if (spmi.deaf) {
 				spmi.wstatus[channel] = 0;
-			} else if (spmi.owner[channel] != spmi.ee) {
+			} else if (ch_owner != spmi.ee) {
 				spmi.denied++;
 				spmi.wstatus[channel] = SPMI_DONE | SPMI_DENIED;
 			} else if (p == NULL || p->silent) {

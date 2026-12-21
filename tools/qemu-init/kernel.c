@@ -325,11 +325,25 @@ contains_sub(const char *line, size_t len, const char *sub)
 	return 0;
 }
 
+static int
+is_digits(const char *s)
+{
+	if (s == NULL || *s == '\0') {
+		return 0;
+	}
+	for (; *s != '\0'; s++) {
+		if (*s < '0' || *s > '9') {
+			return 0;
+		}
+	}
+	return 1;
+}
+
 void
 command_dmesg(int argc, char **argv)
 {
 	static char text[128 * 1024];
-	const char *filter = (argc > 1 && !(argv[1][0] >= '0' && argv[1][0] <= '9')) ? argv[1] : NULL;
+	const char *filter = (argc > 1 && !is_digits(argv[1])) ? argv[1] : NULL;
 	unsigned lines = (argc > 1 && filter == NULL) ? parse_number(argv[1]) : 20;
 
 	long got = syscall6(SYS_proc_info, PROC_INFO_CALL_KERNMSGBUF, 0, 0, 0, (long)text, sizeof(text));
@@ -342,24 +356,32 @@ command_dmesg(int argc, char **argv)
 	}
 	text[got] = '\0';
 	if (filter != NULL) {
+		long starts[20], ends[20];
+		unsigned count = 0;
 		long i = 0;
-		unsigned shown = 0;
-		while (i < got && shown < 20) {
+
+		while (i < got) {
 			long start = i;
 			while (i < got && text[i] != '\n') {
 				i++;
 			}
 			if (contains_sub(text + start, (size_t)(i - start), filter)) {
-				char saved = text[i];
-				text[i] = '\0';
-				say(text + start);
-				say("\n");
-				text[i] = saved;
-				shown++;
+				starts[count % 20] = start;
+				ends[count % 20] = i;
+				count++;
 			}
 			if (i < got && text[i] == '\n') {
 				i++;
 			}
+		}
+		unsigned first = count > 20 ? count - 20 : 0;
+		for (unsigned k = first; k < count; k++) {
+			long s = starts[k % 20], e = ends[k % 20];
+			char saved = text[e];
+			text[e] = '\0';
+			say(text + s);
+			say("\n");
+			text[e] = saved;
 		}
 		return;
 	}

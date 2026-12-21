@@ -89,7 +89,7 @@ SOC_SCHEMA = {
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
                  'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False),
-                 'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
+                 'cores': (int, True), 'core_shift': (int, True), 'core_mpidr': ([int], False), 'small_cores': (int, False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
@@ -159,7 +159,7 @@ BOARD_SCHEMA = {
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
                   'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
-                  'enable_bus': (int, False), 'enable_power_source': (int, False),
+                  'enable_bus': (int, False), 'enable_power_source': (int, False), 'peri_rom': (bool, False),
                   'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True),
                   'supply_keep_on': ([str], False), 'rf_clock': (str, True),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
@@ -219,7 +219,7 @@ FEATURE_BOOTARGS = {
     'bluetooth-wcn-uart': 'bt=-1 looks; bt=1 powers and identifies; bt=2 then hands it to Darwin',
     'cpufreq-scmi': 'scmi_perf=1',
     'cpufreq-epss': 'cpufreq=1',
-    'ddr-rpmh': 'ddr=1 looks; ddr=2 with cpufreq=1 votes',
+    'ddr-rpmh': 'ddr=1 looks; ddr=2 votes (automatic with cpufreq=1)',
     'battery-uefi': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
@@ -253,6 +253,8 @@ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',), 'touch-synaptics': ('coordinates',)}
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
 TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-synaptics')
+# the haptic motor drivers, each a feature: a board has one haptic driver
+HAPTIC_CHIPS = ('haptic-aw86927', 'haptic-qcom-hv')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
@@ -653,18 +655,43 @@ def load_soc(path, problems):
         if any(not 0 <= v < 0x100000 or v & 3 for v in offsets):
             problems.add(f'{shown(path)} [camera]', 'the clocks\' places are registers\' offsets in their clock controller: '
                          'multiples of 4, below 0x100000')
+    platform = data.get('platform')
+    if isinstance(platform, dict) and 'core_mpidr' in platform and isinstance(platform.get('core_mpidr'), list):
+        mpidrs = platform['core_mpidr']
+        cores = platform.get('cores')
+        if isinstance(cores, int) and len(mpidrs) != cores:
+            problems.add(f'{shown(path)} [platform]', f'core_mpidr has {len(mpidrs)} entries, platform has {cores} cores')
+        elif any(v > 0xffffff for v in mpidrs) or len(set(mpidrs)) != len(mpidrs):
+            problems.add(f'{shown(path)} [platform]', 'core_mpidr are distinct 24-bit MPIDR values (0 to 0xffffff)')
+    spmi = data.get('spmi')
+    if isinstance(spmi, dict) and 'cnfg_bus1' in spmi:
+        if not spmi.get('channel_map'):
+            problems.add(f'{shown(path)} [spmi]', 'cnfg_bus1 goes with channel_map (a version 8 arbiter)')
+        elif spmi['cnfg_bus1'] == 0 or spmi['cnfg_bus1'] & 0xfff:
+            problems.add(f'{shown(path)} [spmi]', 'cnfg_bus1 is a nonzero page address')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
         for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'fastrpc_stream', 'fastrpc_stream_alt'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
-        if 'fastrpc_stream_alt' in smmu and 'fastrpc_stream' not in smmu:
-            problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream_alt goes with fastrpc_stream')
-        if 'fastrpc_sid' in smmu and not 0 <= smmu['fastrpc_sid'] <= 255:
-            problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid is 0 to 255')
-        if 'fastrpc_sid_pos' in smmu and not 0 <= smmu['fastrpc_sid_pos'] <= 56:
-            problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid_pos is a bit shift, 0 to 56')
+        if 'fastrpc_stream' in smmu and len(smmu['fastrpc_stream']) == 2 and smmu['fastrpc_stream'][0] == 0:
+            problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream ID must not be 0')
+        if 'fastrpc_stream_alt' in smmu:
+            if 'fastrpc_stream' not in smmu:
+                problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream_alt goes with fastrpc_stream')
+            elif len(smmu['fastrpc_stream_alt']) == 2:
+                if smmu['fastrpc_stream_alt'][0] == 0:
+                    problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream_alt ID must not be 0')
+                elif len(smmu['fastrpc_stream']) == 2:
+                    s0, m0 = smmu['fastrpc_stream']
+                    s1, m1 = smmu['fastrpc_stream_alt']
+                    if ((s0 ^ s1) & ~(m0 | m1)) == 0:
+                        problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream and fastrpc_stream_alt must not overlap')
+        if 'fastrpc_sid' in smmu and not 1 <= smmu['fastrpc_sid'] <= 255:
+            problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid is 1 to 255')
+        if 'fastrpc_sid_pos' in smmu and not 32 <= smmu['fastrpc_sid_pos'] <= 56:
+            problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid_pos is a bit shift, 32 to 56')
     return data
 
 
@@ -739,6 +766,13 @@ def load(problems=None):
                     problems.add(f'{rel} [haptic_hv]', f'{key} = {hv[key]:#x}: SPMI slave << 8 | high byte of registers')
             if hv.get('spmi_bus', 0) not in (0, 1):
                 problems.add(f'{rel} [haptic_hv]', 'spmi_bus must be 0 or 1')
+            elif 'spmi_bus' in hv and isinstance(soc.get('spmi'), dict):
+                spmi_soc = soc['spmi']
+                if spmi_soc.get('channel_map'):
+                    if hv['spmi_bus'] == 1 and not spmi_soc.get('cnfg_bus1'):
+                        problems.add(f'{rel} [haptic_hv]', 'spmi_bus = 1 needs cnfg_bus1 in spmi { } of soc.dtsi')
+                elif hv['spmi_bus'] != spmi_soc.get('bus', 0):
+                    problems.add(f'{rel} [haptic_hv]', f'spmi_bus = {hv["spmi_bus"]} conflicts with bus = {spmi_soc.get("bus", 0)} in spmi {{ }} of soc.dtsi')
             if not 0 < hv['vmax_mv'] <= 10000:
                 problems.add(f'{rel} [haptic_hv]', 'vmax_mv must be 1..10000 mV')
             if 'tap_vmax_mv' in hv and not 0 < hv['tap_vmax_mv'] <= 10000:
@@ -782,6 +816,13 @@ def load(problems=None):
         bt = data.get('bluetooth')
         if bt is not None:
             bluetooth_problems(f'{rel} [bluetooth]', bt, problems)
+            if 'enable_bus' in bt and bt['enable_bus'] in (0, 1) and isinstance(soc.get('spmi'), dict):
+                spmi_soc = soc['spmi']
+                if spmi_soc.get('channel_map'):
+                    if bt['enable_bus'] == 1 and not spmi_soc.get('cnfg_bus1'):
+                        problems.add(f'{rel} [bluetooth]', 'enable_bus = 1 needs cnfg_bus1 in spmi { } of soc.dtsi')
+                elif bt['enable_bus'] != spmi_soc.get('bus', 0):
+                    problems.add(f'{rel} [bluetooth]', f'enable_bus = {bt["enable_bus"]} conflicts with bus = {spmi_soc.get("bus", 0)} in spmi {{ }} of soc.dtsi')
         touch = data.get('touch')
         if touch is not None:
             wires = list(touch['bus_pins']) + [touch['interrupt'], touch['reset']] + list(touch.get('vendor_pins', [])) + \
@@ -864,6 +905,8 @@ def load(problems=None):
                 problems.add(f'{rel} [adsp]', 'memory_size: whole pages, and not 0')
             if adsp['memory'] == 0 or adsp['memory'] & 0xfff:
                 problems.add(f'{rel} [adsp]', 'memory: the address of the DSP\'s reserved memory, on a page, and not 0')
+            if adsp['memory'] + adsp['memory_size'] > 0x100000000:
+                problems.add(f'{rel} [adsp]', 'memory + memory_size overflows 32 bits')
             dtb_keys = [k for k in ('dtb_memory', 'dtb_memory_size', 'dtb_pas_id') if k in adsp]
             if dtb_keys and len(dtb_keys) != 3:
                 problems.add(f'{rel} [adsp]', 'dtb_memory, dtb_memory_size and dtb_pas_id go together')
@@ -872,8 +915,13 @@ def load(problems=None):
                     problems.add(f'{rel} [adsp]', 'dtb_memory: whole pages, and not 0')
                 if adsp['dtb_memory_size'] == 0 or adsp['dtb_memory_size'] & 0xfff:
                     problems.add(f'{rel} [adsp]', 'dtb_memory_size: whole pages, and not 0')
-                if adsp['dtb_pas_id'] == 0:
-                    problems.add(f'{rel} [adsp]', 'dtb_pas_id must not be 0')
+                if adsp['dtb_memory'] + adsp['dtb_memory_size'] > 0x100000000:
+                    problems.add(f'{rel} [adsp]', 'dtb_memory + dtb_memory_size overflows 32 bits')
+                if adsp['dtb_pas_id'] in (0, 1):
+                    problems.add(f'{rel} [adsp]', 'dtb_pas_id must not be 0 or 1 (1 is the main ADSP PAS ID)')
+                if adsp['memory'] < adsp['dtb_memory'] + adsp['dtb_memory_size'] and \
+                        adsp['dtb_memory'] < adsp['memory'] + adsp['memory_size']:
+                    problems.add(f'{rel} [adsp]', 'dtb_memory overlaps memory')
             if adsp.get('charge_counter_divisor', 1) == 0:
                 problems.add(f'{rel} [adsp]', 'charge_counter_divisor must not be 0')
             if not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['firmware']):
@@ -920,6 +968,9 @@ def load(problems=None):
         if sum(chip in data.get('features', []) for chip in TOUCH_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in TOUCH_CHIPS if chip in data['features']) +
                          '" are drivers of different touch controllers: a board has one, list the one it has')
+        if sum(chip in data.get('features', []) for chip in HAPTIC_CHIPS) > 1:
+            problems.add(rel, 'features "' + '", "'.join(chip for chip in HAPTIC_CHIPS if chip in data['features']) +
+                         '" are drivers of different haptic motors: a board has one, list the one it has')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
@@ -985,9 +1036,9 @@ def load(problems=None):
         if isinstance(bus, int) and bus not in (0, 1):
             problems.add(rel, f'soc.dtsi [spmi]: bus is {bus}: a version 7 arbiter has the buses 0 and 1 (qcom,bus-id)')
         elif bus == 1 and soc['spmi'].get('channel_map'):
-            # (board/spmi.h takes neither: a version 8 arbiter's second bus has tables of its own, which nothing here reads)
+            # (a version 8 arbiter's second bus is configured with cnfg_bus1, not bus = 1)
             problems.add(rel, 'soc.dtsi [spmi]: bus = 1 is for a version 7 arbiter, channel_map for a version 8 one: '
-                              'the second bus of a version 8 arbiter is not known to the drivers')
+                              'use cnfg_bus1 for a version 8 arbiter\'s second bus')
         if 'rtc' in data and 'spmi' not in soc:
             # (no feature to list: the section is the board's word that the clock is there, and the arbiter the way to it)
             problems.add(rel, '[rtc] needs [spmi] in soc.dtsi')
@@ -1165,9 +1216,10 @@ def table_text(socs, boards):
                        f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
         hv = board.get('haptic_hv')
         if hv:
+            bus_set = '.spmi_bus_set = true, ' if 'spmi_bus' in hv else ''
             out.append(f'\t\t.haptic_hv = {{ .cfg_ppid = {hv["cfg_ppid"]:#05x}, .ptn_ppid = {hv["ptn_ppid"]:#05x}, '
                        f'.hbst_ppid = {hv.get("hbst_ppid", 0):#05x}, .sdam_ppid = {hv.get("sdam_ppid", 0):#05x}, '
-                       f'.spmi_bus = {hv.get("spmi_bus", 0)}, .vmax_mv = {hv["vmax_mv"]}, '
+                       f'{bus_set}.spmi_bus = {hv.get("spmi_bus", 0)}, .vmax_mv = {hv["vmax_mv"]}, '
                        f'.tap_vmax_mv = {hv.get("tap_vmax_mv", hv["vmax_mv"])}, .lra_period_us = {hv["lra_period_us"]} }},')
         imu = board.get('imu')
         if imu:
@@ -1186,10 +1238,12 @@ def table_text(socs, boards):
             out.append('\t\t.bluetooth = {')
             for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
                 out.append(f'\t\t\t.{key} = {bt[key]:#x},')
-            if bt.get('enable_bus'):
-                out.append(f'\t\t\t.enable_bus = {bt["enable_bus"]},')
+            if 'enable_bus' in bt:
+                out.append(f'\t\t\t.enable_bus_set = true, .enable_bus = {bt["enable_bus"]},')
             if 'enable_power_source' in bt:
                 out.append(f'\t\t\t.enable_power_source_set = true, .enable_power_source = {bt["enable_power_source"]},')
+            if bt.get('peri_rom'):
+                out.append('\t\t\t.peri_rom = true,')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
@@ -1362,6 +1416,9 @@ def platforms_text(socs, boards):
                    f'.uefi_charger = {int(loader.get("uefi_charger", False))}',
                    *([ '.uefi_charger_noself = 1' ] if loader.get('uefi_charger_noself') else []),
                    f'.cores = {platform["cores"]}', f'.core_shift = {platform["core_shift"]}',
+                   *(['.has_core_mpidr = 1',
+                      '.core_mpidr = { ' + ', '.join(f'{v:#x}' for v in platform['core_mpidr']) + ' }']
+                     if 'core_mpidr' in platform else []),
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
