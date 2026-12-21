@@ -50,6 +50,7 @@ said(const char *format, ...)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat"
 LCK_MTX_DECLARE(hakios_rsc_lock, 0);       /* (board/soc.c's, which this test does not take in: the RPMh slots' lock) */
+LCK_MTX_DECLARE(hakios_gcc_vote_lock, 0);  /* (board/soc.c's: the shared GCC vote registers' lock) */
 #define printf said
 #include "board/input.c"
 #undef printf

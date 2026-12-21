@@ -1289,9 +1289,11 @@ hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 				continue;
 			}
 			if (a->att > target[i]) {
-				next = (a->att - target[i] > TFA_ATT_STEP) ? (uint32_t)a->att - TFA_ATT_STEP : target[i];
+				next = ((uint32_t)a->att - (uint32_t)target[i] > TFA_ATT_STEP) ?
+				    (uint32_t)a->att - TFA_ATT_STEP : (uint32_t)target[i];
 			} else {
-				next = (target[i] - a->att > TFA_ATT_STEP) ? (uint32_t)a->att + TFA_ATT_STEP : target[i];
+				next = ((uint32_t)target[i] - (uint32_t)a->att > TFA_ATT_STEP) ?
+				    (uint32_t)a->att + TFA_ATT_STEP : (uint32_t)target[i];
 			}
 			if (!set_att_one(a, (uint16_t)next)) {
 				goto out;
