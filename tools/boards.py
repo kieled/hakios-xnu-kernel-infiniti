@@ -174,9 +174,10 @@ BOARD_SCHEMA = {
              'dtb_memory': (int, False), 'dtb_memory_size': (int, False), 'dtb_pas_id': (int, False),
              'no_apr': (bool, False), 'no_pmic_glink': (bool, False), 'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
-            'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
-            'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
-            'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
+            'primitive_fifo': (int, False), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
+            'speed_fuse': (int, True), 'gaming_fuse': (int, False), 'cpr_fuse': (int, False), 'highest_bank_bit': (int, True),
+            'gcc_debug_gpucc': (int, False), 'zap_memory': (int, False), 'zap_size': (int, False),
+            'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
     'mic': {'codec_reset': (int, True)},
@@ -201,7 +202,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
-                 'gpu-a660': ('adreno', 'clocks', 'rpmh'),
+                 'gpu-a660': ('adreno', 'clocks', 'rpmh'), 'gpu-gen8': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
@@ -227,6 +228,7 @@ FEATURE_BOOTARGS = {
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
+    'gpu-gen8': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',
     'touch-goodix': 'touchscreen=1',
     'touch-ft3658u': 'touchscreen=1',
@@ -248,7 +250,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'gpu-gen8': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'speaker-tfa9865': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics': 'touch', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -261,10 +263,15 @@ HAPTIC_CHIPS = ('haptic-aw86927', 'haptic-qcom-hv')
 # the speaker amplifier drivers, each a feature: a board has one pair; AW88261 also requires interrupts
 SPEAKER_NEEDS = {'speaker-aw88261': ('interrupts',)}
 SPEAKER_CHIPS = ('speaker-aw88261', 'speaker-tfa9865')
+# the GPU generations, each a feature: a board has one; each generation needs its own keys of [gpu]
+GPU_NEEDS = {'gpu-a660': ('primitive_fifo', 'gaming_fuse', 'gcc_debug_gpucc'),
+             'gpu-gen8': ('zap_memory', 'zap_size')}
+GPU_CHIPS = ('gpu-a660', 'gpu-gen8')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
-GPU_SPEEDS = 5          # (struct hakios_board: gpu.speeds_khz)
+GPU_SPEEDS = 20         # (struct hakios_board: gpu.speeds_khz, HAKIOS_GPU_SPEEDS)
+GPU_SPEEDS_A660 = 15    # (A660 HFI_PERF_TABLE has 16 entries: OFF + 15 speeds, HAKIOS_GPU_SPEEDS_A660)
 # the accelerometer's ranges an LSM6DSO has (board/lsm6dso_core.h), in g; a BMI160 has the same four (board/bmi160_core.h)
 IMU_FULL_SCALES = (2, 4, 8, 16)
 # the motion sensor's chips, each a feature: board/imu.c drives the one the board lists, on the one [imu]
@@ -369,6 +376,9 @@ def feature_needs(feature, board, soc):
     amps = board.get('speaker')
     if isinstance(amps, dict) and any(key not in amps for key in SPEAKER_NEEDS.get(feature, ())):
         needs.append(' and '.join(key for key in SPEAKER_NEEDS[feature] if key not in amps) + ' in [speaker] of the board file')
+    gpu = board.get('gpu')
+    if isinstance(gpu, dict) and any(key not in gpu for key in GPU_NEEDS.get(feature, ())):
+        needs.append(' and '.join(key for key in GPU_NEEDS[feature] if key not in gpu) + ' in [gpu] of the board file')
     wired = board.get('touch_i2c')
     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
             'rpmh' not in soc:
@@ -408,7 +418,7 @@ def feature_requirements(feature):
     section = FEATURE_NEEDS_OF_BOARD.get(feature)
     if section:
         of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + \
-            list(TOUCH_NEEDS.get(feature, ())) + list(SPEAKER_NEEDS.get(feature, ()))
+            list(TOUCH_NEEDS.get(feature, ())) + list(SPEAKER_NEEDS.get(feature, ())) + list(GPU_NEEDS.get(feature, ()))
     if feature == 'wifi-wcn6750':
         of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
     return of_soc, of_board
@@ -972,8 +982,9 @@ def load(problems=None):
         gpu = data.get('gpu')
         if gpu is not None:
             speeds, levels = gpu['speeds_khz'], gpu['speed_levels']
-            if not 1 <= len(speeds) <= GPU_SPEEDS:
-                problems.add(f'{rel} [gpu]', f'speeds_khz: one to {GPU_SPEEDS} speeds')
+            max_speeds = GPU_SPEEDS_A660 if 'gpu-a660' in data.get('features', []) else GPU_SPEEDS
+            if not 1 <= len(speeds) <= max_speeds:
+                problems.add(f'{rel} [gpu]', f'speeds_khz: one to {max_speeds} speeds')
             elif len(levels) != len(speeds):
                 problems.add(f'{rel} [gpu]', 'speed_levels: one supply level for each of speeds_khz')
             elif speeds != sorted(set(speeds)) or 0 in speeds:
@@ -986,6 +997,12 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'chip_id must not be 0')
             if ('alt_model' in gpu) != ('alt_bins' in gpu) or not 1 <= len(gpu.get('alt_bins', [0])) <= 2:
                 problems.add(f'{rel} [gpu]', 'alt_model goes with alt_bins, one or two speed bins')
+            if ('zap_memory' in gpu) != ('zap_size' in gpu) or gpu.get('zap_memory', 0x1000) & 0xfff or \
+                    gpu.get('zap_size', 0x1000) & 0xfff or 0 in (gpu.get('zap_memory', 1), gpu.get('zap_size', 1)) or \
+                    gpu.get('zap_memory', 0) + gpu.get('zap_size', 0) > 0x100000000:
+                problems.add(f'{rel} [gpu]', 'zap_memory and zap_size go together: a nonzero page-aligned address and size within 32 bits')
+        if 'gpu-a660' in data.get('features', []) and isinstance(soc.get('adreno'), dict) and soc['adreno'].get('pdc') == 0:
+            problems.add(rel, 'feature "gpu-a660" needs a nonzero pdc in [adreno] of soc.dtsi')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
         radio = data.get('wifi')
@@ -1017,6 +1034,9 @@ def load(problems=None):
         if sum(chip in data.get('features', []) for chip in SPEAKER_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in SPEAKER_CHIPS if chip in data['features']) +
                          '" are drivers of different speaker amplifiers: a board has one, list the one it has')
+        if sum(chip in data.get('features', []) for chip in GPU_CHIPS) > 1:
+            problems.add(rel, 'features "' + '", "'.join(chip for chip in GPU_CHIPS if chip in data['features']) +
+                         '" are drivers of different GPU generations: a board has one, list the one it has')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
@@ -1403,11 +1423,12 @@ def table_text(socs, boards):
                            f'.alt_bins = {{ {bins[0]:#x}, {bins[1]:#x} }},')
             out += [
                 f'\t\t\t.chip_id = {gpu["chip_id"]:#010x}, .gmem_bytes = {gpu["gmem_kb"]} * 1024,',
-                f'\t\t\t.primitive_fifo = {gpu["primitive_fifo"]:#010x}, .hang_cycles = {gpu["hang_cycles"]:#x}, '
+                f'\t\t\t.primitive_fifo = {gpu.get("primitive_fifo", 0):#010x}, .hang_cycles = {gpu["hang_cycles"]:#x}, '
                 f'.uche_cmdq_config = {gpu.get("uche_cmdq_config", 0):#x},',
-                f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu["gaming_fuse"]:#x}, '
-                f'.highest_bank_bit = {gpu["highest_bank_bit"]},',
-                f'\t\t\t.gcc_debug_gpucc = {gpu["gcc_debug_gpucc"]:#x}, '
+                f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu.get("gaming_fuse", 0):#x}, '
+                f'.cpr_fuse = {gpu.get("cpr_fuse", 0):#x}, .highest_bank_bit = {gpu["highest_bank_bit"]},',
+                f'\t\t\t.gcc_debug_gpucc = {gpu.get("gcc_debug_gpucc", 0):#x}, '
+                f'.zap_memory = {gpu.get("zap_memory", 0):#010x}, .zap_size = {gpu.get("zap_size", 0):#x}, '
                 f'.zap_must_authenticate = {int(gpu.get("zap_must_authenticate", False))},',
                 f'\t\t\t.speed_count = {len(gpu["speeds_khz"])}, .default_speed = {gpu["default_speed"]},',
                 f'\t\t\t.speeds_khz = {{ {", ".join(str(v) for v in gpu["speeds_khz"])} }},',

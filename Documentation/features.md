@@ -25,7 +25,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `wifi-wcn6750` | `rpmh { }`; `pins { }`; `spmi { }`; `ipc { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `dsp-memory`, `dsp-memory-size` | `wifi=1` |
 | `mic-wcd938x` | `pins { }`; `lpass { }` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
 | `display-scan` | `display { }`: `intf1`; `clocks { }`: `gcc-disp-ahb-cbcr`, `dispcc`, `dispcc-mdss-gdscr`, `dispcc-mdss-ahb-cbcr` | nothing | `fb_scan=1, the default` |
-| `gpu-a660` | `adreno { }`; `clocks { }`: `gcc-disp-ahb-cbcr`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1` |
+| `gpu-a660` | `adreno { }`; `clocks { }`: `gcc-disp-ahb-cbcr`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `hang-cycles`, `speed-fuse`, `highest-bank-bit`, `speeds-khz`, `speed-levels`, `default-speed`, `primitive-fifo`, `gaming-fuse`, `gcc-debug-gpucc` | `gpu=1` |
 | `virtio` | `virtio { }` | nothing | `virtio_net=1, virtio_input=1` |
 | `cpufreq-scmi` | `scmi-perf { }` | nothing | `scmi_perf=1` |
 | `bluetooth-wcn-uart` | `pins { }`; `clocks { }`; `rpmh { }`; `spmi { }`: `channels` | `bluetooth { }`: `serial-engine`, `wrapper`, `clocks`, `clock-source`, `vote-register`, `votes`, `uart-pins`, `uart-function`, `enable-ppid`, `sw-ctrl`, `supplies`, `supply-mv`, `rf-clock` | `bt=-1 looks; bt=1 powers and identifies; bt=2 then hands it to Darwin` |
@@ -37,6 +37,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `touch-synaptics` | `pins { }`; `clocks { }`; `rpmh { }`; `spmi { }`: `channels` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `haptic-qcom-hv` | `spmi { }`: `channels` | `haptic-hv { }`: `cfg-ppid`, `ptn-ppid`, `vmax-mv`, `lra-period-us` | `haptic=1 looks; haptic=2 plays a tap; haptic=5 is the motor for Darwin` |
 | `speaker-tfa9865` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function` | `speaker_probe=N looks; sound=N with adsp=1` |
+| `gpu-gen8` | `adreno { }`; `clocks { }`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `hang-cycles`, `speed-fuse`, `highest-bank-bit`, `speeds-khz`, `speed-levels`, `default-speed`, `zap-memory`, `zap-size` | `gpu=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

@@ -71,6 +71,7 @@ enum {
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics TCM touch controller on SPI, wired as touch { } says (board/synaptics.c) */
 	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics (HAP530_HV rev 5.x) over SPMI (board/haptic_qcom_hv.c) */
 	HAKIOS_HAS_SPEAKER_TFA9865 = 1u << 25,  /* two NXP TFA9865 smart amplifiers on I2C (board/speaker_tfa9865.c, board/sound.c) */
+	HAKIOS_HAS_GPU_GEN8        = 1u << 26,  /* an Adreno of the Gen8 family (e.g. Adreno 840v2) behind a GMU (board/adreno.c, gpu=1) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -90,6 +91,8 @@ enum {
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
 #define HAKIOS_TSENS_MAX        8               /* TSENS controllers of a SoC, at most (SM8845 has seven) */
 #define HAKIOS_CAMERA_CLOCKS    8               /* MCLKs, and CSI receivers, of a SoC's camera, at most */
+#define HAKIOS_GPU_SPEEDS       20              /* GPU OPP steps in speeds_khz / speed_levels, at most (Gen8) */
+#define HAKIOS_GPU_SPEEDS_A660  15              /* A660 HFI_PERF_TABLE holds 16 GPU entries (OFF + up to 15 speeds) */
 
 /* the layouts of the cores' frequency hardware (soc: cpufreq { block }; board/cpufreq_hw.h) */
 enum {
@@ -149,11 +152,13 @@ struct hakios_board {
 		uint32_t chip_id, gmem_bytes;
 		uint32_t primitive_fifo, hang_cycles, uche_cmdq_config;         /* register values; 0: left alone */
 		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
+		uint32_t cpr_fuse;                      /* Gen8: CPR revision fuse offset in QFPROM; 0: none */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
+		uint32_t zap_memory, zap_size;  /* Gen8: reserved carveout for unified zap MBN (PAS 13); 0: none */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
-		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
+		uint32_t speeds_khz[HAKIOS_GPU_SPEEDS], speed_levels[HAKIOS_GPU_SPEEDS];        /* the core clock's steps and their supply levels */
 	} gpu;
 
 	/* the PMICs' bus (soc: spmi { }): the blocks of the SPMI arbiter this system reads and writes through */

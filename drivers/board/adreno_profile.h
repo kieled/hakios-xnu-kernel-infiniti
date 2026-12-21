@@ -2,7 +2,7 @@
  * What differs between the Adrenos this driver starts, as the driver wants it. The values are the
  * board's (gpu { } of arch/arm64/boot/dts/NAME/board.dts, through board/board.h); they come from the phone's device
  * tree (the SoC's -gpu.dtsi), Linux's adreno-gpulist.h and adreno_a6xx_gmu.c. A board has a profile
- * only if it lists the feature "gpu-a660" and has a gpu { } section.
+ * only if it lists the feature "gpu-a660" or "gpu-gen8" (never both) and has a gpu { } section.
  */
 #ifndef HAKIOS_ADRENO_PROFILE_H
 #define HAKIOS_ADRENO_PROFILE_H
@@ -16,11 +16,13 @@ struct adreno_board_profile {
 	uint32_t alt_bins[2];
 	uint32_t chip_id, gmem_bytes, primitive_fifo, hang_cycles;
 	uint32_t uche_cmdq_config;              /* 0: not written */
-	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
+	uint32_t speed_fuse, gaming_fuse, cpr_fuse, highest_bank_bit;
 	uint32_t gcc_debug_gpucc;
+	uint32_t zap_memory, zap_size;          /* Gen8: reserved carveout for unified zap MBN (PAS 13) */
+	bool is_gen8;                           /* true: HAKIOS_HAS_GPU_GEN8; false: HAKIOS_HAS_GPU_A660 */
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
-	struct adreno_speed speeds[6];
+	struct adreno_speed speeds[HAKIOS_GPU_SPEEDS + 1];
 };
 
 /* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
@@ -39,9 +41,13 @@ adreno_profile_for_board(void)
 {
 	const struct hakios_board *board = hakios_board();
 	struct adreno_board_profile *p = &adreno_of_board;
+	bool has_a660 = hakios_board_has(HAKIOS_HAS_GPU_A660);
+	bool has_gen8 = hakios_board_has(HAKIOS_HAS_GPU_GEN8);
+	uint32_t max_speeds = has_gen8 ? HAKIOS_GPU_SPEEDS : HAKIOS_GPU_SPEEDS_A660;
 
-	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) || board->gpu.chip_id == 0 || board->gpu.speed_count == 0 ||
-	    board->gpu.speed_count > 5) {
+	if ((has_a660 == has_gen8) || board->gpu.chip_id == 0 || board->gpu.speed_count == 0 ||
+	    board->gpu.speed_count > max_speeds || board->gpu.default_speed == 0 ||
+	    board->gpu.default_speed > board->gpu.speed_count) {
 		return NULL;
 	}
 	p->board = board->name;
@@ -57,8 +63,12 @@ adreno_profile_for_board(void)
 	p->uche_cmdq_config = board->gpu.uche_cmdq_config;
 	p->speed_fuse = board->gpu.speed_fuse;
 	p->gaming_fuse = board->gpu.gaming_fuse;
+	p->cpr_fuse = board->gpu.cpr_fuse;
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
+	p->zap_memory = board->gpu.zap_memory;
+	p->zap_size = board->gpu.zap_size;
+	p->is_gen8 = has_gen8;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
 	p->speed_count = board->gpu.speed_count + 1u;
 	p->default_speed = board->gpu.default_speed;

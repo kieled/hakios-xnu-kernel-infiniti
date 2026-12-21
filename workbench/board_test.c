@@ -301,17 +301,29 @@ table(void)
 		    b->rpmh.tcs_offset != 0), "%s: ddr-rpmh without rpmh { }", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_ADSP) || (b->adsp.firmware != NULL && b->adsp.memory != 0 && b->adsp.memory_size != 0 &&
 		    b->adsp.charge_counter_divisor != 0), "%s: adsp without adsp { }", b->name);
+		CHECK((b->features & (HAKIOS_HAS_GPU_A660 | HAKIOS_HAS_GPU_GEN8)) !=
+		    (HAKIOS_HAS_GPU_A660 | HAKIOS_HAS_GPU_GEN8), "%s: both gpu-a660 and gpu-gen8 listed", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_GPU_A660) || (b->adreno.gpu != 0 && b->adreno.gmu != 0 && b->adreno.gpucc != 0 &&
 		    b->adreno.cx_misc != 0 && b->adreno.rscc != 0 && b->adreno.smmu != 0 && b->adreno.pdc != 0 &&
 		    b->adreno.qfprom != 0 && b->clocks.gcc != 0 && b->rpmh.cmd_db != 0), "%s: gpu-a660 without the GPU's blocks",
 		    b->name);
-		if (b->features & HAKIOS_HAS_GPU_A660) {
-			CHECK(b->gpu.chip_id != 0 && b->gpu.model != NULL && b->gpu.firmware != NULL, "%s: gpu-a660 without gpu { }", b->name);
-			CHECK(b->gpu.speed_count >= 1 && b->gpu.speed_count <= 5 && b->gpu.default_speed >= 1 &&
+		CHECK(!(b->features & HAKIOS_HAS_GPU_GEN8) || (b->adreno.gpu != 0 && b->adreno.gmu != 0 && b->adreno.gpucc != 0 &&
+		    b->adreno.cx_misc != 0 && b->adreno.rscc != 0 && b->adreno.smmu != 0 &&
+		    b->adreno.qfprom != 0 && b->clocks.gcc != 0 && b->rpmh.cmd_db != 0), "%s: gpu-gen8 without the GPU's blocks",
+		    b->name);
+		if (b->features & (HAKIOS_HAS_GPU_A660 | HAKIOS_HAS_GPU_GEN8)) {
+			unsigned max_speeds = (b->features & HAKIOS_HAS_GPU_GEN8) ? HAKIOS_GPU_SPEEDS : HAKIOS_GPU_SPEEDS_A660;
+
+			CHECK(b->gpu.chip_id != 0 && b->gpu.model != NULL && b->gpu.firmware != NULL, "%s: GPU feature without gpu { }", b->name);
+			CHECK(b->gpu.speed_count >= 1 && b->gpu.speed_count <= max_speeds && b->gpu.default_speed >= 1 &&
 			    b->gpu.default_speed <= b->gpu.speed_count, "%s: %u GPU speeds, default %u", b->name, b->gpu.speed_count,
 			    b->gpu.default_speed);
-			for (unsigned s = 1; s < b->gpu.speed_count && s < 5; s++) {
+			for (unsigned s = 1; s < b->gpu.speed_count && s < max_speeds; s++) {
 				CHECK(b->gpu.speeds_khz[s - 1] < b->gpu.speeds_khz[s], "%s: GPU speeds from the slowest up", b->name);
+			}
+			if (b->features & HAKIOS_HAS_GPU_GEN8) {
+				CHECK(b->gpu.zap_memory != 0 && (b->gpu.zap_memory & 4095u) == 0 && b->gpu.zap_size != 0 &&
+				    (b->gpu.zap_size & 4095u) == 0, "%s: gpu-gen8 without page-aligned zap_memory/zap_size", b->name);
 			}
 		}
 		CHECK(!(b->features & HAKIOS_HAS_VIRTIO) || !(b->features & ~HAKIOS_HAS_VIRTIO), "%s: virtio beside a phone's parts",

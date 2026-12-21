@@ -22,6 +22,7 @@
 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
 	// virtio          an emulator's virtio devices (network, tablet, keyboard): for QEMU's board, not a phone
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
+	// gpu-gen8        an Adreno of the Gen8 family (e.g. Adreno 840v2) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, speaker-tfa9865,
@@ -251,21 +252,24 @@
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
 	// };
 
-	// The GPU, for the feature "gpu-a660" (Documentation/drivers.md). From the SoC's -gpu.dtsi in the Android device
-	// tree and the chip's entry in Linux's adreno-gpulist.h.
+	// The GPU, for the feature "gpu-a660" or "gpu-gen8" (Documentation/drivers.md). From the SoC's -gpu.dtsi in the
+	// Android device tree and the chip's entry in Linux's adreno-gpulist.h.
 	// gpu {
 		// model = "Adreno 642";        // for the log
 		// chip-id = <0x06060010>;      // qcom,chipid
-		// firmware = "fw-NAME";        // the directory of the small image with a660_gmu.bin, a660_sqe.fw and this
-		//                              // phone's own a660_zap.* (signed for it: another phone's is refused)
+		// firmware = "fw-NAME";        // the directory of the small image with a660_*/gen80200_* firmware and this
+		//                              // phone's own zap shader (signed for it: another phone's is refused)
 		// gmem-kb = <1536>;            // adreno-gpulist.h: gmem_size
-		// primitive-fifo = <0x00300000>; // adreno-gpulist.h: prim_fifo_threshold
+		// primitive-fifo = <0x00300000>; // gpu-a660: adreno-gpulist.h: prim_fifo_threshold
 		// hang-cycles = <0x3ffff>;     // adreno-gpulist.h: hang_detect_cycles
 		// uche-cmdq-config = <0x66906>; // written to UCHE_CMDQ_CONFIG if given
 		// speed-fuse = <0x1e1>;        // qcom,gpu-speed-bin: its place in the fuses
-		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin
+		// gaming-fuse = <0x1ed>;       // gpu-a660: qcom,gpu-gaming-bin
+		// cpr-fuse = <0x9dc>;          // gpu-gen8 (optional): CPR revision fuse offset in QFPROM
 		// highest-bank-bit = <14>;     // qcom,highest-bank-bit; 14 with LPDDR4X whatever the tree says (a6xx_init)
-		// gcc-debug-gpucc = <0x13c>;   // the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
+		// gcc-debug-gpucc = <0x13c>;   // gpu-a660: the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
+		// zap-memory = <0x9959a000>;   // gpu-gen8: reserved memory base for unified zap MBN (PAS 13)
+		// zap-size = <0x2000>;         // gpu-gen8: reserved memory size for unified zap MBN (whole pages)
 		// zap-must-authenticate;       // stop when TrustZone does not confirm the zap shader. Without it the driver
 		//                              // goes on with the one presumed to remain from the firmware
 		// speeds-khz = <285000 365000 443000 490000>; // qcom,gpu-pwrlevels of the phone's speed bin, slowest first

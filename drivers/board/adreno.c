@@ -110,12 +110,19 @@
 #include "smmu.h"
 #include "cache.h"
 #include "adreno_profile.h"
+#include "gen8_regs.h"
 
 #include "board.h"
 #include "log.h"
 #include "time.h"
 
 static const struct adreno_board_profile *gpu_profile;
+
+static inline bool
+is_gen8(void)
+{
+	return gpu_profile != NULL && gpu_profile->is_gen8;
+}
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
 static uint32_t step;                   /* the one being performed */
@@ -322,6 +329,285 @@ wait_for(struct block *b, uint32_t offset, uint32_t mask, uint32_t value, uint32
 	return (rd(b->base + offset) & mask) == value;
 }
 
+/* ---- Gen8 (Adreno 840v2 / SM8850) register constants and checked helpers ------------------------------ */
+
+static struct block gmu, gbif, cx_misc, rscc, smmu, gpu;
+
+/* SM8850 GCC & GPUCC byte offsets (gcc-kaanapali.c, gpucc-kaanapali.c) */
+#define G8_GCC_GPU_CFG_AHB_CBCR         0x71004
+#define G8_GCC_QMIP_GPU_AHB_CBCR        0x71008
+#define G8_GCC_GPU_GEMNOC_GFX_CBCR      0x71010
+#define CBCR_HWCG                       (1u << 1)
+
+#define G8_GPUCC_PLL0_MODE              0x0000
+#define G8_GPUCC_PLL0_OPMODE            0x0004
+#define G8_GPUCC_PLL0_L_VAL             0x0010
+#define G8_GPUCC_PLL0_ALPHA_VAL         0x0014
+#define G8_GPUCC_PLL0_USER_CTL          0x0018
+#define G8_GPUCC_PLL0_USER_CTL_U        0x001c
+#define G8_GPUCC_PLL0_CONFIG_CTL        0x0020
+#define G8_GPUCC_PLL0_CONFIG_CTL_U      0x0024
+#define G8_GPUCC_PLL0_CONFIG_CTL_U1     0x0028
+#define G8_GPUCC_SMMU_VOTE_CBCR         0x7000
+#define G8_GPUCC_RSCC_XO_AON_CBCR       0x9004
+#define G8_GPUCC_CXO_AON_CBCR           0x9008
+#define G8_GPUCC_CX_GDSCR               0x9080
+#define G8_GPUCC_CX_HW_CTRL             0x9094
+#define G8_GPUCC_AHB_CBCR               0x90bc
+#define G8_GPUCC_CX_GMU_CBCR            0x90d4
+#define G8_GPUCC_CXO_CBCR               0x90e4
+#define G8_GPUCC_HUB_CX_INT_CBCR        0x90e8
+#define G8_GPUCC_MEMNOC_GFX_CBCR        0x90ec
+#define G8_GPUCC_GMU_RCGR               0x9318
+#define G8_GPUCC_RSCC_HUB_AON_CBCR      0x93e8
+#define G8_GPUCC_HUB_AON_CBCR           0x93ec
+#define G8_GPUCC_HUB_RCGR               0x93f0
+
+/* SM8850 CX_MISC byte offsets relative to cx_misc (0x03d9e000, NOT 0x03d00000) */
+#define G8_CX_MISC_HOST_INTR_CLR        (4u * 0x00031u)
+#define G8_CX_MISC_HOST_INTR_MASK       (4u * 0x00033u)
+#define G8_CX_MISC_AO_COUNTER_INIT_L    (4u * 0x00080u)
+#define G8_CX_MISC_AO_COUNTER_INIT_H    (4u * 0x00081u)
+#define G8_CX_MISC_SLICE_ENABLE         (4u * G8_CX_MISC_CX_MISC_SLICE_ENABLE_FINAL)
+
+/* SM8850 RSCC byte offsets relative to rscc (0x03d50000) */
+#define G8_RSCC_STATUS0_DRV0            (4u * 0x00004u)
+#define G8_RSCC_ASLEEP                  (1u << 30)
+#define G8_RSCC_SEQ_BUSY_DRV0           (4u * 0x00101u)
+#define G8_RSCC_TCS_COUNT               10u
+#define G8_RSCC_TCS_STATUS(i)           (4u * (0x0034au + (i) * 0x000a8u))
+
+/* Gen8 GMU unified word offsets relative to GPU_BASE (0x03d00000), translated into gmu (0x03d37000) */
+#define G8_GMU_ITCM_WORD                G8_GMU_CM3_ITCM_START           /* 0x1b400 */
+#define G8_GMU_DTCM_WORD                (G8_GMU_CM3_ITCM_START + 0x1000u) /* 0x1c400 */
+#define G8_GMU_ICACHE_CFG_W             0x1f400u
+#define G8_GMU_DCACHE_CFG_W             0x1f401u
+#define G8_GMU_SYS_BUS_CFG_W            0x1f40fu
+#define G8_GMU_CX_BUS_CFG_W             0x1f50bu
+#define G8_GMU_PWR_CLK_STATUS_W         0x1f7e8u
+#define G8_GMU_RPMH_CTRL_W              0x1f7e9u
+#define G8_GMU_PWR_CTRL_W               0x1f7ecu
+#define G8_GMU_RPMH_HYST_CTRL_W         0x1f7edu
+#define G8_GMU_CM3_SYSRESET_W           0x1f800u
+#define G8_GMU_CM3_CFG_W                0x1f801u
+#define G8_GMU_CM3_FW_INIT_RESULT_W     0x1f81cu
+#define G8_GMU_CM3_CFG2_W               0x1f82du
+#define G8_GMU_ALWAYS_ON_COUNTER_L_W    G8_GMU_ALWAYS_ON_COUNTER_L      /* 0x1f840 */
+#define G8_GMU_ALWAYS_ON_COUNTER_H_W    G8_GMU_ALWAYS_ON_COUNTER_H      /* 0x1f841 */
+#define G8_GMU_HFI_CTRL_STATUS_W        0x1f980u
+#define G8_GMU_HFI_VERSION_INFO_W       0x1f981u
+#define G8_GMU_HFI_QTBL_INFO_W          0x1f984u
+#define G8_GMU_HFI_QTBL_ADDR_W          0x1f985u
+#define G8_GMU_HFI_CTRL_INIT_W          0x1f986u
+#define G8_GMU_GMU2HOST_INTR_CLR_W      0x1f991u
+#define G8_GMU_GMU2HOST_INTR_INFO_W     0x1f992u
+#define G8_GMU_GMU2HOST_INTR_MASK_W     0x1f993u
+#define G8_GMU_HOST2GMU_INTR_SET_W      0x1f994u
+#define G8_GMU_GENERAL_8_W              0x1f9c8u
+#define G8_GMU_GENERAL_9_W              0x1f9c9u
+#define G8_GMU_GENERAL_10_W             0x1f9cau
+#define G8_GMU_GENERAL_11_W             0x1f9cbu
+#define G8_GMU_CX_PWR_CTR_EN_W          0x1fc10u
+#define G8_GMU_CX_THROTTLE_0_W          0x1fc40u
+#define G8_GMU_CX_THROTTLE_1_W          0x1fc41u
+#define G8_GMU_AO_HOST_INTR_CLR_W       0x23b04u
+#define G8_GMU_AO_HOST_INTR_STATUS_W    0x23b05u
+#define G8_GMU_AO_HOST_INTR_MASK_W      0x23b06u
+#define G8_GMU_RSCC_CONTROL_REQ_W       0x23b07u
+#define G8_GMU_RSCC_CONTROL_ACK_W       0x23b08u
+#define G8_GMU_AO_CGC_MODE_W            0x23b09u
+#define G8_GMU_AO_CGC_DELAY_W           0x23b0au
+#define G8_GMU_AO_CGC_HYST_W            0x23b0bu
+#define G8_GMU_AO_CX_BUSY_STATUS_W      0x23b0cu
+#define G8_GMU_AO_CX_BUSY_MASK_W        0x23b0eu
+#define G8_GMU_AO_AHB_FENCE_CTRL_W      0x23b10u
+#define G8_GMU_AHB_FENCE_RANGE_0_W      0x23b11u
+#define G8_GMU_AHB_FENCE_STATUS_W       0x23b13u
+/* msm_kgsl.ko: gen8_ringbuffer_submit (0x6954c) uses bit 0 for CP_RB_WPTR (0x807); gen8_preemption_trigger (0x68564) uses bit 1 for 0x8c0 */
+#define G8_AHB_FENCE_WRITEDROPPED0      (1u << 0)
+#define G8_AHB_FENCE_WRITEDROPPED1      (1u << 1)
+
+#define GEN8_APERTURE(slice, pipe)      (((uint32_t)(slice) << 16) | ((uint32_t)(pipe) << 12))
+#define G8_OOB_BOOT_SLUMBER             0u
+#define G8_OOB_GPU_SET                  1u
+#define G8_OOB_DCVS_SET                 2u
+#define G8_OOB_PERFCOUNTER_SET          3u
+
+static uint32_t gen8_cpr_rev;
+static uint32_t gen8_slice_mask = 0x7u, gen8_first_slice, gen8_gmem_bytes;
+static uint32_t gen8_saved_gen9;
+static uint32_t gen8_active_perf_idx = 3u, gen8_active_bw_vote = 0xffff0001u;
+static bool gen8_gcc_cfg_ahb_ours, gen8_gcc_ahb_ours;
+static bool gen8_smmu_unsafe;           /* set when gen8_gmu_power_off() preserved SMMU to avoid a bus hang */
+
+/* Translate a unified GPU-relative Gen8 word offset into a byte offset inside the mapped `gmu` block. */
+static bool
+g8_gmu_off(uint32_t word, uint32_t *byte_off)
+{
+	uint64_t byte_pos, delta, rel;
+
+	if (gmu.phys < gpu.phys || gmu.size < 4u) {
+		return false;
+	}
+	byte_pos = (uint64_t)word * 4u;
+	delta = (uint64_t)(gmu.phys - gpu.phys);
+	if (byte_pos < delta) {
+		return false;
+	}
+	rel = byte_pos - delta;
+	if (rel + 4u > gmu.size) {
+		return false;
+	}
+	*byte_off = (uint32_t)rel;
+	return true;
+}
+
+static uint32_t
+g8_gmu_rd(uint32_t word)
+{
+	uint32_t off = 0;
+
+	if (!g8_gmu_off(word, &off)) {
+		printf("adreno: %u: g8_gmu_rd out of bounds word %#x\n", step, word);
+		return 0;
+	}
+	need(&gmu);
+	return rd(gmu.base + off);
+}
+
+static void
+g8_gmu_wr(uint32_t word, uint32_t value)
+{
+	uint32_t off = 0;
+
+	if (!g8_gmu_off(word, &off)) {
+		printf("adreno: %u: g8_gmu_wr out of bounds word %#x\n", step, word);
+		return;
+	}
+	need(&gmu);
+	wr(gmu.base + off, value);
+}
+
+static uint32_t
+g8_gmu_get(const char *name, uint32_t word)
+{
+	uint32_t off = 0;
+
+	if (!g8_gmu_off(word, &off)) {
+		printf("adreno: %u: g8_gmu_get out of bounds %s (%#x)\n", step, name, word);
+		return 0;
+	}
+	return get(&gmu, name, off);
+}
+
+static void
+g8_gmu_put(const char *name, uint32_t word, uint32_t value)
+{
+	uint32_t off = 0;
+
+	if (!g8_gmu_off(word, &off)) {
+		printf("adreno: %u: g8_gmu_put out of bounds %s (%#x)\n", step, name, word);
+		return;
+	}
+	put(&gmu, name, off, value);
+}
+
+static bool
+g8_gmu_wait(uint32_t word, uint32_t mask, uint32_t value, uint32_t ms)
+{
+	uint32_t off = 0;
+
+	if (!g8_gmu_off(word, &off)) {
+		return false;
+	}
+	need(&gmu);
+	return wait_for(&gmu, off, mask, value, ms);
+}
+
+static inline uint32_t
+g8_oob_set_bit(unsigned type)
+{
+	return type <= 5u ? (1u << (30u - 2u * type)) : 0u;
+}
+
+static inline uint32_t
+g8_oob_clr_bit(unsigned type)
+{
+	return type <= 5u ? (1u << (31u - 2u * type)) : 0u;
+}
+
+static inline uint32_t
+g8_oob_ack_bit(unsigned type)
+{
+	return type <= 5u ? (1u << (31u - type)) : 0u;
+}
+
+static bool
+g8_oob_set(unsigned type)
+{
+	uint32_t set_bit = g8_oob_set_bit(type), ack_bit = g8_oob_ack_bit(type), granted = 0;
+
+	if (set_bit == 0 || ack_bit == 0) {
+		return false;
+	}
+	g8_gmu_put("host2gmu_intr_set (oob)", G8_GMU_HOST2GMU_INTR_SET_W, set_bit);
+	for (int i = 0; i < 5000 && !(granted & ack_bit); i++) {
+		sleep_us(100);
+		granted = g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W);
+	}
+	g8_gmu_put("gmu2host_intr_clr (oob)", G8_GMU_GMU2HOST_INTR_CLR_W, ack_bit);
+	return (granted & ack_bit) != 0;
+}
+
+static void
+g8_oob_clear(unsigned type)
+{
+	uint32_t clr_bit = g8_oob_clr_bit(type);
+
+	if (clr_bit != 0) {
+		g8_gmu_put("host2gmu_intr_set (oob clr)", G8_GMU_HOST2GMU_INTR_SET_W, clr_bit);
+	}
+}
+
+static bool
+g8_gx_is_on(void)
+{
+	return (g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W) & 3u) == 0;
+}
+
+static void
+g8_aperture(uint32_t slice, uint32_t pipe)
+{
+	need(&gpu);
+	wr(gpu.base + 4u * G8_CP_APERTURE_CNTL_HOST, GEN8_APERTURE(slice, pipe));
+	hakios_barrier();
+}
+
+static void
+g8_aperture_default(void)
+{
+	g8_aperture(gen8_first_slice, 0);
+}
+
+static bool
+g8_fenced_write(uint32_t gpu_word_reg, uint32_t value, uint32_t fence_mask)
+{
+	uint32_t status = 0;
+
+	need(&gpu);
+	for (int i = 0; i < 200; i++) {
+		wr(gpu.base + 4u * gpu_word_reg, value);
+		hakios_barrier();
+		status = g8_gmu_rd(G8_GMU_AHB_FENCE_STATUS_W);
+		if ((status & fence_mask) == 0) {
+			return true;
+		}
+		spin_us(10);
+	}
+	printf("adreno: %u: fenced write %#x = %#x blocked (ahb_fence_status %#x)\n", step, gpu_word_reg, value, status);
+	return false;
+}
+
 /* ---- step 1: the clocks from outside, and RPMh's names ------------------------------------------------ */
 
 /*
@@ -349,6 +635,8 @@ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: 
 
 #include "cmd_db.h"
 
+#define ARC_LEVELS_MAX          32
+
 static const struct cmd_db_header *cmd_db;
 
 /*
@@ -361,16 +649,44 @@ rpmh_resource(const char *name, uint16_t *levels, unsigned *level_count)
 	if (cmd_db == NULL) {
 		cmd_db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);       /* memory, not registers */
 	}
-	return hakios_cmd_db_levels(cmd_db, CMD_DB_SIZE, name, levels, 16, level_count);
+	return hakios_cmd_db_levels(cmd_db, CMD_DB_SIZE, name, levels, ARC_LEVELS_MAX, level_count);
+}
+
+static bool
+rpmh_bcm(const char *name, uint32_t *address, uint32_t *unit, uint16_t *width, uint8_t *vcd)
+{
+	const struct cmd_db_entry *entry;
+	const uint8_t *aux;
+	unsigned slave = 0, len = 0;
+
+	if (cmd_db == NULL) {
+		cmd_db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
+	}
+	entry = hakios_cmd_db_find(cmd_db, CMD_DB_SIZE, name, CMD_DB_BCM, &slave);
+	if (entry == NULL) {
+		entry = hakios_cmd_db_find(cmd_db, CMD_DB_SIZE, name, CMD_DB_ANY, &slave);
+	}
+	if (entry == NULL || entry->address == 0) {
+		return false;
+	}
+	aux = hakios_cmd_db_data(cmd_db, CMD_DB_SIZE, slave, entry, &len);
+	if (aux == NULL || len < 7u) {
+		return false;
+	}
+	*address = entry->address;
+	*unit = (uint32_t)aux[0] | ((uint32_t)aux[1] << 8) | ((uint32_t)aux[2] << 16) | ((uint32_t)aux[3] << 24);
+	*width = (uint16_t)((uint16_t)aux[4] | ((uint16_t)aux[5] << 8));
+	*vcd = aux[6];
+	return true;
 }
 
 static void
 show_rpmh_resource(const char *name)
 {
-	uint16_t level[16];
+	uint16_t level[ARC_LEVELS_MAX];
 	unsigned count = 0;
 	uint32_t address = rpmh_resource(name, level, &count);
-	char levels[160];
+	char levels[256];
 	int at = 0;
 
 	if (address == 0) {
@@ -389,6 +705,21 @@ step_outside(void)
 {
 	announce("read the GPU's clocks in the global clock controller (registers the touch screen driver uses too)");
 	get(&gcc, "pll votes", GCC_PLL_VOTE);
+	if (is_gen8()) {
+		get(&gcc, "gpu_cfg_ahb", G8_GCC_GPU_CFG_AHB_CBCR);
+		get(&gcc, "qmip_gpu_ahb", G8_GCC_QMIP_GPU_AHB_CBCR);
+		get(&gcc, "gpu_gemnoc_gfx", G8_GCC_GPU_GEMNOC_GFX_CBCR);
+		announce("look up the Gen8 GPU's supply rails and BCMs in the command database");
+		show_rpmh_resource("gfx.lvl");
+		show_rpmh_resource("gmxc.lvl");
+		show_rpmh_resource("cx.lvl");
+		show_rpmh_resource("mx.lvl");
+		show_rpmh_resource("SH0");
+		show_rpmh_resource("MC0");
+		show_rpmh_resource("ACV");
+		show_rpmh_resource("CN0");
+		return true;
+	}
 	get(&gcc, "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR);
 	get(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR);
 	get(&gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR);
@@ -429,10 +760,55 @@ get8(struct block *b, const char *name, uint32_t offset)
 	return value;
 }
 
+/* SM8850 qcom,canoe-qfprom (nvmem_qfprom.ko: qfprom_reg_read) requires 32-bit aligned readl(); ldrb faults into 900E. */
+static bool
+g8_qfprom_u16(const char *name, uint32_t offset, uint32_t *out)
+{
+	uint32_t aligned = offset & ~3u;
+	uint32_t shift = (offset & 3u) * 8u;
+	uint32_t span = (offset & 3u) == 3u ? 8u : 4u;
+	uint32_t lo;
+
+	if (aligned > qfprom.size || qfprom.size - aligned < span) {
+		printf("adreno: %u: qfprom %s offset %#x out of range (%#x)\n", step, name, offset, qfprom.size);
+		return false;
+	}
+	lo = get(&qfprom, name, aligned);
+	if ((offset & 3u) == 3u) {
+		uint32_t hi = get(&qfprom, name, aligned + 4u);
+
+		*out = ((lo >> 24) & 0xffu) | ((hi & 0xffu) << 8);
+		return true;
+	}
+	*out = (lo >> shift) & 0xffffu;
+	return true;
+}
+
 static bool
 step_fuses(void)
 {
 	uint32_t bin, gaming;
+
+	if (is_gen8()) {
+		announce("read the Gen8 GPU's QFPROM speed bin and CPR revision fuses (32-bit aligned)");
+		if (!g8_qfprom_u16("speed bin", QFPROM_GPU_SPEED_BIN, &bin)) {
+			return false;
+		}
+		speed_bin = (bin >> 3) & 0x1ffu;
+		if (gpu_profile->cpr_fuse != 0) {
+			uint32_t cpr = 0;
+
+			if (!g8_qfprom_u16("cpr_rev", gpu_profile->cpr_fuse, &cpr)) {
+				return false;
+			}
+			gen8_cpr_rev = (cpr >> 6) & 0xfu;
+		} else {
+			gen8_cpr_rev = 0;
+		}
+		printf("adreno: %u: Gen8 speed bin %#x (%u): %s; cpr_rev %u\n", step, speed_bin, speed_bin,
+		    gpu_profile->model, gen8_cpr_rev);
+		return true;
+	}
 
 	announce("read the GPU's fuses in the error-corrected copy (0x784000), which Linux reads");
 	bin = get8(&qfprom, "speed bin, low", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
@@ -486,8 +862,57 @@ static struct block gpucc = { "gpucc", 0, 0x9000 };                     /* soc: 
 #define GDSC_POWER_ON           (1u << 31)
 
 static bool
+g8_gcc_cbcr_enable(const char *name, uint32_t cbcr, bool *ours)
+{
+	uint32_t v;
+
+	need(&gcc);
+	*ours = *ours || !(rd(gcc.base + cbcr) & CBCR_ENABLE);
+	v = set(&gcc, name, cbcr, CBCR_ENABLE);
+	if ((v & CBCR_OFF) && !(v & CBCR_HWCG) && !wait_for(&gcc, cbcr, CBCR_OFF, 0, 10)) {
+		printf("adreno: %u: %s stays off (%#x): SM8850 gpucc would not answer\n", step, name, rd(gcc.base + cbcr));
+		return false;
+	}
+	if (v & CBCR_HWCG) {
+		sleep_us(10);
+		if (!(rd(gcc.base + cbcr) & CBCR_ENABLE)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
 step_gpucc(void)
 {
+	if (is_gen8()) {
+		announce("enable gcc_gpu_cfg_ahb_clk (0x71004) and gcc_qmip_gpu_ahb_clk (0x71008) so SM8850 gpucc answers");
+		if (!g8_gcc_cbcr_enable("gpu_cfg_ahb", G8_GCC_GPU_CFG_AHB_CBCR, &gen8_gcc_cfg_ahb_ours) ||
+		    !g8_gcc_cbcr_enable("qmip_gpu_ahb", G8_GCC_QMIP_GPU_AHB_CBCR, &gen8_gcc_ahb_ours)) {
+			return false;
+		}
+		announce("read the SM8850 GPU clock controller as the boot loader left it");
+		get(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR);
+		get(&gpucc, "cx_hw_ctrl", G8_GPUCC_CX_HW_CTRL);
+		get(&gpucc, "pll0 mode", G8_GPUCC_PLL0_MODE);
+		get(&gpucc, "pll0 opmode", G8_GPUCC_PLL0_OPMODE);
+		get(&gpucc, "pll0 l_val", G8_GPUCC_PLL0_L_VAL);
+		get(&gpucc, "gmu_clk_src cmd", G8_GPUCC_GMU_RCGR);
+		get(&gpucc, "gmu_clk_src cfg", G8_GPUCC_GMU_RCGR + 4);
+		get(&gpucc, "hub_clk_src cmd", G8_GPUCC_HUB_RCGR);
+		get(&gpucc, "hub_clk_src cfg", G8_GPUCC_HUB_RCGR + 4);
+		get(&gpucc, "rscc_xo_aon", G8_GPUCC_RSCC_XO_AON_CBCR);
+		get(&gpucc, "cxo_aon", G8_GPUCC_CXO_AON_CBCR);
+		get(&gpucc, "rscc_hub_aon", G8_GPUCC_RSCC_HUB_AON_CBCR);
+		get(&gpucc, "ahb", G8_GPUCC_AHB_CBCR);
+		get(&gpucc, "cx_gmu", G8_GPUCC_CX_GMU_CBCR);
+		get(&gpucc, "cxo", G8_GPUCC_CXO_CBCR);
+		get(&gpucc, "hub_cx_int", G8_GPUCC_HUB_CX_INT_CBCR);
+		get(&gpucc, "memnoc_gfx", G8_GPUCC_MEMNOC_GFX_CBCR);
+		get(&gpucc, "hub_aon", G8_GPUCC_HUB_AON_CBCR);
+		get(&gpucc, "smmu vote", G8_GPUCC_SMMU_VOTE_CBCR);
+		return true;
+	}
 	announce("make sure the clock of the GPU clock controller's registers runs (gcc_gpu_cfg_ahb)");
 	if ((set(&gcc, "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR, CBCR_ENABLE) & CBCR_OFF) &&
 	    !wait_for(&gcc, GCC_GPU_CFG_AHB_CBCR, CBCR_OFF, 0, 10)) {
@@ -530,6 +955,18 @@ gpucc_answers(void)
 {
 	need(&gcc);
 	need(&gpucc);
+	if (is_gen8()) {
+		uint32_t cfg = rd(gcc.base + G8_GCC_GPU_CFG_AHB_CBCR);
+		uint32_t qmip = rd(gcc.base + G8_GCC_QMIP_GPU_AHB_CBCR);
+
+		if (!(cfg & CBCR_ENABLE) || ((cfg & CBCR_OFF) && !(cfg & CBCR_HWCG)) ||
+		    !(qmip & CBCR_ENABLE) || ((qmip & CBCR_OFF) && !(qmip & CBCR_HWCG))) {
+			printf("adreno: %u: SM8850 gpucc has no clock (gpu_cfg_ahb %#x, qmip_gpu_ahb %#x): step 3\n", step, cfg,
+			    qmip);
+			return false;
+		}
+		return true;
+	}
 	if (rd(gcc.base + GCC_GPU_CFG_AHB_CBCR) & CBCR_OFF) {
 		printf("adreno: %u: the GPU clock controller's registers have no clock (gcc gpu_cfg_ahb %#x): step 3\n", step,
 		    rd(gcc.base + GCC_GPU_CFG_AHB_CBCR));
@@ -541,10 +978,13 @@ gpucc_answers(void)
 static bool
 cx_is_on(void)
 {
+	if (is_gen8()) {
+		return ((rd(gpucc.base + G8_GPUCC_CX_GDSCR) | rd(gpucc.base + G8_GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON) != 0;
+	}
 	return (rd(gpucc.base + GPUCC_CX_GDSCR) | rd(gpucc.base + GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON;
 }
 
-static void stale_stop(void);
+static bool stale_stop(void);
 static bool cx_ours;                    /* step 4 switched CX on: gpu_block_stop() switches it off if a step failed */
 
 /*
@@ -556,13 +996,15 @@ static bool
 step_cx_power(void)
 {
 	uint32_t gdscr;
+	const uint32_t cx_gdscr = is_gen8() ? G8_GPUCC_CX_GDSCR : GPUCC_CX_GDSCR;
+	const uint32_t cx_hw_ctrl = is_gen8() ? G8_GPUCC_CX_HW_CTRL : GPUCC_CX_HW_CTRL;
 
 	if (!gpucc_answers()) {
 		return false;
 	}
 	announce("switch the CX half of the GPU block on (gpu_cx_gdsc): clear the collapse bit of its power switch");
-	gdscr = get(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR);
-	get(&gpucc, "cx_hw_ctrl", GPUCC_CX_HW_CTRL);
+	gdscr = get(&gpucc, "cx_gdscr", cx_gdscr);
+	get(&gpucc, "cx_hw_ctrl", cx_hw_ctrl);
 	if (cx_is_on()) {
 		/*
 		 * A kernel that kept the GPU for the system to use (adreno_keep) leaves it running when
@@ -571,30 +1013,33 @@ step_cx_power(void)
 		 * is taken down as gpu_block_stop() would have, and the start is from nothing.
 		 */
 		printf("adreno: %u: CX is on already: an earlier kernel left the GPU block running; stopping it first\n", step);
-		stale_stop();
+		if (!stale_stop()) {
+			printf("adreno: %u: stale GPU block could not be stopped safely; refusing to proceed\n", step);
+			return false;
+		}
 		if (cx_is_on()) {
 			printf("adreno: %u: CX stays on: going on with it as it is\n", step);
 			return true;
 		}
-		gdscr = rd(gpucc.base + GPUCC_CX_GDSCR);
+		gdscr = rd(gpucc.base + cx_gdscr);
 	}
 	if (gdscr & GDSC_HW_CONTROL) {
 		printf("adreno: %u: the switch is under hardware control: not ours to operate\n", step);
 		return false;
 	}
-	put(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR, gdscr & ~GDSC_SW_COLLAPSE);
+	put(&gpucc, "cx_gdscr", cx_gdscr, gdscr & ~GDSC_SW_COLLAPSE);
 	cx_ours = true;
 	for (int i = 0; i < 500 && !cx_is_on(); i++) {
 		sleep_us(100);
 	}
-	get(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR);
-	get(&gpucc, "cx_hw_ctrl", GPUCC_CX_HW_CTRL);
+	get(&gpucc, "cx_gdscr", cx_gdscr);
+	get(&gpucc, "cx_hw_ctrl", cx_hw_ctrl);
 	if (!cx_is_on()) {
 		printf("adreno: %u: CX does not come on\n", step);
 		return false;
 	}
 	printf("adreno: %u: CX is on\n", step);
-	if (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+	if (!is_gen8() && (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
 		/*
 		 * The 3D core kept its power while the rest of the block lost it: an ending that went
 		 * wrong (a GMU that did not answer, before gpu_block_stop() switched the core off
@@ -661,6 +1106,55 @@ static struct {
  * Both come from the 300 MHz tap of the global 600 MHz PLL, which runs anyway: no PLL of the
  * GPU's own has to be started.
  */
+/* Configure and lock SM8850 gpu_cc_pll0 (Taycan Eko T: 950 MHz VCO -> OUT_EVEN 475 MHz) if not already locked. */
+static bool
+gen8_pll0_up(void)
+{
+	uint32_t mode = get(&gpucc, "pll0 mode", G8_GPUCC_PLL0_MODE);
+	uint32_t opmode = get(&gpucc, "pll0 opmode", G8_GPUCC_PLL0_OPMODE);
+
+	if ((mode & (1u << 31)) && (mode & 1u) && (opmode & 1u)) {
+		set(&gpucc, "pll0 user_ctl", G8_GPUCC_PLL0_USER_CTL, 0x3u);
+		return true;
+	}
+	put(&gpucc, "pll0 l_val", G8_GPUCC_PLL0_L_VAL, (0x48u << 16) | 0x31u);
+	put(&gpucc, "pll0 alpha_val", G8_GPUCC_PLL0_ALPHA_VAL, 0x7aaau);
+	put(&gpucc, "pll0 config_ctl", G8_GPUCC_PLL0_CONFIG_CTL, 0x25c400e7u);
+	put(&gpucc, "pll0 config_ctl_u", G8_GPUCC_PLL0_CONFIG_CTL_U, 0x0a8062e0u);
+	put(&gpucc, "pll0 config_ctl_u1", G8_GPUCC_PLL0_CONFIG_CTL_U1, 0xf51dea20u);
+	put(&gpucc, "pll0 user_ctl", G8_GPUCC_PLL0_USER_CTL, 0x00000408u);
+	put(&gpucc, "pll0 user_ctl_u", G8_GPUCC_PLL0_USER_CTL_U, 0x00000002u);
+	put(&gpucc, "pll0 mode", G8_GPUCC_PLL0_MODE, mode & ~1u);
+	put(&gpucc, "pll0 opmode", G8_GPUCC_PLL0_OPMODE, 0);
+	put(&gpucc, "pll0 mode", G8_GPUCC_PLL0_MODE, (mode & ~1u) | (1u << 2));
+	put(&gpucc, "pll0 opmode", G8_GPUCC_PLL0_OPMODE, 1);
+	if (!wait_for(&gpucc, G8_GPUCC_PLL0_MODE, 1u << 31, 1u << 31, 10)) {
+		printf("adreno: %u: SM8850 gpu_cc_pll0 did not lock (mode %#x)\n", step, rd(gpucc.base + G8_GPUCC_PLL0_MODE));
+		return false;
+	}
+	set(&gpucc, "pll0 user_ctl", G8_GPUCC_PLL0_USER_CTL, 0x7u);
+	set(&gpucc, "pll0 mode", G8_GPUCC_PLL0_MODE, 1u);
+	return true;
+}
+
+static void
+gen8_update_slices(void)
+{
+	uint32_t raw = get(&cx_misc, "slice_enable_final", G8_CX_MISC_SLICE_ENABLE);
+	uint32_t mask = raw & 0xfu;
+	uint32_t slices;
+
+	gen8_slice_mask = mask != 0 ? mask : 0x7u;
+	gen8_first_slice = (uint32_t)__builtin_ctz(gen8_slice_mask);
+	slices = (uint32_t)__builtin_popcount(gen8_slice_mask);
+	if (slices > 3u) {
+		slices = 3u;
+	}
+	gen8_gmem_bytes = gpu_profile != NULL ? (gpu_profile->gmem_bytes / 3u) * slices : 0;
+	printf("adreno: %u: Gen8 slices mask %#x (first %u, count %u -> GMEM %#x bytes)\n", step, gen8_slice_mask,
+	    gen8_first_slice, slices, gen8_gmem_bytes);
+}
+
 static bool
 step_clocks(void)
 {
@@ -670,6 +1164,39 @@ step_clocks(void)
 	if (!cx_is_on()) {
 		printf("adreno: %u: CX is off: step 4\n", step);
 		return false;
+	}
+	if (is_gen8()) {
+		announce("enable SM8850 GCC GPU clocks, GPUCC AON CBCRs, Taycan Eko T PLL0 (475 MHz), RCGs and branches");
+		gcc_ours.pll_vote = gcc_ours.pll_vote || !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_DIV);
+		gcc_ours.memnoc = gcc_ours.memnoc || !(rd(gcc.base + G8_GCC_GPU_GEMNOC_GFX_CBCR) & CBCR_ENABLE);
+		set(&gcc, "pll votes", GCC_PLL_VOTE, GCC_PLL_VOTE_GPU_DIV);
+		if (!clock_on(&gcc, "gpu_gemnoc_gfx", G8_GCC_GPU_GEMNOC_GFX_CBCR, false)) {
+			return false;
+		}
+		if (!clock_on(&gpucc, "rscc_xo_aon", G8_GPUCC_RSCC_XO_AON_CBCR, false) ||
+		    !clock_on(&gpucc, "cxo_aon", G8_GPUCC_CXO_AON_CBCR, false) ||
+		    !clock_on(&gpucc, "rscc_hub_aon", G8_GPUCC_RSCC_HUB_AON_CBCR, false)) {
+			return false;
+		}
+		if (!gen8_pll0_up()) {
+			return false;
+		}
+		/* gpu_cc_gmu_clk_src: parent 2 (pll0_out_even 475 MHz) / 1; gpu_cc_hub_clk_src: parent 6 (300 MHz) / 2 */
+		if (!clock_source("gmu_clk_src", G8_GPUCC_GMU_RCGR, (2u << 8) | 1u) ||
+		    !clock_source("hub_clk_src", G8_GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {
+			return false;
+		}
+		if (!clock_on(&gpucc, "ahb", G8_GPUCC_AHB_CBCR, false) ||
+		    !clock_on(&gpucc, "cxo", G8_GPUCC_CXO_CBCR, true) ||
+		    !clock_on(&gpucc, "hub_aon", G8_GPUCC_HUB_AON_CBCR, true) ||
+		    !clock_on(&gpucc, "hub_cx_int", G8_GPUCC_HUB_CX_INT_CBCR, true) ||
+		    !clock_on(&gpucc, "memnoc_gfx", G8_GPUCC_MEMNOC_GFX_CBCR, false) ||
+		    !clock_on(&gpucc, "cx_gmu", G8_GPUCC_CX_GMU_CBCR, true) ||
+		    !clock_on(&gpucc, "smmu vote", G8_GPUCC_SMMU_VOTE_CBCR, true)) {
+			return false;
+		}
+		gen8_update_slices();
+		return true;
 	}
 	announce("in the global clock controller: ask for the 300 MHz tap for the GPU; the GPU's bus and memory clocks on");
 	gcc_ours.pll_vote = gcc_ours.pll_vote || !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_DIV);
@@ -883,6 +1410,29 @@ measure_clocks(void)
 	return false;
 }
 
+/* A clock of the GPU block running: its control register says on, and the clock is not said to be off */
+static bool
+gpucc_running(uint32_t cbcr)
+{
+	return (rd(gpucc.base + cbcr) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
+}
+
+/* A GPUCC branch enabled (and either running or hardware-clock-gated, as votable/HWCG branches report). */
+static bool
+gpucc_cbcr_on(uint32_t cbcr)
+{
+	uint32_t v = rd(gpucc.base + cbcr);
+
+	return (v & CBCR_ENABLE) != 0 && (!(v & CBCR_OFF) || (v & CBCR_HWCG));
+}
+
+/* SM8850 AON/AHB CBCRs (ahb 0x90bc, hub_aon 0x93ec, cxo_aon 0x9008) read back CBCR_ENABLE=0 even when unhalted (CBCR_OFF=0). */
+static bool
+gpucc_unhalted(uint32_t cbcr)
+{
+	return (rd(gpucc.base + cbcr) & CBCR_OFF) == 0;
+}
+
 /*
  * What every later step stands on: CX powered, the GMU's clock running by its control register,
  * and the register bus's clock running by measurement (see above).
@@ -894,6 +1444,22 @@ cx_ready(void)
 
 	if (!gpucc_answers()) {
 		return false;
+	}
+	if (is_gen8()) {
+		uint32_t hub_cx = rd(gpucc.base + G8_GPUCC_HUB_CX_INT_CBCR);
+		uint32_t hub_aon = rd(gpucc.base + G8_GPUCC_HUB_AON_CBCR);
+		uint32_t ahb_clock = rd(gpucc.base + G8_GPUCC_AHB_CBCR);
+		uint32_t smmu_vote = rd(gpucc.base + G8_GPUCC_SMMU_VOTE_CBCR);
+
+		gmu_clock = rd(gpucc.base + G8_GPUCC_CX_GMU_CBCR);
+		if (!cx_is_on() || !gpucc_running(G8_GPUCC_CX_GMU_CBCR) || !gpucc_running(G8_GPUCC_HUB_CX_INT_CBCR) ||
+		    !gpucc_unhalted(G8_GPUCC_HUB_AON_CBCR) || !gpucc_unhalted(G8_GPUCC_AHB_CBCR) ||
+		    !gpucc_cbcr_on(G8_GPUCC_SMMU_VOTE_CBCR)) {
+			printf("adreno: %u: Gen8 needs CX on (%s), cx_gmu (%#x), hub_cx_int (%#x), hub_aon (%#x), ahb (%#x), smmu_vote (%#x): steps 4 and 5\n",
+			    step, cx_is_on() ? "on" : "off", gmu_clock, hub_cx, hub_aon, ahb_clock, smmu_vote);
+			return false;
+		}
+		return true;
 	}
 	gmu_clock = rd(gpucc.base + GPUCC_CX_GMU_CBCR);
 	if (!cx_is_on() || (gmu_clock & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) {
@@ -961,6 +1527,33 @@ step_first_words(void)
 
 	if (!cx_ready()) {
 		return false;
+	}
+	if (is_gen8()) {
+		announce("read Gen8 GMU CX/AO registers, always-on counter (0x1f840), GBIF and slice mask");
+		g8_gmu_get("cm3_sysreset", G8_GMU_CM3_SYSRESET_W);
+		g8_gmu_get("cm3_cfg", G8_GMU_CM3_CFG_W);
+		g8_gmu_get("cm3_fw_init_result", G8_GMU_CM3_FW_INIT_RESULT_W);
+		g8_gmu_get("cm3_cfg2", G8_GMU_CM3_CFG2_W);
+		g8_gmu_get("hfi_ctrl_status", G8_GMU_HFI_CTRL_STATUS_W);
+		g8_gmu_get("hfi_version_info", G8_GMU_HFI_VERSION_INFO_W);
+		g8_gmu_get("pwr_clk_status", G8_GMU_PWR_CLK_STATUS_W);
+		g8_gmu_get("ao_host_interrupt_status", G8_GMU_AO_HOST_INTR_STATUS_W);
+		g8_gmu_get("ao_gpu_cx_busy_status", G8_GMU_AO_CX_BUSY_STATUS_W);
+		g8_gmu_get("ahb_fence_status", G8_GMU_AHB_FENCE_STATUS_W);
+		g8_gmu_get("always_on_counter_h", G8_GMU_ALWAYS_ON_COUNTER_H_W);
+		g8_gmu_get("always_on_counter_l", G8_GMU_ALWAYS_ON_COUNTER_L_W);
+		start = mach_absolute_time();
+		before = g8_gmu_rd(G8_GMU_ALWAYS_ON_COUNTER_L_W);
+		sleep_ms(10);
+		hz = g8_gmu_rd(G8_GMU_ALWAYS_ON_COUNTER_L_W) - before;
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &nanos);
+		hz = nanos ? (uint32_t)((uint64_t)hz * NSEC_PER_SEC / nanos) : 0;
+		printf("adreno: %u: Gen8 always-on counter runs at %u Hz\n", step, hz);
+		get(&gbif, "cx_config", 0);
+		get(&gbif, "halt", GBIF_HALT);
+		get(&gbif, "halt_ack", GBIF_HALT_ACK);
+		gen8_update_slices();
+		return true;
 	}
 	announce("read registers of the GMU: the first words from the GPU block itself");
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
@@ -1048,6 +1641,13 @@ step_rscc(void)
 		return false;
 	}
 	announce("read the GMU's RPMh channel");
+	if (is_gen8()) {
+		get(&rscc, "rsc_status0_drv0", G8_RSCC_STATUS0_DRV0);
+		get(&rscc, "seq_busy_drv0", G8_RSCC_SEQ_BUSY_DRV0);
+		get(&rscc, "tcs0_drv0_status", G8_RSCC_TCS_STATUS(0));
+		g8_gmu_get("rscc_control_ack", G8_GMU_RSCC_CONTROL_ACK_W);
+		return true;
+	}
 	get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
 	get(&rscc, "pdc_slave_id_drv0", RSCC_PDC_SLAVE_ID_DRV0);
 	get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
@@ -1066,7 +1666,6 @@ step_rscc(void)
  * The global registers here are the ones the hypervisor imitates; offsets: arm-smmu.h.
  */
 static struct block smmu = { "smmu", 0, 0x20000 };                      /* soc: adreno { } smmu */
-#define SMMU_IDR2               0x028
 #define SMMU_IDR7               0x03c
 
 static uint32_t smmu_page, smmu_pages, smmu_contexts, smmu_matches;
@@ -1075,7 +1674,14 @@ static uint32_t smmu_page, smmu_pages, smmu_contexts, smmu_matches;
 static bool
 smmu_layout(void)
 {
-	uint32_t idr0 = get(&smmu, "idr0", SMMU_IDR0), idr1 = get(&smmu, "idr1", SMMU_IDR1);
+	uint32_t idr0, idr1;
+
+	if (is_gen8() && (!gpucc_answers() || !cx_is_on() || !gpucc_cbcr_on(G8_GPUCC_SMMU_VOTE_CBCR))) {
+		printf("adreno: %u: Gen8 SMMU vote clock or CX is off: refusing SMMU register reads\n", step);
+		return false;
+	}
+	idr0 = get(&smmu, "idr0", SMMU_IDR0);
+	idr1 = get(&smmu, "idr1", SMMU_IDR1);
 
 	smmu_page = idr1 >> 31 ? 0x10000 : 0x1000;
 	smmu_pages = 2u << (idr1 >> 28 & 7);
@@ -1083,6 +1689,14 @@ smmu_layout(void)
 	smmu_matches = idr0 & 0xff;
 	printf("adreno: %u: SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own\n", step,
 	    smmu_matches, smmu_contexts, smmu_pages, smmu_page);
+	if (is_gen8()) {
+		if (smmu_pages == 0 || smmu_page == 0 || (uint64_t)2u * smmu_pages * smmu_page > smmu.size) {
+			printf("adreno: %u: that makes %#llx of registers, exceeding %#x: not reading further\n", step,
+			    (unsigned long long)2u * smmu_pages * smmu_page, smmu.size);
+			return false;
+		}
+		return true;
+	}
 	if (2 * smmu_pages * smmu_page != smmu.size) {
 		printf("adreno: %u: that makes %#x of registers, the device tree says %#x: not reading further\n", step,
 		    2 * smmu_pages * smmu_page, smmu.size);
@@ -1158,6 +1772,33 @@ step_gmu_memory(void)
 	if (!cx_ready()) {
 		return false;
 	}
+	if (is_gen8()) {
+		uint32_t dtcm_off = 0;
+
+		announce("hold the Gen8 GMU processor in reset, write two words into DTCM (word 0x1c400), read them back");
+		if ((g8_gmu_get("cm3_fw_init_result", G8_GMU_CM3_FW_INIT_RESULT_W) & 0x1ffu) == 0x100u) {
+			printf("adreno: %u: firmware is running in the Gen8 GMU: leaving its memory alone\n", step);
+			return false;
+		}
+		if (!g8_gmu_off(G8_GMU_DTCM_WORD, &dtcm_off)) {
+			return false;
+		}
+		g8_gmu_put("cm3_sysreset", G8_GMU_CM3_SYSRESET_W, 1);
+		g8_gmu_get("cm3_sysreset", G8_GMU_CM3_SYSRESET_W);
+		for (int i = 0; i < 2; i++) {
+			was[i] = get(&gmu, "dtcm", dtcm_off + 4 * i);
+		}
+		for (int i = 0; i < 2; i++) {
+			put(&gmu, "dtcm", dtcm_off + 4 * i, pattern[i]);
+		}
+		for (int i = 0; i < 2; i++) {
+			back[i] = get(&gmu, "dtcm", dtcm_off + 4 * i);
+		}
+		for (int i = 0; i < 2; i++) {
+			put(&gmu, "dtcm", dtcm_off + 4 * i, was[i]);
+		}
+		return back[0] == pattern[0] && back[1] == pattern[1];
+	}
 	announce("hold the GMU's processor in reset, write two words into its data memory (the GMU's block + 0x7000), read them back");
 	if (get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT) == 0xbabeface) {
 		printf("adreno: %u: firmware is running in the GMU: leaving its memory alone\n", step);
@@ -1198,15 +1839,34 @@ step_gmu_memory(void)
 #define PTE_CACHED              (1ull << 2)     /* memory attribute 1 of SMMU_MAIR0; without it 0, uncached */
 #define PTE_UNPRIVILEGED        (1ull << 6)     /* the 3D core's accesses are; the GMU's are not */
 #define PTE_SHARED              (2ull << 8)
+#define PTE_SHARED_INNER        (3ull << 8)
 #define PTE_ACCESSED            (1ull << 10)
 #define PTE_NOT_GLOBAL          (1ull << 11)
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define PTE_GMU                 (PTE_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL)
 
+static inline uint64_t
+pte_gmu(void)
+{
+	return is_gen8() ? (PTE_SHARED_INNER | PTE_ACCESSED | PTE_NOT_GLOBAL) : PTE_GMU;
+}
+
+static inline uint64_t
+pte_core(void)
+{
+	return pte_gmu() | PTE_UNPRIVILEGED;
+}
+
 #define SMMU_S2CR_FAULT         (2u << 16)
 #define SMMU_SMR_VALID          (1u << 31)
 #define SMMU_STREAM_MASK        0x400           /* dt: the second cell of every "iommus" of this SMMU */
 #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12) /* on; faults recorded, no interrupt */
+
+static inline uint32_t
+smmu_stream_mask(void)
+{
+	return is_gen8() ? 0u : SMMU_STREAM_MASK;
+}
 
 /* Push what this processor has written to a stretch of memory out of its cache, and forget it: the GPU block reads memory. */
 static void
@@ -1421,9 +2081,11 @@ space_faulted(const struct gpu_space *space)
 static bool
 space_stream(struct gpu_space *space, uint32_t match, uint32_t stream)
 {
+	const uint32_t smr = SMMU_SMR_VALID | (smmu_stream_mask() << 16) | stream;
+
 	put(&smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
-	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	put(&smmu, "smr", SMMU_SMR(match), smr);
+	if (get(&smmu, "smr", SMMU_SMR(match)) != smr ||
 	    (get(&smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context) {
 		printf("adreno: %u: the SMMU did not take what was written: stream %u is not going through context %u\n", step,
 		    stream, space->context);
@@ -1438,6 +2100,8 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 {
 	uint32_t context = smmu_context(space);
 	uint64_t root = space->tables[0].phys | (uint64_t)space->context << 48;        /* tagged with the context's number */
+	const uint32_t smr = SMMU_SMR_VALID | (smmu_stream_mask() << 16) | stream;
+	const uint32_t tcr2 = is_gen8() ? SMMU_TCR2_PA((rd(smmu.base + SMMU_IDR2) >> 4) & 7u) : SMMU_TCR2;
 
 	for (uint32_t i = 0; i < space->table_count; i++) {
 		to_memory((vm_offset_t)space->tables[i].table, 4096);
@@ -1445,7 +2109,10 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 	put(&smmu, "cb sctlr", context + SMMU_CB_SCTLR, 0);
 	put(&smmu, "cba2r", smmu_page + SMMU_CBA2R(space->context), SMMU_CBA2R_64_BIT);
 	put(&smmu, "cbar", smmu_page + SMMU_CBAR(space->context), SMMU_CBAR_STAGE_1);
-	put(&smmu, "cb tcr2", context + SMMU_CB_TCR2, SMMU_TCR2);
+	if (is_gen8()) {
+		put(&smmu, "cb actlr", context + SMMU_CB_ACTLR, SMMU_ACTLR_QSMMU500_GPU);
+	}
+	put(&smmu, "cb tcr2", context + SMMU_CB_TCR2, tcr2);
 	put(&smmu, "cb tcr", context + SMMU_CB_TCR, SMMU_TCR_39_BITS);
 	put(&smmu, "cb ttbr0, low", context + SMMU_CB_TTBR0, (uint32_t)root);
 	put(&smmu, "cb ttbr0, high", context + SMMU_CB_TTBR0 + 4, (uint32_t)(root >> 32));
@@ -1463,10 +2130,10 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 	}
 	put(&smmu, "cb sctlr", context + SMMU_CB_SCTLR, SMMU_SCTLR_ON | space->control);
 	put(&smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
+	put(&smmu, "smr", SMMU_SMR(match), smr);
 
 	/* the global ones are the hypervisor's to grant: see what it made of them */
-	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	if (get(&smmu, "smr", SMMU_SMR(match)) != smr ||
 	    (get(&smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context ||
 	    (get(&smmu, "cbar", smmu_page + SMMU_CBAR(space->context)) & 0x30000) != (SMMU_CBAR_STAGE_1 & 0x30000) ||
 	    !(get(&smmu, "cb sctlr", context + SMMU_CB_SCTLR) & 1) ||
@@ -1508,6 +2175,25 @@ space_off(struct gpu_space *space, uint32_t match)
  * A call is an SMC, which the hypervisor passes on; convention: qcom_scm-smc.c.
  */
 #define PAS_GPU                 13
+
+static int32_t
+scm4(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third,
+    uint64_t fourth, uint64_t *answer)
+{
+	int result;
+
+	printf("adreno: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx, %#llx\n", step, what, function,
+	    first, second, third, fourth);
+	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
+	hold(true);
+	result = hakios_scm_call4(function, arguments, first, second, third, fourth, answer);
+	if (result == SCM_GAVE_UP) {
+		printf("adreno: %u: TrustZone keeps saying the call was interrupted\n", step);
+		return -1;
+	}
+	printf("adreno: %u: TrustZone returns %d, answer %#llx\n", step, result, *answer);
+	return result;
+}
 
 /* One call. What TrustZone returns: 0 or an error of its own, and a word of answer. */
 static int32_t
@@ -1616,6 +2302,115 @@ image_file(const char *directory, const char *name, uint64_t *size)
  * ("creates SHM bridges on behalf of Linux"), and that TrustZone protects the memory while it
  * works: so it is not touched again here, and never freed.
  */
+struct elf32_phdr_qcom {
+	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+};
+
+static bool
+gen8_zap_is_hash_segment(const struct elf32_phdr_qcom *ph)
+{
+	return ((ph->flags >> 24) & 7u) == 2u;
+}
+
+static bool
+gen8_zap_is_load_segment(const struct elf32_phdr_qcom *ph)
+{
+	return !gen8_zap_is_hash_segment(ph) && ph->type == 1u && ph->memsz > 0;
+}
+
+/* Parse unified ELF32 MBN zap image (`gen80200_zap.mbn`), reconstructing metadata = PHDR[0] || hash segment. */
+static bool
+gen8_zap_parse(const uint8_t *file, uint64_t size, uint64_t *meta_pa_out, uint32_t *min_paddr_out, uint32_t *setup_size_out)
+{
+	uint32_t phoff = 0, hdr_end = 0, hash_off = 0, hash_sz = 0;
+	uint16_t phentsize = 0, phnum = 0;
+	uint64_t min_paddr = UINT64_MAX, max_end = 0;
+	bool found_hash = false, found_load = false;
+
+	if (file == NULL || size < 52u || memcmp(file, "\177ELF\1", 5) != 0) {
+		printf("adreno: %u: that is not a 32-bit ELF MBN (%llu bytes)\n", step, size);
+		return false;
+	}
+	memcpy(&phoff, file + 28, sizeof(phoff));
+	memcpy(&phentsize, file + 42, sizeof(phentsize));
+	memcpy(&phnum, file + 44, sizeof(phnum));
+	if (phentsize != 32u || phnum < 2u || phnum > 32u ||
+	    (uint64_t)phoff + (uint64_t)phnum * 32u > size) {
+		printf("adreno: %u: invalid MBN program header table (off %#x, ent %u, num %u, size %llu)\n", step, phoff,
+		    phentsize, phnum, size);
+		return false;
+	}
+	for (uint16_t i = 0; i < phnum; i++) {
+		struct elf32_phdr_qcom ph;
+
+		memcpy(&ph, file + phoff + (uint64_t)i * 32u, sizeof(ph));
+		if (i == 0) {
+			hdr_end = ph.filesz != 0 ? ph.filesz : (uint32_t)(phoff + (uint32_t)phnum * 32u);
+			if (ph.offset != 0 || hdr_end < (uint32_t)(phoff + (uint32_t)phnum * 32u) || (uint64_t)hdr_end > size) {
+				printf("adreno: %u: invalid MBN PHDR[0] (off %#x, filesz %#x)\n", step, ph.offset, hdr_end);
+				return false;
+			}
+		}
+		if (gen8_zap_is_hash_segment(&ph)) {
+			if (found_hash || ph.filesz == 0 || (uint64_t)ph.offset + ph.filesz > size) {
+				printf("adreno: %u: invalid MBN hash segment (off %#x, sz %#x)\n", step, ph.offset, ph.filesz);
+				return false;
+			}
+			hash_off = ph.offset;
+			hash_sz = ph.filesz;
+			found_hash = true;
+		} else if (gen8_zap_is_load_segment(&ph)) {
+			if (ph.filesz > ph.memsz || (uint64_t)ph.offset + ph.filesz > size ||
+			    (uint64_t)ph.paddr + ph.memsz > 0x100000000ull) {
+				printf("adreno: %u: invalid MBN PT_LOAD segment %u\n", step, i);
+				return false;
+			}
+			if (ph.paddr < min_paddr) {
+				min_paddr = ph.paddr;
+			}
+			if ((uint64_t)ph.paddr + ph.memsz > max_end) {
+				max_end = (uint64_t)ph.paddr + ph.memsz;
+			}
+			found_load = true;
+		}
+	}
+	if (!found_hash || !found_load || (uint64_t)hdr_end + hash_sz > PAGE_SIZE || max_end <= min_paddr) {
+		printf("adreno: %u: MBN missing hash/load or metadata exceeds page (%u + %u)\n", step, hdr_end, hash_sz);
+		return false;
+	}
+	{
+		uint64_t span = max_end - min_paddr;
+		uint64_t aligned = (span + 4095ull) & ~4095ull;
+
+		if (aligned == 0 || aligned > UINT32_MAX ||
+		    (gpu_profile != NULL && gpu_profile->zap_size != 0 && aligned > gpu_profile->zap_size)) {
+			printf("adreno: %u: MBN load span %#llx exceeds zap carveout %#x\n", step, aligned,
+			    gpu_profile ? gpu_profile->zap_size : 0);
+			return false;
+		}
+		if (min_paddr_out != NULL) {
+			*min_paddr_out = (uint32_t)min_paddr;
+		}
+		if (setup_size_out != NULL) {
+			*setup_size_out = (uint32_t)aligned;
+		}
+	}
+	if (meta_pa_out != NULL) {
+		vm_offset_t page = 0;
+
+		if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+		    KERN_SUCCESS) {
+			printf("adreno: %u: no memory for MBN metadata\n", step);
+			return false;
+		}
+		memcpy((void *)page, file, hdr_end);
+		memcpy((void *)(page + hdr_end), file + hash_off, hash_sz);
+		to_memory(page, PAGE_SIZE);
+		*meta_pa_out = kvtophys(page);
+	}
+	return true;
+}
+
 /* The zap shader's header in a page of ours, as TrustZone wants it; where that page is in physical memory. */
 static bool
 zap_header(uint64_t *phys)
@@ -1624,6 +2419,14 @@ zap_header(uint64_t *phys)
 	vm_offset_t page = 0;
 	uint64_t size = 0;
 	uint32_t segments, hashes;
+
+	if (is_gen8()) {
+		header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "gen80200_zap.mbn", &size);
+		if (header == NULL) {
+			return false;
+		}
+		return gen8_zap_parse(header, size, phys, NULL, NULL);
+	}
 
 	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
 	if (header == NULL) {
@@ -1695,6 +2498,13 @@ step_zap_signature(void)
 #define GMU_LOG_ADDRESS         0x60002000u     /* after the two pages the firmware asks for at 0x60000000 */
 #define GMU_LOG_SIZE            0x4000u
 #define GMU_HFI_ADDRESS         0x60006000u
+#define GMU_HFI_ADDRESS_GEN8    0x60004000u
+#define GMU_HFI_SIZE_GEN8       0x4000u
+#define GMU_LOG_ADDRESS_GEN8    0x60008000u
+#define GMU_LOG_SIZE_GEN8       0x10000u
+#define GMU_VRB_ADDRESS_GEN8    0x60018000u
+#define GMU_VRB_SIZE_GEN8       0x1000u
+#define GMU_DATA_TYPE_GEN8      0xefbeaddeu
 #define GMU_STREAM              5
 #define GMU_MATCH               1               /* entry of the stream table; 0 is kept for the 3D core */
 
@@ -1705,7 +2515,7 @@ struct gmu_firmware_block {
 #define GMU_FIRMWARE_NEEDS_KEPT 7
 
 static struct gpu_space gmu_space = { .name = "the GMU", .context = 1 };
-static struct gpu_block gmu_blocks[12], gmu_log, gmu_hfi;
+static struct gpu_block gmu_blocks[12], gmu_log, gmu_hfi, gmu_vrb;
 static unsigned gmu_block_count;
 static const uint8_t *gmu_firmware;
 static uint64_t gmu_firmware_size;
@@ -1719,39 +2529,78 @@ in_tcm(uint32_t address)
 }
 
 static bool
+ranges_overlap(uint64_t a, uint64_t asz, uint64_t b, uint64_t bsz)
+{
+	return a < b + bsz && b < a + asz;
+}
+
+static bool
 step_gmu_space(void)
 {
+	const char *fw_name = is_gen8() ? "gen80200_gmu.bin" : "a660_gmu.bin";
+
 	if (!cx_ready()) {
 		return false;
 	}
-	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
-	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
+	announce("find the GMU's firmware in the small image, and make the memory it asks for");
+	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", fw_name, &gmu_firmware_size);
 	if (gmu_firmware == NULL) {
 		return false;
 	}
+	gmu_block_count = 0;
 	for (uint64_t at = 0; at + sizeof(struct gmu_firmware_block) <= gmu_firmware_size;) {
 		struct gmu_firmware_block block;
 
 		memcpy(&block, gmu_firmware + at, sizeof(block));
-		at += sizeof(block) + block.size;
-		if (at > gmu_firmware_size) {
+		if ((uint64_t)block.size > gmu_firmware_size - at - sizeof(block)) {
 			printf("adreno: %u: the file ends inside a block\n", step);
 			return false;
 		}
+		at += sizeof(block) + block.size;
 		if (block.size != 0 || (block.type != GMU_FIRMWARE_NEEDS && block.type != GMU_FIRMWARE_NEEDS_KEPT) ||
 		    in_tcm(block.address)) {
 			continue;
 		}
+		if (is_gen8()) {
+			uint64_t aligned = ((uint64_t)block.value + 4095ull) & ~4095ull;
+
+			if (block.value == 0 || block.value > 0x100000u || (block.address & 4095u) != 0 ||
+			    (uint64_t)block.address + aligned > 0x100000000ull) {
+				printf("adreno: %u: invalid Gen8 GMU prealloc %#x bytes at %#x\n", step, block.value, block.address);
+				return false;
+			}
+			if (ranges_overlap(block.address, aligned, GMU_HFI_ADDRESS_GEN8, GMU_HFI_SIZE_GEN8) ||
+			    ranges_overlap(block.address, aligned, GMU_LOG_ADDRESS_GEN8, GMU_LOG_SIZE_GEN8) ||
+			    ranges_overlap(block.address, aligned, GMU_VRB_ADDRESS_GEN8, GMU_VRB_SIZE_GEN8)) {
+				printf("adreno: %u: Gen8 GMU prealloc %#x+%#llx overlaps HFI/log/VRB\n", step, block.address, aligned);
+				return false;
+			}
+			for (unsigned i = 0; i < gmu_block_count; i++) {
+				if (ranges_overlap(block.address, aligned, gmu_blocks[i].address, gmu_blocks[i].size)) {
+					printf("adreno: %u: Gen8 GMU prealloc %#x+%#llx overlaps block %u\n", step, block.address,
+					    aligned, i);
+					return false;
+				}
+			}
+		}
 		if (gmu_block_count == sizeof(gmu_blocks) / sizeof(gmu_blocks[0]) || (block.address & 4095) ||
 		    block.value > 0x100000 || !block_new(&gmu_space, &gmu_blocks[gmu_block_count++], block.address, block.value,
-		    PTE_GMU)) {
+		    pte_gmu())) {
 			printf("adreno: %u: cannot make %#x bytes at %#x for the firmware\n", step, block.value, block.address);
 			return false;
 		}
 	}
-	if (!block_new(&gmu_space, &gmu_log, GMU_LOG_ADDRESS, GMU_LOG_SIZE, PTE_GMU) ||
-	    !block_new(&gmu_space, &gmu_hfi, GMU_HFI_ADDRESS, PAGE_SIZE, PTE_GMU)) {
-		return false;
+	if (is_gen8()) {
+		if (!block_new(&gmu_space, &gmu_hfi, GMU_HFI_ADDRESS_GEN8, GMU_HFI_SIZE_GEN8, pte_gmu()) ||
+		    !block_new(&gmu_space, &gmu_log, GMU_LOG_ADDRESS_GEN8, GMU_LOG_SIZE_GEN8, pte_gmu()) ||
+		    !block_new(&gmu_space, &gmu_vrb, GMU_VRB_ADDRESS_GEN8, GMU_VRB_SIZE_GEN8, pte_gmu())) {
+			return false;
+		}
+	} else {
+		if (!block_new(&gmu_space, &gmu_log, GMU_LOG_ADDRESS, GMU_LOG_SIZE, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_hfi, GMU_HFI_ADDRESS, PAGE_SIZE, PTE_GMU)) {
+			return false;
+		}
 	}
 
 	announce("give the SMMU's context 1 these tables and send the GMU's requests (stream 5) through it: the first "
@@ -1774,6 +2623,72 @@ step_gmu_firmware(void)
 
 	if (!cx_ready() || gmu_firmware == NULL) {
 		return false;
+	}
+	if (is_gen8()) {
+		announce("load the Gen8 GMU firmware into ITCM/DTCM MMIO and ICACHE DDR");
+		g8_gmu_put("cm3_sysreset", G8_GMU_CM3_SYSRESET_W, 1);
+		for (int pass = 0; pass < 2; pass++) {
+			for (uint64_t at = 0; at + sizeof(struct gmu_firmware_block) <= gmu_firmware_size;) {
+				struct gmu_firmware_block block;
+				const uint8_t *data = gmu_firmware + at + sizeof(block);
+
+				memcpy(&block, gmu_firmware + at, sizeof(block));
+				if ((uint64_t)block.size > gmu_firmware_size - at - sizeof(block)) {
+					return false;
+				}
+				at += sizeof(block) + block.size;
+				if (block.size == 0 || block.type != GMU_DATA_TYPE_GEN8) {
+					continue;       /* skip version/metadata tags (e.g. unaligned 1B/2B tags) */
+				}
+				if (in_tcm(block.address) && (uint64_t)block.address + block.size <= 0x100000000ull &&
+				    in_tcm(block.address + block.size - 1)) {
+					uint32_t base_word;
+
+					if ((block.address & 3u) != 0 || (block.size & 3u) != 0) {
+						printf("adreno: %u: unaligned Gen8 TCM block %#x+%#x\n", step, block.address, block.size);
+						return false;
+					}
+					base_word = block.address < GMU_DTCM_ADDRESS ?
+					    G8_GMU_ITCM_WORD + ((block.address - GMU_ITCM_ADDRESS) >> 2) :
+					    G8_GMU_DTCM_WORD + ((block.address - GMU_DTCM_ADDRESS) >> 2);
+					for (uint32_t offset = 0; offset + 4u <= block.size; offset += 4u) {
+						uint32_t word = 0, reg_off = 0;
+
+						if (!g8_gmu_off(base_word + (offset >> 2), &reg_off)) {
+							return false;
+						}
+						memcpy(&word, data + offset, sizeof(word));
+						if (pass == 0) {
+							wr(gmu.base + reg_off, word);
+						} else if (rd(gmu.base + reg_off) != word) {
+							wrong++;
+						}
+					}
+					continue;
+				}
+				for (unsigned i = 0; pass == 0 && i <= gmu_block_count; i++) {
+					if (i == gmu_block_count) {
+						printf("adreno: %u: Gen8 firmware has %#x bytes for %#x with no prealloc\n", step,
+						    block.size, block.address);
+						return false;
+					}
+					if (block.address >= gmu_blocks[i].address &&
+					    (uint64_t)block.address + block.size <= gmu_blocks[i].address + gmu_blocks[i].size) {
+						memcpy((void *)(gmu_blocks[i].memory + (block.address - gmu_blocks[i].address)), data,
+						    block.size);
+						to_memory(gmu_blocks[i].memory, gmu_blocks[i].size);
+						break;
+					}
+				}
+			}
+		}
+		hakios_barrier();
+		if (wrong != 0) {
+			printf("adreno: %u: %u Gen8 TCM words did not read back as written\n", step, wrong);
+			return false;
+		}
+		printf("adreno: %u: GEN8 GMU FIRMWARE LOADED\n", step);
+		return true;
 	}
 	announce("load the GMU's firmware: its first 16K of code and of data through the GMU's registers (its block "
 	    "+ 0x3000 and + 0x7000), the rest into the memory just made");
@@ -1883,9 +2798,35 @@ static volatile struct hfi_table *hfi;  /* the uncached view */
  * a6xx_gmu_power_config), in its order; then out of reset (a6xx_gmu_device_start).
  */
 static bool
+gen8_rscc_wakeup(bool *woke_out)
+{
+	if (woke_out != NULL) {
+		*woke_out = false;
+	}
+	if (!(rd(rscc.base + G8_RSCC_STATUS0_DRV0) & G8_RSCC_ASLEEP)) {
+		return true;
+	}
+	g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 2);
+	hakios_barrier();
+	if (!g8_gmu_wait(G8_GMU_RSCC_CONTROL_ACK_W, 2, 2, 100) ||
+	    !wait_for(&rscc, G8_RSCC_SEQ_BUSY_DRV0, ~0u, 0, 100)) {
+		printf("adreno: %u: Gen8 RSCC wakeup timed out (ack %#x, busy %#x)\n", step,
+		    g8_gmu_rd(G8_GMU_RSCC_CONTROL_ACK_W), rd(rscc.base + G8_RSCC_SEQ_BUSY_DRV0));
+		g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 0);
+		return false;
+	}
+	g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 0);
+	if (woke_out != NULL) {
+		*woke_out = true;
+	}
+	return true;
+}
+
+static bool
 step_gmu_start(void)
 {
 	static const uint8_t priority[HFI_QUEUES] = { 10, 10, 40 };
+	const uint32_t hfi_addr = is_gen8() ? GMU_HFI_ADDRESS_GEN8 : GMU_HFI_ADDRESS;
 	uint32_t result = 0;
 
 	if (!cx_ready() || !gmu_space_is_on) {
@@ -1901,10 +2842,93 @@ step_gmu_start(void)
 	hfi->queue_words = sizeof(struct hfi_queue) / 4;
 	hfi->queues = hfi->active_queues = HFI_QUEUES;
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
-		hfi->queue[i].start = GMU_HFI_ADDRESS + HFI_QUEUE_AT(i);
+		hfi->queue[i].start = hfi_addr + HFI_QUEUE_AT(i);
 		hfi->queue[i].type = i | (uint32_t)priority[i] << 8;
 		hfi->queue[i].words = HFI_QUEUE_WORDS;
 		hfi->queue[i].status = 1;
+	}
+	hakios_barrier();
+
+	if (is_gen8()) {
+		uint64_t now = mach_absolute_time();
+		uint64_t answer = ~0ull;
+		int32_t scm_ret;
+		uint32_t thr;
+		bool woke_rscc = false;
+
+		announce("call TZ gpu_init_regs(0x0f), seed Gen8 CX timer, wake RSCC if asleep, program GMU boot configuration, unmask IRQs, and release CM3 reset");
+		if (g8_gmu_get("cm3_sysreset", G8_GMU_CM3_SYSRESET_W) != 1) {
+			printf("adreno: %u: Gen8 GMU processor is not held in reset\n", step);
+			return false;
+		}
+		/* Matches msm_kgsl.ko gen8_gmu_first_open -> gen8_scm_gpu_init_cx_regs(0x0f) via standard SMC. */
+		scm_ret = scm("gpu_init_regs(0x0f)", SCM_64 | SCM_SIP | SCM_GPU_INIT_REGS, SCM_ONE_VALUE, 0x0f, 0, 0,
+		    &answer);
+		if (scm_ret != 0 && scm_ret != -4) {    /* -4 == QCOM_SCM_EOPNOTSUPP, ignored by gen8_scm_gpu_init_cx_regs */
+			printf("adreno: %u: TrustZone refused gpu_init_regs(0x0f) (ret %d, ans %#llx)\n", step, scm_ret, answer);
+			return false;
+		}
+		put(&cx_misc, "ao_counter_init_l", G8_CX_MISC_AO_COUNTER_INIT_L, (uint32_t)now);
+		put(&cx_misc, "ao_counter_init_h", G8_CX_MISC_AO_COUNTER_INIT_H, (uint32_t)(now >> 32));
+		hakios_barrier();
+		need(&rscc);
+		if (!gen8_rscc_wakeup(&woke_rscc)) {
+			return false;
+		}
+		if (woke_rscc) {
+			rsc_awake = true;
+		}
+		g8_gmu_put("rpmh_ctrl", G8_GMU_RPMH_CTRL_W, 0x0000000fu);
+		g8_gmu_put("rpmh_hyst_ctrl", G8_GMU_RPMH_HYST_CTRL_W, 1);
+		g8_gmu_put("pwr_ctrl", G8_GMU_PWR_CTRL_W, 1);
+		g8_gmu_put("cm3_fw_init_result", G8_GMU_CM3_FW_INIT_RESULT_W, 0);
+		g8_gmu_put("cm3_cfg", G8_GMU_CM3_CFG_W, 2);
+		g8_gmu_put("hfi_qtbl_addr", G8_GMU_HFI_QTBL_ADDR_W, GMU_HFI_ADDRESS_GEN8);
+		g8_gmu_put("hfi_qtbl_info", G8_GMU_HFI_QTBL_INFO_W, 1);
+		g8_gmu_put("ahb_fence_range_0", G8_GMU_AHB_FENCE_RANGE_0_W, 0x80c808c0u);
+		g8_gmu_put("cm3_cfg2", G8_GMU_CM3_CFG2_W, 0x00004052u);
+		for (uint32_t i = 0; i < 4; i++) {
+			put(&gbif, "qsb_side", 4u * (3u + i), 0x00071e20u);
+		}
+		put(&gbif, "cx_config", 0, 0x20023000u);
+		g8_gmu_put("cx_bus_cfg", G8_GMU_CX_BUS_CFG_W, 0x33u);
+		put(&gbif, "halt", GBIF_HALT, 8);
+		g8_gmu_put("general_11 (vrb)", G8_GMU_GENERAL_11_W, GMU_VRB_ADDRESS_GEN8);
+		g8_gmu_put("general_9", G8_GMU_GENERAL_9_W, gen8_saved_gen9);
+		g8_gmu_put("general_10 (chip rev)", G8_GMU_GENERAL_10_W, 0x08020100u);
+		g8_gmu_put("general_8 (log)", G8_GMU_GENERAL_8_W, (GMU_LOG_ADDRESS_GEN8 & ~0xfffu) | 0xfu);
+		g8_gmu_put("sys_bus_cfg", G8_GMU_SYS_BUS_CFG_W, 1);
+		g8_gmu_put("icache_cfg", G8_GMU_ICACHE_CFG_W, 1);
+		g8_gmu_put("dcache_cfg", G8_GMU_DCACHE_CFG_W, 1);
+		thr = g8_gmu_rd(G8_GMU_CX_THROTTLE_0_W);
+		g8_gmu_put("cx_throttle_0", G8_GMU_CX_THROTTLE_0_W, (thr & ~0xffffff00u) | 0x19171300u);
+
+		g8_gmu_put("gmu2host_intr_clr", G8_GMU_GMU2HOST_INTR_CLR_W, 0xffffffffu);
+		g8_gmu_put("ao_host_intr_clr", G8_GMU_AO_HOST_INTR_CLR_W, 0xffffffffu);
+		g8_gmu_put("gmu2host_intr_mask", G8_GMU_GMU2HOST_INTR_MASK_W, 0xffff7ff9u);
+		g8_gmu_put("ao_host_intr_mask", G8_GMU_AO_HOST_INTR_MASK_W, 0xffffffd6u);
+		put(&cx_misc, "cx_host_intr_clr", G8_CX_MISC_HOST_INTR_CLR, 0xffffffffu);
+		put(&cx_misc, "cx_host_intr_mask", G8_CX_MISC_HOST_INTR_MASK, 0x80000000u);
+
+		gmu_runs = true;
+		g8_gmu_put("cm3_sysreset", G8_GMU_CM3_SYSRESET_W, 0);
+		hakios_barrier();
+		for (int i = 0; i < 5000 && (result & GMU_STARTED_MASK) != GMU_STARTED && !(result & GMU_FAILED); i++) {
+			sleep_us(100);
+			result = g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W);
+		}
+		g8_gmu_get("cm3_fw_init_result", G8_GMU_CM3_FW_INIT_RESULT_W);
+		g8_gmu_get("gmu2host_intr_info", G8_GMU_GMU2HOST_INTR_INFO_W);
+		g8_gmu_get("ao_host_interrupt_status", G8_GMU_AO_HOST_INTR_STATUS_W);
+		g8_gmu_get("hfi_ctrl_status", G8_GMU_HFI_CTRL_STATUS_W);
+		if (space_faulted(&gmu_space) || (result & GMU_STARTED_MASK) != GMU_STARTED) {
+			printf("adreno: %u: Gen8 GMU firmware did not come up (init %#x)\n", step, result);
+			gmu_post_mortem();
+			return false;
+		}
+		rsc_awake = true;
+		printf("adreno: %u: GEN8 GMU FIRMWARE RUNS\n", step);
+		return true;
 	}
 
 	announce("tell the GMU where things are, by its registers: the message table, the log, which GPU this is; its "
@@ -1996,6 +3020,22 @@ step_gmu_queues(void)
 	if (!cx_ready() || !gmu_runs) {
 		return false;
 	}
+	if (is_gen8()) {
+		announce("start Gen8 GMU HFI message queues (no host PDC or A660 RSCC seq_mem writes)");
+		g8_gmu_put("hfi_ctrl_init", G8_GMU_HFI_CTRL_INIT_W, 1);
+		if (!g8_gmu_wait(G8_GMU_HFI_CTRL_STATUS_W, 1, 1, 500)) {
+			g8_gmu_get("hfi_ctrl_status", G8_GMU_HFI_CTRL_STATUS_W);
+			g8_gmu_get("cm3_fw_init_result", G8_GMU_CM3_FW_INIT_RESULT_W);
+			space_faulted(&gmu_space);
+			printf("adreno: %u: Gen8 GMU did not start HFI queues\n", step);
+			return false;
+		}
+		g8_gmu_get("hfi_ctrl_status", G8_GMU_HFI_CTRL_STATUS_W);
+		g8_gmu_get("hfi_version_info", G8_GMU_HFI_VERSION_INFO_W);
+		gmu_talks = true;
+		printf("adreno: %u: GEN8 GMU HFI QUEUES ARE UP\n", step);
+		return !space_faulted(&gmu_space);
+	}
 	announce("enable the GPU's part of the always-on sequencer (pdc: a part of the SoC not "
 	    "touched before)");
 	get(&pdc, "gpu_enable", PDC_GPU_ENABLE);
@@ -2054,6 +3094,7 @@ programmed:
 #define HFI_PERF_TABLE          4
 #define HFI_START               10
 #define HFI_CORE_FW_START       14
+#define HFI_PERF_TABLE_GEN8     15
 #define HFI_GX_BW_PERF_VOTE     30
 #define HFI_PREPARE_SLUMBER     33
 #define HFI_ERROR               100
@@ -2069,17 +3110,19 @@ struct hfi_perf_table {
 		uint32_t vote, khz;
 	} gmu[4];
 };
+_Static_assert(HAKIOS_GPU_SPEEDS_A660 + 1 <= 16, "A660 HFI_PERF_TABLE holds 16 GPU entries (OFF + 15 speeds)");
 struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
 };
+_Static_assert(sizeof(struct hfi_bw_table) == 640, "HFI_BW_TABLE must be 640 bytes");
 
 static uint32_t hfi_number;
 static bool post_mortem_done;
 
-/* Everything waiting in a queue of the GMU's; true if the answer to the message numbered `number` was among it. */
+/* Everything waiting in a queue of the GMU's; matches either seqnum (A660) or header masking bit 19 (Gen8). */
 static bool
-hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
+hfi_receive_match(unsigned which, uint32_t number, uint32_t sent_hdr, bool match_hdr, uint32_t *verdict)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[which];
 	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(which));
@@ -2092,6 +3135,7 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 	 */
 	for (unsigned taken = 0; queue->read != queue->write; taken++) {
 		uint32_t message[8] = { 0 }, at = queue->read % HFI_QUEUE_WORDS, words = data[at] >> 8 & 0xff;
+		bool matched;
 
 		if (taken >= HFI_QUEUE_WORDS / 4) {
 			printf("adreno: %u: the GMU's queue %u does not end where it says (read %u, written %u): no more read of it\n",
@@ -2106,7 +3150,10 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 			at = (at + 1) % HFI_QUEUE_WORDS;
 		}
 		queue->read = (at + 3) / 4 * 4 % HFI_QUEUE_WORDS;
-		if ((message[0] >> 16 & 0xf) == HFI_ANSWER && message[1] >> 20 == number) {
+		matched = (message[0] >> 16 & 0xf) == HFI_ANSWER && (match_hdr ?
+		    ((message[1] & 0xfff7ffffu) == (sent_hdr & 0xfff7ffffu)) :
+		    ((message[1] >> 20) == number));
+		if (matched) {
 			/* (fewer than three words hold no verdict: the 0 in its place would be ours, not the GMU's yes) */
 			*verdict = words >= 3 ? message[2] : ~0u;
 			answered = true;
@@ -2133,6 +3180,12 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 		}
 	}
 	return answered;
+}
+
+static bool
+hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
+{
+	return hfi_receive_match(which, number, 0, false, verdict);
 }
 
 /* A word of the GMU's own data, by the GMU's address for it; only what lies in memory of ours. */
@@ -2162,6 +3215,15 @@ gmu_data(uint32_t address)
 static void
 gmu_post_mortem(void)
 {
+	if (is_gen8()) {
+		printf("adreno: %u: Gen8 GMU post-mortem: init %#x, pwr_clk %#x, gmu2host %#x, ao_intr %#x, cx_busy %#x, "
+		    "fence %#x, rscc0 %#x, rscc_busy %#x\n", step, g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W),
+		    g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W), g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W),
+		    g8_gmu_rd(G8_GMU_AO_HOST_INTR_STATUS_W), g8_gmu_rd(G8_GMU_AO_CX_BUSY_STATUS_W),
+		    g8_gmu_rd(G8_GMU_AHB_FENCE_STATUS_W), rd(rscc.base + G8_RSCC_STATUS0_DRV0),
+		    rd(rscc.base + G8_RSCC_SEQ_BUSY_DRV0));
+		return;
+	}
 	uint32_t next = rd(gmu.base + GMU_PWR_COL_CP_RESP) & 0xffff, entries = GMU_LOG_SIZE / 16;
 	const volatile uint32_t *log = (const volatile uint32_t *)gmu_log.memory;
 
@@ -2214,23 +3276,37 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	}
 	queue->write = at;
 	hakios_barrier();
-	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1);
+	if (is_gen8()) {
+		g8_gmu_wr(G8_GMU_HOST2GMU_INTR_SET_W, 1);
+	} else {
+		wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1);
+	}
 	for (int i = 0; i < 10000 && !answered; i++) {
 		sleep_us(100);
-		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
-		if (waiting & 1) {
+		waiting = is_gen8() ? g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W) : rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		if (is_gen8()) {
+			if (waiting & 1) {
+				g8_gmu_wr(G8_GMU_GMU2HOST_INTR_CLR_W, 1);
+			}
+			/* Gen8 masks MSGQ bit 0 in GMU2HOST_INTR_MASK (0xffff7ff9), so poll Q1 read/write directly too. */
+			if ((waiting & 1) || hfi->queue[1].read != hfi->queue[1].write) {
+				hakios_barrier();
+				answered = hfi_receive_match(1, number, message[0], true, &verdict);
+			}
+		} else if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
 			answered = hfi_receive(1, number, &verdict);
 		}
-		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
+		if ((is_gen8() ? g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W) : rd(gmu.base + GMU_CM3_FW_INIT_RESULT)) & GMU_FAILED) {
 			break;
 		}
 	}
 	hfi_receive(2, ~0u, &waiting);
 	if (!answered || verdict != 0) {
 		printf("adreno: %u: the GMU %s (%#x) to %s; fw_init_result %#x, gmu2host_intr_info %#x\n", step,
-		    answered ? "says no" : "does not answer", verdict, what, rd(gmu.base + GMU_CM3_FW_INIT_RESULT),
-		    rd(gmu.base + GMU_GMU2HOST_INTR_INFO));
+		    answered ? "says no" : "does not answer", verdict, what,
+		    is_gen8() ? g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W) : rd(gmu.base + GMU_CM3_FW_INIT_RESULT),
+		    is_gen8() ? g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W) : rd(gmu.base + GMU_GMU2HOST_INTR_INFO));
 		space_faulted(&gmu_space);
 		if (!post_mortem_done) {
 			post_mortem_done = true;
@@ -2284,13 +3360,202 @@ static uint32_t core_khz;               /* the 3D core's speed, as asked of the 
  * to keep the 3D core powered while we use it (a6xx_gmu_oob_set), and its registers can be read.
  */
 static bool
+gen8_arc_index(uint32_t vlvl, const uint16_t *tbl, unsigned count, unsigned *idx_out)
+{
+	for (unsigned i = 0; i < count; i++) {
+		if (tbl[i] >= vlvl) {
+			*idx_out = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Build Gen8 HFI_H2F_MSG_PERF_TABLE (id 0x0f, v1) with GX 3-dword stride + CX 2-dword stride. */
+static bool
+gen8_build_perf_table(uint32_t *buf, unsigned max_words, unsigned *out_words)
+{
+	static const struct {
+		uint32_t khz, vlvl;
+	} cx_levels_tbl[5] = {
+		{ 0, 0 }, { 475000, 0x38 }, { 575000, 0x40 }, { 700000, 0x80 }, { 750000, 0x100 },
+	};
+	uint16_t gfx[ARC_LEVELS_MAX], gmxc[ARC_LEVELS_MAX], cx[ARC_LEVELS_MAX], mx[ARC_LEVELS_MAX];
+	unsigned gfx_n = 0, gmxc_n = 0, cx_n = 0, mx_n = 0, w = 0;
+
+	if (gpu_profile == NULL || gpu_profile->speed_count < 2 || gpu_profile->speed_count > HAKIOS_GPU_SPEEDS + 1 ||
+	    !rpmh_resource("gfx.lvl", gfx, &gfx_n) || !rpmh_resource("gmxc.lvl", gmxc, &gmxc_n) ||
+	    !rpmh_resource("cx.lvl", cx, &cx_n) || !rpmh_resource("mx.lvl", mx, &mx_n)) {
+		printf("adreno: %u: Gen8 perf table missing ARC rail(s) (gfx %u, gmxc %u, cx %u, mx %u)\n", step, gfx_n, gmxc_n,
+		    cx_n, mx_n);
+		return false;
+	}
+	if (5u + gpu_profile->speed_count * 3u + 2u + 5u * 2u > max_words) {
+		return false;
+	}
+	buf[w++] = 0;                           /* header filled by hfi_send */
+	buf[w++] = 0;                           /* reserved */
+	buf[w++] = 1;                           /* version 1 */
+	buf[w++] = gpu_profile->speed_count;    /* num_gx (including off entry 0) */
+	buf[w++] = 3;                           /* gx entry stride in dwords */
+	buf[w++] = 0;                           /* entry 0: off vote0 */
+	buf[w++] = 0xffffffffu;                 /* entry 0: off vote1 */
+	buf[w++] = 0;                           /* entry 0: off freq_khz */
+	for (unsigned i = 1; i < gpu_profile->speed_count; i++) {
+		uint32_t vlvl = gpu_profile->speeds[i].level;
+		unsigned gfx_i = 0, gmxc_i = 0, mx_i = 0;
+
+		if (gen8_cpr_rev == 0 && (vlvl == 0x32u || vlvl == 0x33u)) {
+			vlvl = 0x34u;           /* gen8_setup_gx_arc_votes: promote SVS min when CPR rev 0 */
+		}
+		if (!gen8_arc_index(vlvl, gfx, gfx_n, &gfx_i) ||
+		    !gen8_arc_index(vlvl, gmxc, gmxc_n, &gmxc_i) ||
+		    !gen8_arc_index(vlvl, mx, mx_n, &mx_i)) {
+			printf("adreno: %u: Gen8 ARC lookup failed for vlvl %#x (level %u)\n", step, vlvl, i);
+			return false;
+		}
+		buf[w++] = (vlvl << 16) | (gmxc_i << 8) | gfx_i;
+		buf[w++] = 0xffffc000u | (mx_i << 8) | 0xffu;
+		buf[w++] = gpu_profile->speeds[i].khz;
+	}
+	buf[w++] = 5u;                          /* num_cx */
+	buf[w++] = 2u;                          /* cx entry stride in dwords */
+	buf[w++] = 0;
+	buf[w++] = 0;
+	for (unsigned i = 1; i < 5u; i++) {
+		unsigned cx_i = 0, mx_i = 0;
+
+		if (!gen8_arc_index(cx_levels_tbl[i].vlvl, cx, cx_n, &cx_i) ||
+		    !gen8_arc_index(cx_levels_tbl[i].vlvl, mx, mx_n, &mx_i)) {
+			printf("adreno: %u: Gen8 CX ARC lookup failed for vlvl %#x\n", step, cx_levels_tbl[i].vlvl);
+			return false;
+		}
+		buf[w++] = (cx_levels_tbl[i].vlvl << 16) | (mx_i << 8) | cx_i;
+		buf[w++] = cx_levels_tbl[i].khz;
+	}
+	*out_words = w;
+	return true;
+}
+
+/* Build Gen8 640-byte HFI_H2F_MSG_BW_TABLE (id 0x03) from cmd-db BCM aux data and SM8850 bus tables. */
+static bool
+gen8_build_bw_table(struct hfi_bw_table *bw)
+{
+	static const struct {
+		const char *name;
+		uint32_t buswidth;
+		bool fixed;
+	} ddr_bcms[3] = {
+		{ "SH0", 16, false }, { "MC0", 4, false }, { "ACV", 0, true },
+	};
+	static const uint32_t ddr_bw[12] = {
+		0x0, 0x209a8e, 0x50a524, 0x5caf6a, 0x65ce03, 0x7cb163,
+		0xa3140c, 0xbdf5c2, 0xdbb3e5, 0xfbc520, 0x11ce903, 0x13ddf1f,
+	};
+	static const uint32_t cnoc_bw[2] = { 0x0, 0x64 };
+	uint32_t ddr_unit[3] = { 0 }, cn0_unit = 0;
+	uint16_t ddr_width[3] = { 0 }, cn0_width = 0;
+	uint8_t ddr_vcd[3] = { 0 }, cn0_vcd = 0;
+
+	bzero(bw, sizeof(*bw));
+	bw->levels = 12;
+	bw->cnoc_commands = 1;
+	bw->ddr_commands = 3;
+	for (unsigned i = 0; i < 3; i++) {
+		if (!rpmh_bcm(ddr_bcms[i].name, &bw->ddr_address[i], &ddr_unit[i], &ddr_width[i], &ddr_vcd[i])) {
+			printf("adreno: %u: Gen8 BW table missing BCM \"%s\"\n", step, ddr_bcms[i].name);
+			return false;
+		}
+		if (!ddr_bcms[i].fixed && ddr_unit[i] == 0) {
+			printf("adreno: %u: Gen8 BCM \"%s\" has unit 0\n", step, ddr_bcms[i].name);
+			return false;
+		}
+	}
+	if (!rpmh_bcm("CN0", &bw->cnoc_address[0], &cn0_unit, &cn0_width, &cn0_vcd) || cn0_unit == 0) {
+		printf("adreno: %u: Gen8 BW table missing or invalid BCM \"CN0\"\n", step);
+		return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		if (i == 2 || ddr_vcd[i] != ddr_vcd[i + 1]) {
+			bw->ddr_wait |= 1u << i;
+		}
+	}
+	bw->cnoc_wait = 1u;
+	for (unsigned lvl = 0; lvl < 12; lvl++) {
+		uint32_t ib = ddr_bw[lvl];
+
+		for (unsigned i = 0; i < 3; i++) {
+			uint32_t commit = (bw->ddr_wait & (1u << i)) ? 0x40000000u : 0u;
+
+			if (ddr_bcms[i].fixed) {
+				if (ib == 0) {
+					bw->ddr_data[lvl][i] = commit;
+				} else if (lvl < 6) {
+					bw->ddr_data[lvl][i] = commit | 0x20000000u;
+				} else {
+					bw->ddr_data[lvl][i] = commit | 0x20000000u | 4u;
+				}
+			} else {
+				uint64_t votes = (((uint64_t)ib * ddr_width[i]) / ddr_bcms[i].buswidth) * 1000ull / ddr_unit[i];
+
+				if (votes > 0x3fffu) {
+					votes = 0x3fffu;
+				}
+				if (ib != 0 && votes == 0) {
+					votes = 1;
+				}
+				bw->ddr_data[lvl][i] = commit | (votes ? 0x20000000u : 0u) | (uint32_t)votes;
+			}
+		}
+	}
+	for (unsigned lvl = 0; lvl < 2; lvl++) {
+		uint32_t ib = cnoc_bw[lvl];
+		uint64_t votes = (((uint64_t)ib * cn0_width) / 4u) * 1000ull / cn0_unit;
+
+		if (votes > 0x3fffu) {
+			votes = 0x3fffu;
+		}
+		if (ib != 0 && votes == 0) {
+			votes = 1;
+		}
+		bw->cnoc_data[lvl][0] = 0x40000000u | (votes ? 0x20000000u : 0u) | (uint32_t)votes;
+	}
+	return true;
+}
+
+/* Map selected Gen8 core OPP frequency (kHz) to SM8850 DDR bus table index (1..11, matching phone.dts qcom,bus-freq). */
+static uint32_t
+gen8_bw_idx_for_khz(uint32_t khz)
+{
+	if (khz <= 222000u) {
+		return 1u;
+	}
+	if (khz <= 382000u) {
+		return 2u;
+	}
+	if (khz <= 578000u) {
+		return 3u;
+	}
+	if (khz <= 726000u) {
+		return 5u;
+	}
+	if (khz <= 902000u) {
+		return 7u;
+	}
+	if (khz <= 1050000u) {
+		return 9u;
+	}
+	return 11u;
+}
+
+static bool
 step_core_power(void)
 {
 	const struct adreno_speed *speeds;
 	static struct hfi_perf_table perf;
 	static struct hfi_bw_table bw;
 	uint32_t core_start[2] = { 0, 0 }, start[1] = { 0 }, vote[4] = { 0, 1, 3, HFI_NO_INDEX }, granted = 0, speed = 0;
-	uint16_t gfx[16], cx[16], mx[16];
+	uint16_t gfx[ARC_LEVELS_MAX], cx[ARC_LEVELS_MAX], mx[ARC_LEVELS_MAX];
 	unsigned gfx_levels, cx_levels, mx_levels;
 
 	if (gpu_profile == NULL) {
@@ -2299,6 +3564,65 @@ step_core_power(void)
 	speeds = gpu_profile->speeds;
 
 	if (!cx_ready() || !gmu_talks) {
+		return false;
+	}
+	if (is_gen8()) {
+		static uint32_t perf_v1[128];
+		unsigned perf_words = 0;
+
+		if (!gen8_build_perf_table(perf_v1, (unsigned)(sizeof(perf_v1) / sizeof(perf_v1[0])), &perf_words) ||
+		    !gen8_build_bw_table(&bw)) {
+			return false;
+		}
+		vote[2] = gpu_profile->default_speed;
+		if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < gpu_profile->speed_count) {
+			vote[2] = speed;
+		}
+		core_khz = speeds[vote[2]].khz;
+		vote[3] = 0xffff0000u | gen8_bw_idx_for_khz(core_khz);  /* AB disabled (0xffff << 16) | OPP DDR bus idx */
+		gen8_active_perf_idx = vote[2];
+		gen8_active_bw_vote = vote[3];
+		printf("adreno: %u: Gen8 speed wanted: %u MHz (perf_idx %u, bw_vote %#x)\n", step, core_khz / 1000, vote[2],
+		    vote[3]);
+		announce("send Gen8 HFI PERF_TABLE v1, 640-byte BW_TABLE, CORE_FW_START, and GX_BW_PERF_VOTE");
+		if (!hfi_send("Gen8 perf table v1", HFI_PERF_TABLE_GEN8, perf_v1, perf_words) ||
+		    !hfi_send("Gen8 bw table", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
+		    !hfi_send("Gen8 core fw start", HFI_CORE_FW_START, core_start, 2) ||
+		    !hfi_send("Gen8 gx bw/perf vote", HFI_GX_BW_PERF_VOTE, vote, 4)) {
+			return false;
+		}
+		announce("request GX power via Gen8 OOB_BOOT_SLUMBER and send HFI_START");
+		g8_gmu_get("pwr_clk_status", G8_GMU_PWR_CLK_STATUS_W);
+		if (!g8_oob_set(G8_OOB_BOOT_SLUMBER)) {
+			printf("adreno: %u: Gen8 OOB_BOOT_SLUMBER timed out (intr %#x)\n", step,
+			    g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W));
+			return false;
+		}
+		core_is_on = true;
+		if (!hfi_send("Gen8 start", HFI_START, start, 1)) {
+			return false;
+		}
+		for (int i = 0; i < 500 && !g8_gx_is_on(); i++) {
+			sleep_us(100);
+		}
+		g8_gmu_get("pwr_clk_status", G8_GMU_PWR_CLK_STATUS_W);
+		if (!g8_gx_is_on()) {
+			printf("adreno: %u: Gen8 GX did not come on (pwr_clk_status %#x)\n", step,
+			    g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W));
+			space_faulted(&gmu_space);
+			return false;
+		}
+		announce("read Gen8 3D core registers now that GX has power");
+		gen8_update_slices();
+		get(&gpu, "rbbm_status", GPU_WORD(G8_RBBM_STATUS));
+		get(&gpu, "rbbm_int_0_status", GPU_WORD(G8_RBBM_INT_0_STATUS));
+		get(&gpu, "cp_rb_base", GPU_WORD(G8_CP_RB_BASE));
+		printf("adreno: %u: GEN8 3D CORE HAS POWER AND ANSWERS\n", step);
+		return !space_faulted(&gmu_space);
+	}
+	if (gpu_profile->speed_count > sizeof(perf.gpu) / sizeof(perf.gpu[0])) {
+		printf("adreno: %u: A660 speed_count %u exceeds HFI_PERF_TABLE capacity (%zu)\n", step,
+		    gpu_profile->speed_count, sizeof(perf.gpu) / sizeof(perf.gpu[0]));
 		return false;
 	}
 	if (!rpmh_resource("gfx.lvl", gfx, &gfx_levels) || !rpmh_resource("cx.lvl", cx, &cx_levels) ||
@@ -2410,6 +3734,7 @@ step_core_power(void)
 #define CORE_RING_SIZE          0x8000u         /* Linux's; 8192 words */
 #define CORE_SQE_ADDRESS        0x01100000u
 #define CORE_SCRATCH_ADDRESS    0x01200000u
+#define CORE_PWRUP_ADDRESS      0x01300000u
 #define CORE_TARGET_ADDRESS     0x10000000u
 #define CORE_NOWHERE            0x7f000000u     /* never given anything */
 
@@ -2478,7 +3803,7 @@ static struct gpu_space second_space = {
 };
 #define SECOND_MATCH            2
 static bool second_space_is_on, second_stream_is_on;
-static struct gpu_block core_ring, core_sqe, core_scratch, core_target;
+static struct gpu_block core_ring, core_sqe, core_scratch, core_pwrup, core_target;
 static bool core_space_is_on, core_runs, zap_is_loaded;
 #define RING_WORDS              (CORE_RING_SIZE / 4)
 static uint32_t ring_at;                /* where the next word goes: the ring goes round */
@@ -2513,7 +3838,7 @@ ring_register(uint32_t number, uint32_t value)
 }
 
 /* What has been written to the ring since the last time: out to memory, and the core told how far to read. */
-static void
+static bool
 ring_send(void)
 {
 	if (ring_at >= ring_sent) {
@@ -2522,8 +3847,15 @@ ring_send(void)
 		to_memory(core_ring.memory + 4 * ring_sent, 4 * (RING_WORDS - ring_sent));
 		to_memory(core_ring.memory, 4 * ring_at);
 	}
+	if (is_gen8()) {
+		if (!g8_fenced_write(G8_CP_RB_WPTR, ring_at, G8_AHB_FENCE_WRITEDROPPED0)) {
+			return false;
+		}
+	} else {
+		wr(gpu.base + CP_RB_WPTR, ring_at);
+	}
 	ring_sent = ring_at;
-	wr(gpu.base + CP_RB_WPTR, ring_at);
+	return true;
 }
 
 /* Let the 3D core have what is in the ring, and wait until it has taken all of it and rests. */
@@ -2531,15 +3863,38 @@ static bool
 ring_run(const char *what)
 {
 	uint32_t taken = ~0u, status = ~0u;
+	const uint32_t rptr_reg = is_gen8() ? GPU_WORD(G8_CP_RB_RPTR) : CP_RB_RPTR;
+	const uint32_t rbbm_reg = is_gen8() ? GPU_WORD(G8_RBBM_STATUS) : RBBM_STATUS;
 
 	printf("adreno: %u: about to have the 3D core %s: the ring up to word %u\n", step, what, ring_at);
 	snprintf(last_write, sizeof(last_write), "step %u had the 3D core %s", step, what);
 	hold(true);
-	ring_send();
+	if (!ring_send()) {
+		printf("adreno: %u: Gen8 WPTR fenced write failed while starting %s (ring %u -> %u)\n", step, what, ring_sent,
+		    ring_at);
+		ring_at = ring_sent;
+		return false;
+	}
 	for (int i = 0; i < 20000 && (taken != ring_at || (status & ~1u)); i++) {
 		sleep_us(100);
-		taken = rd(gpu.base + CP_RB_RPTR);
-		status = rd(gpu.base + RBBM_STATUS);
+		taken = rd(gpu.base + rptr_reg);
+		status = rd(gpu.base + rbbm_reg);
+	}
+	if (is_gen8()) {
+		uint32_t fault, protect;
+
+		g8_aperture(0, 1);
+		fault = rd(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE));
+		protect = rd(gpu.base + GPU_WORD(G8_CP_PROTECT_STATUS_PIPE));
+		g8_aperture_default();
+		if (taken == ring_at && !(status & ~1u) && fault == 0 && !space_faulted(&core_space)) {
+			printf("adreno: %u: Gen8 3D core done (rptr %u, status %#x)\n", step, taken, status);
+			return true;
+		}
+		printf("adreno: %u: Gen8 3D core stalled: rptr %u/%u, status %#x, rbbm_int %#x, cp_fault %#x, cp_protect %#x\n",
+		    step, taken, ring_at, status, rd(gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS)), fault, protect);
+		space_faulted(&core_space);
+		return false;
 	}
 	if (taken == ring_at && !(status & ~1u) && rd(gpu.base + CP_HW_FAULT) == 0 && !space_faulted(&core_space)) {
 		printf("adreno: %u: the 3D core has done it (ring read up to %u, status %#x)\n", step, taken, status);
@@ -2578,9 +3933,59 @@ step_core_space(void)
 	 * run unprivileged, then cannot write into the ring or forge a fence. Off by default until a phone has run with it.
 	 */
 	PE_parse_boot_argn("gpu_private", &private, sizeof(private));
-	kernels = private ? PTE_GMU : PTE_CORE;
+	kernels = private ? pte_gmu() : pte_core();
 	if (private) {
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
+	}
+	if (is_gen8()) {
+		uint64_t answer = 0;
+
+		announce("allocate Gen8 3D core ring, SQE microcode (gen80200_sqe.fw), scratch and pwrup_reglist, and enable CB0");
+		microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "gen80200_sqe.fw", &size);
+		if (microcode == NULL || size < 8 || size > 0x40000 ||
+		    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
+		    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, pte_core() | PTE_READ_ONLY) ||
+		    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 4096, kernels) ||
+		    !block_new(&core_space, &core_pwrup, CORE_PWRUP_ADDRESS, 4096, kernels)) {
+			return false;
+		}
+		memcpy((void *)core_sqe.memory, microcode + 4, size - 4);
+		to_memory(core_sqe.memory, core_sqe.size);
+
+		/* Best-effort QSMMU-v500 WAIT_FOR_SAFE toggle + required SMMU aperture assignment for CB0. */
+		if (scm("qsmmu500_wait_safe_toggle(0)", SCM_FAST | SCM_64 | SCM_SIP | SCM_QSMMU500_WAIT_SAFE, SCM_TWO_VALUES, 2,
+		    0, 0, &answer) != 0) {
+			printf("adreno: %u: qsmmu500_wait_safe_toggle returned non-zero (continuing)\n", step);
+		}
+		answer = ~0ull;
+		if (scm4("set_smmu_aperture(CB0)", SCM_64 | SCM_SIP | SCM_SET_SMMU_APERTURE, SCM_FOUR_VALUES,
+		    0xffff0000u | (core_space.context & 0xffu), 0xffffffffu, 0xffffffffu, 0xffffffffu, &answer) != 0) {
+			printf("adreno: %u: TrustZone refused set_smmu_aperture for CB%u\n", step, core_space.context);
+			return false;
+		}
+		if (!smmu_layout()) {
+			return false;
+		}
+		core_space_is_on = true;
+		if (!space_on(&core_space, CORE_MATCH, CORE_STREAM)) {
+			return false;
+		}
+		if (stream1 == 2) {
+			if ((second_space.root = space_new_table(&second_space)) == NULL) {
+				return false;
+			}
+			second_space_is_on = true;
+			if (!space_on(&second_space, SECOND_MATCH, 1)) {
+				return false;
+			}
+		} else if (stream1 == 1) {
+			second_stream_is_on = true;
+			if (!space_stream(&core_space, SECOND_MATCH, 1)) {
+				return false;
+			}
+		}
+		get(&gpu, "rbbm_status", GPU_WORD(G8_RBBM_STATUS));
+		return !space_faulted(&core_space);
 	}
 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
 	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
@@ -2642,14 +4047,123 @@ step_core_space(void)
 #define ZAP_MEMORY              0x8b71a000ull
 #define ZAP_MEMORY_SIZE         0x2000u
 
+/* SM8850 QTEE PIL error when PAS_SHUTDOWN(13) is called on a cold boot before any PAS_INIT_IMAGE(13). */
+#define G8_TZ_PIL_NOT_INITIALIZED       (-0x300048)
+
 /* TrustZone is to give the zap shader up, and its memory with it. */
+static bool
+zap_unload_raw(int32_t *rc_out, uint64_t *answer_out)
+{
+	uint64_t answer = ~0ull;
+	int32_t rc;
+
+	rc = scm("to give up the zap shader", SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_GPU, 0, 0, &answer);
+	if (rc_out != NULL) {
+		*rc_out = rc;
+	}
+	if (answer_out != NULL) {
+		*answer_out = answer;
+	}
+	return rc == 0 && answer == 0;
+}
+
 static bool
 zap_unload(void)
 {
-	uint64_t answer = ~0ull;
+	return zap_unload_raw(NULL, NULL);
+}
 
-	return scm("to give up the zap shader", SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_GPU, 0, 0, &answer) == 0 &&
-	       answer == 0;
+/*
+ * Authenticate and start the Gen8 unified MBN zap shader (PAS 13).
+ * In msm_kgsl.ko (`gen8_start` -> `gen8_rb_start`), RBBM_SECVID_TSB_* (`0xf800..0xf803`) are
+ * written and CP_ME_INIT completes strictly BEFORE `adreno_zap_shader_load()` runs, and
+ * CP_SET_SECURE_MODE(0) runs immediately after. Calling PAS_AUTH_AND_RESET(13) before writing
+ * RBBM_SECVID_TSB_* locks those secure registers behind XPU and causes a 900E bus reset.
+ */
+static bool
+gen8_zap_load_now(void)
+{
+	const uint8_t *segment;
+	volatile uint8_t *memory;
+	uint64_t size = 0, header = 0, answer = ~0ull;
+	uint32_t min_paddr = 0, setup_size = 0, phoff = 0;
+	uint16_t phnum = 0;
+
+	if (gpu_profile == NULL || gpu_profile->zap_memory == 0 || gpu_profile->zap_size == 0) {
+		printf("adreno: %u: Gen8 board has no zap_memory/zap_size configured\n", step);
+		return false;
+	}
+	announce("unload any previous zap shader, authenticate gen80200_zap.mbn metadata, setup carveout, copy PT_LOAD, and start PAS 13");
+	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone gave up previous zap shader" :
+	    "TrustZone did not give up previous zap shader");
+	segment = image_file(gpu_profile->firmware_directory, "gen80200_zap.mbn", &size);
+	if (segment == NULL || !gen8_zap_parse(segment, size, &header, &min_paddr, &setup_size)) {
+		return false;
+	}
+	if (setup_size == 0 || setup_size > gpu_profile->zap_size) {
+		printf("adreno: %u: Gen8 zap setup_size %#x exceeds carveout %#x\n", step, setup_size,
+		    gpu_profile->zap_size);
+		return false;
+	}
+	if (scm("to take Gen8 zap signature", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_GPU,
+	    header, 0, &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone refused Gen8 zap signature (%#llx)\n", step, answer);
+		if (gpu_profile->zap_must_authenticate) {
+			return false;
+		}
+		zap_is_loaded = true;
+		return true;
+	}
+	/* XPU ordering: PAS_MEM_SETUP must succeed BEFORE mapping or touching the carveout. */
+	if (scm("Gen8 zap PAS_MEM_SETUP", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU,
+	    gpu_profile->zap_memory, setup_size, &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone refused Gen8 PAS_MEM_SETUP (%#llx)\n", step, answer);
+		if (gpu_profile->zap_must_authenticate) {
+			return false;
+		}
+		zap_is_loaded = true;
+		return true;
+	}
+	memory = (volatile uint8_t *)ml_io_map_wcomb(gpu_profile->zap_memory, setup_size);
+	if (memory == NULL) {
+		return false;
+	}
+	for (uint32_t i = 0; i < setup_size; i++) {
+		memory[i] = 0;
+	}
+	memcpy(&phoff, segment + 28, sizeof(phoff));
+	memcpy(&phnum, segment + 44, sizeof(phnum));
+	for (uint16_t i = 0; i < phnum; i++) {
+		struct elf32_phdr_qcom ph;
+
+		memcpy(&ph, segment + phoff + (uint64_t)i * 32u, sizeof(ph));
+		if (gen8_zap_is_load_segment(&ph) && ph.filesz > 0) {
+			uint64_t dst;
+
+			if (ph.paddr < min_paddr || (uint64_t)ph.offset + ph.filesz > size) {
+				printf("adreno: %u: Gen8 zap segment %u out of load/file bounds\n", step, i);
+				return false;
+			}
+			dst = (uint64_t)ph.paddr - min_paddr;
+			if (dst > setup_size || ph.filesz > setup_size - dst) {
+				printf("adreno: %u: Gen8 zap segment %u exceeds carveout (%#llx + %#x > %#x)\n", step, i,
+				    dst, ph.filesz, setup_size);
+				return false;
+			}
+			for (uint32_t j = 0; j < ph.filesz; j++) {
+				memory[dst + j] = segment[ph.offset + j];
+			}
+		}
+	}
+	hakios_barrier();
+	if (scm("Gen8 zap PAS_AUTH_AND_RESET", SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_GPU, 0,
+	    0, &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone refused Gen8 PAS_AUTH_AND_RESET (%#llx)\n", step, answer);
+		return false;
+	}
+	printf("adreno: %u: GEN8 ZAP SHADER AUTHENTICATED AND STARTED\n", step);
+	zap_is_loaded = true;
+	return true;
 }
 
 static bool
@@ -2661,6 +4175,65 @@ step_zap_load(void)
 
 	if (!cx_ready() || !core_is_on) {
 		return false;
+	}
+	if (is_gen8()) {
+		uint32_t min_paddr = 0, setup_size = 0;
+		int32_t unload_rc = 0;
+		uint64_t unload_ans = ~0ull;
+
+		if (gpu_profile == NULL || gpu_profile->zap_memory == 0 || gpu_profile->zap_size == 0) {
+			printf("adreno: %u: Gen8 board has no zap_memory/zap_size configured\n", step);
+			return false;
+		}
+		announce("unload any previous Gen8 zap shader and verify gen80200_zap.mbn (authentication deferred until after CP_ME_INIT)");
+		if (zap_unload_raw(&unload_rc, &unload_ans)) {
+			printf("adreno: %u: TrustZone gave up previous zap shader\n", step);
+			zap_is_loaded = false;
+			segment = image_file(gpu_profile->firmware_directory, "gen80200_zap.mbn", &size);
+			if (segment == NULL || !gen8_zap_parse(segment, size, NULL, &min_paddr, &setup_size)) {
+				return false;
+			}
+			if (setup_size == 0 || setup_size > gpu_profile->zap_size) {
+				printf("adreno: %u: Gen8 zap setup_size %#x exceeds carveout %#x\n", step, setup_size,
+				    gpu_profile->zap_size);
+				return false;
+			}
+		} else if (unload_rc == G8_TZ_PIL_NOT_INITIALIZED && unload_ans == 0) {
+			/*
+			 * On a fresh cold boot where PAS 13 has never had PAS_INIT_IMAGE called since SoC reset
+			 * (e.g. `gpu=1` skips step 12), SM8850 QTEE rejects PAS_SHUTDOWN(13) with -0x300048
+			 * (-3145800). Verify PAS 13 is uninitialized rather than stuck active by validating only
+			 * the signed metadata header via PAS_INIT_IMAGE(13) and immediately requiring
+			 * PAS_SHUTDOWN(13) to return 0 before allowing step 20 RBBM_SECVID_TSB_* writes.
+			 */
+			segment = image_file(gpu_profile->firmware_directory, "gen80200_zap.mbn", &size);
+			if (segment == NULL || !gen8_zap_parse(segment, size, &header, &min_paddr, &setup_size)) {
+				return false;
+			}
+			if (setup_size == 0 || setup_size > gpu_profile->zap_size) {
+				printf("adreno: %u: Gen8 zap setup_size %#x exceeds carveout %#x\n", step, setup_size,
+				    gpu_profile->zap_size);
+				return false;
+			}
+			answer = ~0ull;
+			if (scm("to probe Gen8 zap signature on cold boot", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE,
+			    SCM_VALUE_AND_BUFFER, PAS_GPU, header, 0, &answer) != 0 || answer != 0 || !zap_unload()) {
+				printf("adreno: %u: TrustZone cold-boot zap probe/shutdown failed: refusing to proceed to TSB setup\n",
+				    step);
+				zap_is_loaded = true;
+				return false;
+			}
+			printf("adreno: %u: TrustZone accepted cold-boot zap header and confirmed PAS 13 shutdown\n", step);
+			zap_is_loaded = false;
+		} else {
+			printf("adreno: %u: TrustZone did not give up previous Gen8 zap shader: refusing to proceed to TSB setup\n",
+			    step);
+			zap_is_loaded = true;
+			return false;
+		}
+		printf("adreno: %u: Gen8 zap shader verified (%#x bytes) and deferred until step 21 (after CP_ME_INIT)\n",
+		    step, setup_size);
+		return true;
 	}
 	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
 	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
@@ -2770,6 +4343,161 @@ core_protect(void)
 	put(&gpu, "cp_protect", CP_PROTECT(CP_PROTECT_SLOTS - 1), cp_protect[count - 1]);
 }
 
+/* ---- Gen8 3D core tables (`gen8_start`, `gen8_patch_pwrup_reglist`, `gen8_hwcg_set`) ------------------- */
+
+static const uint32_t gen8_bicubic_weights[19] = {
+	0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0, 0x00000000,
+	0x3fd093e8, 0x3f4133dc, 0x3ea1dfdb, 0x3e0283e0, 0x0000ac2b,
+	0x0000f01d, 0x00114412, 0x0021980a, 0x0051ec05, 0x0000380e,
+	0x3ff09001, 0x3fc10bfa, 0x3f9193f7, 0x3f7227f7,
+};
+
+static const struct {
+	uint32_t reg, val, pipe_mask;
+} gen8_nonctxt_regs[] = {
+	{ 0x0814, 0x00000101, 0x1 }, { 0x8702, 0x00000800, 0x6 }, { 0x8600, 0x00200000, 0x6 },
+	{ 0x9e0a, 0x00000001, 0x6 }, { 0x9e0d, 0x10010000, 0x6 }, { 0x9e64, 0x00000002, 0x6 },
+	{ 0x9e50, 0x00000003, 0x6 }, { 0x9f20, 0x00000200, 0x6 }, { 0x9e22, 0x00500000, 0x6 },
+	{ 0x9e23, 0x00500050, 0x6 }, { 0x8e01, 0x00000060, 0x6 }, { 0x8e07, 0x00000068, 0x2 },
+	{ 0x8e06, 0x00002200, 0x2 }, { 0x8e04, 0x00020000, 0x6 }, { 0x8e09, 0x12000000, 0x2 },
+	{ 0x8f01, 0x00000007, 0x2 }, { 0x8f02, 0x00004000, 0x2 }, { 0x0440, 0x00000001, 0x1 },
+	{ 0x0500, 0x00000001, 0x1 }, { 0x05ec, 0x00000001, 0x1 }, { 0x007d, 0x70809060, 0x1 },
+	{ 0x007e, 0x30000000, 0x1 }, { 0x0010, 0x00000030, 0x1 }, { 0x0011, 0x00000030, 0x1 },
+	{ 0x002f, 0x0fffffff, 0x1 }, { 0x0008, 0x22122212, 0x1 }, { 0x009d, 0x00000040, 0x1 },
+	{ 0xae03, 0x04000000, 0x1 }, { 0xae05, 0x00000008, 0x1 }, { 0xae08, 0x00000008, 0x1 },
+	{ 0xae09, 0x00c20800, 0x1 }, { 0xae0a, 0x00300000, 0x1 }, { 0xae0b, 0x00000020, 0x1 },
+	{ 0xae0f, 0x0000003f, 0x1 }, { 0xae6c, 0x00004000, 0x1 }, { 0xae73, 0x00020000, 0x1 },
+	{ 0xae74, 0x01000000, 0x1 }, { 0xae76, 0x00000080, 0x1 }, { 0xae6b, 0x00000080, 0x1 },
+	{ 0xae6d, 0x0001ff00, 0x1 }, { 0xb600, 0x10100000, 0x1 }, { 0xb602, 0x04000720, 0x1 },
+	{ 0x0e01, 0x80080000, 0x1 }, { 0x0f01, 0x00001000, 0x1 }, { 0x0f02, 0x00000800, 0x1 },
+	{ 0x0e12, 0x010240e0, 0x1 }, { 0x0e10, 0x00000020, 0x1 }, { 0xa600, 0x00008000, 0x6 },
+	{ 0xa639, 0x00500050, 0x6 }, { 0xa63a, 0x00600060, 0x6 }, { 0xa63b, 0x00200020, 0x6 },
+	{ 0xa63c, 0x00000020, 0x6 }, { 0x9741, 0x00000001, 0x6 },
+};
+_Static_assert(sizeof(gen8_nonctxt_regs) / sizeof(gen8_nonctxt_regs[0]) == 53, "gen8 nonctxt_regs count");
+
+static const struct {
+	uint32_t protect_reg, start, end, no_read;
+} gen8_protected_regs[] = {
+	{ 0x850, 0x00008, 0x003a3, 0 }, { 0x851, 0x003b4, 0x0043f, 0 }, { 0x852, 0x00440, 0x0045f, 1 },
+	{ 0x853, 0x00580, 0x005df, 0 }, { 0x854, 0x005e0, 0x006ff, 1 }, { 0x855, 0x0074a, 0x0074f, 0 },
+	{ 0x856, 0x00759, 0x00774, 0 }, { 0x857, 0x00775, 0x0077f, 1 }, { 0x858, 0x00789, 0x00789, 0 },
+	{ 0x859, 0x0078c, 0x0079f, 0 }, { 0x85a, 0x00800, 0x00829, 1 }, { 0x85b, 0x00837, 0x008e6, 1 },
+	{ 0x85c, 0x008e7, 0x009b0, 0 }, { 0x85d, 0x008ec, 0x009af, 1 }, { 0x85e, 0x009b1, 0x00c01, 1 },
+	{ 0x85f, 0x00c07, 0x00c0f, 1 }, { 0x860, 0x00ce0, 0x00ce1, 0 }, { 0x861, 0x00df0, 0x00df0, 0 },
+	{ 0x862, 0x00df1, 0x00df1, 1 }, { 0x863, 0x00e01, 0x00e01, 1 }, { 0x864, 0x00e03, 0x02e02, 1 },
+	{ 0x865, 0x03c00, 0x03cc5, 1 }, { 0x866, 0x03cc6, 0x03cff, 0 }, { 0x867, 0x03d00, 0x05cff, 1 },
+	{ 0x868, 0x08600, 0x087ff, 1 }, { 0x869, 0x08e00, 0x08eff, 1 }, { 0x86a, 0x08f00, 0x08f00, 0 },
+	{ 0x86b, 0x08f01, 0x090bf, 1 }, { 0x86c, 0x09600, 0x097ff, 1 }, { 0x86d, 0x0981a, 0x09aff, 0 },
+	{ 0x86e, 0x09e00, 0x09fff, 1 }, { 0x86f, 0x0a600, 0x0a7ff, 1 }, { 0x870, 0x0a82e, 0x0a82e, 1 },
+	{ 0x871, 0x0ae00, 0x0ae00, 1 }, { 0x872, 0x0ae02, 0x0ae06, 1 }, { 0x873, 0x0ae08, 0x0ae0e, 1 },
+	{ 0x874, 0x0ae10, 0x0aecf, 1 }, { 0x875, 0x0aed0, 0x0aeff, 0 }, { 0x876, 0x0af00, 0x0b17f, 1 },
+	{ 0x877, 0x0b600, 0x0d5ff, 1 }, { 0x878, 0x0dc00, 0x0fbff, 1 }, { 0x879, 0x0fc00, 0x11bff, 0 },
+	{ 0x87a, 0x18400, 0x1843f, 1 }, { 0x87b, 0x18440, 0x1857f, 0 }, { 0x87c, 0x18580, 0x1a57f, 1 },
+	{ 0x87d, 0x1b400, 0x1d3ff, 1 }, { 0x87e, 0x1f400, 0x1f877, 1 }, { 0x87f, 0x1f878, 0x1fd7f, 0 },
+	{ 0x880, 0x1f930, 0x1fc59, 1 }, { 0x881, 0x1fd80, 0x21d7f, 1 }, { 0x882, 0x27800, 0x2787f, 1 },
+	{ 0x883, 0x27880, 0x27c05, 0 }, { 0x884, 0x27882, 0x2788b, 1 }, { 0x88f, 0x27c06, 0x27c06, 1 },
+};
+_Static_assert(sizeof(gen8_protected_regs) / sizeof(gen8_protected_regs[0]) == 54, "gen8 protected_regs count");
+
+static const uint32_t gen8_ifpc_pwrup_regs[] = {
+	0x440, 0x5ec, 0xae02, 0xae03, 0xae05, 0xae08, 0xae09, 0xae0a, 0xae0b, 0xae0f,
+	0x500, 0x58f, 0xae6c, 0xae73, 0xae74, 0xae76, 0xae12, 0xae13, 0x8b6,
+	0x850, 0x851, 0x852, 0x853, 0x854, 0x855, 0x856, 0x857, 0x858, 0x859,
+	0x85a, 0x85b, 0x85c, 0x85d, 0x85e, 0x85f, 0x860, 0x861, 0x862, 0x863,
+	0x864, 0x865, 0x866, 0x867, 0x868, 0x869, 0x86a, 0x86b, 0x86c, 0x86d,
+	0x86e, 0x86f, 0x870, 0x871, 0x872, 0x873, 0x874, 0x875, 0x876, 0x877,
+	0x878, 0x879, 0x87a, 0x87b, 0x87c, 0x87d, 0x87e, 0x87f, 0x880, 0x881,
+	0x882, 0x883, 0x884, 0x88f,
+};
+_Static_assert(sizeof(gen8_ifpc_pwrup_regs) / sizeof(gen8_ifpc_pwrup_regs[0]) == 73, "gen8 ifpc_pwrup_regs count");
+
+static const uint32_t gen8_dyn_pwrup_regs[] = {
+	0xae6b, 0xae6d, 0xe01, 0xe10, 0xe12, 0xf01, 0xf02, 0xe04, 0xf08, 0xf09,
+	0xf0a, 0xf0b, 0xf06, 0xf07, 0xf04, 0xf05, 0xe16, 0xe06, 0xe07, 0xe08,
+	0xe09, 0xe11, 0x8f00, 0xae10, 0xae11, 0xb604, 0xb600, 0xb602,
+	0xb606, 0xb607, 0xb608, 0xb609, 0xb60a, 0xb60b, 0xb60c, 0xb60d, 0xb60e, 0xb60f,
+	0xb610, 0xb611, 0xb612, 0xb613, 0xb614, 0xb615, 0xb616, 0xb617, 0xb618, 0xb619,
+};
+_Static_assert(sizeof(gen8_dyn_pwrup_regs) / sizeof(gen8_dyn_pwrup_regs[0]) == 48, "gen8 dyn_pwrup_regs count");
+
+static const struct {
+	uint32_t reg, pipe_mask;
+} gen8_ext_pwrup_regs[] = {
+	{ 0x8600, 0x06 }, { 0x8700, 0x06 }, { 0x8702, 0x06 }, { 0x9e0a, 0x06 }, { 0x9e50, 0x06 },
+	{ 0x9f20, 0x06 }, { 0x9e22, 0x06 }, { 0x9e23, 0x06 }, { 0x9e64, 0x06 }, { 0x9e0d, 0x06 },
+	{ 0x8e07, 0x02 }, { 0x8e06, 0x02 }, { 0x8e08, 0x02 }, { 0x8f00, 0x02 }, { 0x8e01, 0x06 },
+	{ 0x8f01, 0x02 }, { 0x8e04, 0x06 }, { 0x8f02, 0x02 }, { 0xa600, 0x06 }, { 0xa639, 0x06 },
+	{ 0xa63a, 0x06 }, { 0xa63b, 0x06 }, { 0xa63c, 0x06 }, { 0x9741, 0x06 }, { 0x08b4, 0xfe },
+	{ 0x08b8, 0xfe }, { 0x084e, 0x0e }, { 0x08af, 0x0e }, { 0x8e09, 0x02 }, { 0x8e0a, 0x02 },
+	{ 0x8e50, 0x02 },
+};
+_Static_assert(sizeof(gen8_ext_pwrup_regs) / sizeof(gen8_ext_pwrup_regs[0]) == 31, "gen8 ext_pwrup_regs count");
+
+static bool
+gen8_patch_pwrup_reglist(void)
+{
+	uint8_t *buf;
+	uint32_t *words;
+	unsigned w = 4u, ext_count = 0;
+
+	if (core_pwrup.memory == 0 || core_pwrup.size < 4096u) {
+		return false;
+	}
+	need(&gpu);
+	buf = (uint8_t *)core_pwrup.memory;
+	words = (uint32_t *)core_pwrup.memory;
+	bzero(buf, 4096u);
+	g8_aperture_default();
+	for (unsigned i = 0; i < 73u; i++) {
+		words[w++] = gen8_ifpc_pwrup_regs[i];
+		words[w++] = rd(gpu.base + GPU_WORD(gen8_ifpc_pwrup_regs[i]));
+	}
+	for (unsigned i = 0; i < 48u; i++) {
+		words[w++] = gen8_dyn_pwrup_regs[i];
+		words[w++] = rd(gpu.base + GPU_WORD(gen8_dyn_pwrup_regs[i]));
+	}
+	for (unsigned pipe = 1u; pipe <= 7u; pipe++) {
+		if (pipe == 3u || pipe == 4u || pipe == 5u) {
+			continue;       /* skip disabled LPAC and AQE pipes */
+		}
+		g8_aperture(0, pipe);
+		for (unsigned i = 0; i < 31u; i++) {
+			if (gen8_ext_pwrup_regs[i].pipe_mask & (1u << pipe)) {
+				words[w++] = pipe << 12;
+				words[w++] = gen8_ext_pwrup_regs[i].reg;
+				words[w++] = rd(gpu.base + GPU_WORD(gen8_ext_pwrup_regs[i].reg));
+				ext_count++;
+			}
+		}
+	}
+	g8_aperture_default();
+	buf[0x0c] = 73u;
+	buf[0x0d] = 48u;
+	buf[0x0e] = (uint8_t)(ext_count & 0xffu);
+	buf[0x0f] = (uint8_t)((ext_count >> 8) & 0xffu);
+	to_memory(core_pwrup.memory, core_pwrup.size);
+	printf("adreno: %u: Gen8 pwrup_reglist patched (73 ifpc, 48 dyn, %u ext, %u bytes)\n", step, ext_count, w * 4u);
+	return true;
+}
+
+static void
+gen8_hwcg_set(bool on)
+{
+	if (!on) {
+		put(&gpu, "rbbm_clock_cntl", GPU_WORD(0x009a), 0);
+		return;
+	}
+	g8_gmu_put("ao_cgc_mode", G8_GMU_AO_CGC_MODE_W, 0x02220000u);
+	g8_gmu_put("ao_cgc_delay", G8_GMU_AO_CGC_DELAY_W, 0x00110111u);
+	g8_gmu_put("ao_cgc_hyst", G8_GMU_AO_CGC_HYST_W, 0x00055555u);
+	put(&gpu, "hwcg_p2s_0", GPU_WORD(0x009a), 1);
+	put(&gpu, "hwcg_p2s_1", GPU_WORD(0x009b), 1);
+	put(&gpu, "hwcg_p2s_2", GPU_WORD(0x009c), 1);
+	wait_for(&gpu, GPU_WORD(0x009f), 1, 1, 100);
+	put(&gpu, "hwcg_p2s_0", GPU_WORD(0x009a), 0);
+}
+
 static bool
 step_core_start(void)
 {
@@ -2779,6 +4507,164 @@ step_core_start(void)
 
 	if (!cx_ready() || !core_is_on || !core_space_is_on) {
 		return false;
+	}
+	if (is_gen8()) {
+		uint32_t protect = 1, thr;
+
+		if (zap_is_loaded) {
+			printf("adreno: %u: refusing to write Gen8 RBBM_SECVID_TSB_* while zap shader is authenticated\n", step);
+			return false;
+		}
+		announce("initialize Gen8 3D core, UBWC v6, nonctxt/protect regs, RB0 and SQE");
+		g8_aperture_default();
+		put64(&gpu, "uche_gmem_base", GPU_WORD(0x0f08), 0x04000000ull);
+		put64(&gpu, "sp_gmem_base", GPU_WORD(0xae10), 0x04000000ull);
+		put64(&gpu, "uche_write_thru_base", GPU_WORD(0x0e06), 0x0001fffffffff000ull);
+		put64(&gpu, "uche_trap_base", GPU_WORD(0x0e08), 0x0001fffffffff000ull);
+		put64(&gpu, "uche_trap_base_1", GPU_WORD(0x0f04), 0x0001fffffffff000ull);
+		put64(&gpu, "uche_trap_base_2", GPU_WORD(0x0f06), 0x0001fffffffff000ull);
+
+		put(&gpu, "rbbm_perfctr_busy", GPU_WORD(0x019e), 0xffffffffu);
+		put(&gpu, "rbbm_perf_0", GPU_WORD(0x0460), 1);
+		put(&gpu, "rbbm_perfctr_cntl", GPU_WORD(0x0500), 1);
+		g8_gmu_put("cx_throttle_1", G8_GMU_CX_THROTTLE_1_W, 4);
+
+		g8_aperture(0, 2);
+		put(&gpu, "gras_nc_mode_cntl (BV)", GPU_WORD(0x8700), 0x00000060u);
+		g8_aperture(0, 1);
+		put(&gpu, "gras_nc_mode_cntl (BR)", GPU_WORD(0x8700), 0x00000060u);
+		put(&gpu, "rb_ccu_nc_mode_cntl (BR)", GPU_WORD(0x8e08), 0x00000046u);
+		put(&gpu, "rb_cmp_nc_mode_cntl (BR)", GPU_WORD(0x8f00), 0x00028040u);
+		g8_aperture_default();
+		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 0x00000026u);
+		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 0x00000006u);
+		for (unsigned i = 0; i < 19u; i++) {
+			put(&gpu, "tpl1_bicubic", GPU_WORD(0xb607u + i), gen8_bicubic_weights[i]);
+		}
+		put(&gpu, "uche_mode_cntl_hbb", GPU_WORD(0x0e11), 0x00000080u);
+
+		for (unsigned i = 0; i < 53u; i++) {
+			for (unsigned p = 0; p < 8u; p++) {
+				if (!(gen8_nonctxt_regs[i].pipe_mask & (1u << p))) {
+					continue;
+				}
+				if (p == 0) {
+					g8_aperture_default();
+				} else {
+					g8_aperture(0, p);
+				}
+				wr(gpu.base + GPU_WORD(gen8_nonctxt_regs[i].reg), gen8_nonctxt_regs[i].val);
+			}
+		}
+		g8_aperture_default();
+		put(&gpu, "rbbm_interface_hang_int_cntl", GPU_WORD(0x002f), 0x40000000u |
+		    (gpu_profile && gpu_profile->hang_cycles ? gpu_profile->hang_cycles : 0x00cfffffu));
+		put(&gpu, "slice_hang_detect", GPU_WORD(0x058f), 0x40000000u);
+		g8_gmu_put("ao_gpu_cx_busy_mask", G8_GMU_AO_CX_BUSY_MASK_W, 0xff000000u);
+		thr = g8_gmu_rd(G8_GMU_CX_THROTTLE_0_W);
+		g8_gmu_put("cx_throttle_0", G8_GMU_CX_THROTTLE_0_W, (thr & ~0xffu) | 0x20u);
+		g8_gmu_put("cx_pwr_ctr_en", G8_GMU_CX_PWR_CTR_EN_W, 1);
+
+		PE_parse_boot_argn("adreno_protect", &protect, sizeof(protect));
+		if (protect) {
+			uint32_t last_val;
+
+			for (unsigned p = 1u; p <= 2u; p++) {
+				g8_aperture(0, p);
+				wr(gpu.base + GPU_WORD(G8_CP_PROTECT_CNTL_PIPE), 0xffff000bu);
+			}
+			g8_aperture_default();
+			for (unsigned i = 0; i < 54u; i++) {
+				uint32_t enc = (gen8_protected_regs[i].start & 0x3ffffu) |
+				    (((gen8_protected_regs[i].end - gen8_protected_regs[i].start) & 0x1fffu) << 18) |
+				    ((gen8_protected_regs[i].no_read & 1u) << 31);
+
+				wr(gpu.base + GPU_WORD(gen8_protected_regs[i].protect_reg), enc);
+			}
+			last_val = (gen8_protected_regs[53].start & 0x3ffffu) |
+			    (((gen8_protected_regs[53].end - gen8_protected_regs[53].start) & 0x1fffu) << 18) |
+			    ((gen8_protected_regs[53].no_read & 1u) << 31);
+			for (unsigned p = 1u; p <= 2u; p++) {
+				g8_aperture(0, p);
+				wr(gpu.base + GPU_WORD(0x08af), last_val);
+			}
+		}
+		g8_aperture(0, 1);
+		wr(gpu.base + GPU_WORD(G8_CP_APRIV_CNTL_PIPE), 0x6fu);
+		for (unsigned p = 2u; p <= 7u; p++) {
+			g8_aperture(0, p);
+			wr(gpu.base + GPU_WORD(G8_CP_APRIV_CNTL_PIPE), 0x0fu);
+		}
+		for (unsigned p = 1u; p <= 7u; p++) {
+			g8_aperture(0, p);
+			wr(gpu.base + GPU_WORD(0x08b8), 0x07e83f7fu);
+			wr(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_MASK_PIPE), 0x0000077fu);
+		}
+		g8_aperture_default();
+		put(&gpu, "cp_int_mask_global", GPU_WORD(0x08b6), 0x007f007fu);
+
+		/* Secure TSB [0xf0000000, +0x10000000), written strictly BEFORE zap authentication. */
+		put(&gpu, "rbbm_secvid_tsb_cntl", GPU_WORD(G8_RBBM_SECVID_TSB_CNTL), 0);
+		put64(&gpu, "rbbm_secvid_tsb_trusted_base", GPU_WORD(G8_RBBM_SECVID_TSB_TRUSTED_BASE), 0xf0000000ull);
+		put(&gpu, "rbbm_secvid_tsb_trusted_size", GPU_WORD(G8_RBBM_SECVID_TSB_TRUSTED_SIZE), 0x10000000u);
+
+		PE_parse_boot_argn("adreno_blind", &blind, sizeof(blind));
+		ring_at = 0;
+		ring_sent = 0;
+		if (core_scratch.memory != 0) {
+			bzero((void *)core_scratch.memory, 64);
+			to_memory(core_scratch.memory, 64);
+		}
+		put64(&gpu, "cp_rb_rptr_addr", GPU_WORD(G8_CP_RB_RPTR_ADDR), CORE_SCRATCH_ADDRESS);
+		put64(&gpu, "cp_rb_rptr_addr_bv", GPU_WORD(G8_CP_RB_RPTR_ADDR_BV), CORE_SCRATCH_ADDRESS + 4u);
+		put(&gpu, "cp_rb_cntl", GPU_WORD(G8_CP_RB_CNTL), 0x0000020cu);
+		put64(&gpu, "cp_rb_base", GPU_WORD(G8_CP_RB_BASE), CORE_RING_ADDRESS);
+		put64(&gpu, "cp_sqe_instr_base", GPU_WORD(G8_CP_SQE_INSTR_BASE), blind ? CORE_NOWHERE : CORE_SQE_ADDRESS);
+		core_runs = true;
+		announce(blind ? "start Gen8 SQE with microcode nowhere" : "start Gen8 SQE");
+		put(&gpu, "cp_sqe_cntl", GPU_WORD(0x0815), 1);
+		sleep_ms(20);
+		{
+			uint32_t fault, protect_st;
+
+			g8_aperture(0, 1);
+			fault = rd(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE));
+			protect_st = rd(gpu.base + GPU_WORD(G8_CP_PROTECT_STATUS_PIPE));
+			g8_aperture_default();
+			printf("adreno: %u: Gen8 SQE alive: status %#x, rbbm_int %#x, cp_fault %#x, cp_protect %#x, rptr %u\n",
+			    step, rd(gpu.base + GPU_WORD(G8_RBBM_STATUS)), rd(gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS)),
+			    fault, protect_st, rd(gpu.base + GPU_WORD(G8_CP_RB_RPTR)));
+		}
+		if (blind) {
+			return space_faulted(&core_space);
+		}
+		if (second_space_is_on) {
+			bool second_fault, core_fault;
+
+			sleep_ms(200);
+			second_fault = space_faulted(&second_space);
+			core_fault = space_faulted(&core_space);
+			return second_fault || !core_fault;
+		}
+		if (space_faulted(&core_space)) {
+			return false;
+		}
+		announce("submit Gen8 10-dword CP_ME_INIT + CP_BOOTSTRAP_UCODE sequence");
+		ring(0x70970001u);
+		ring(0x08000000u);
+		ring(0x70c80007u);
+		ring(0x0000014bu);
+		ring(0x00000003u);
+		ring(0x20000000u);
+		ring(0x00000002u);
+		ring((uint32_t)(CORE_PWRUP_ADDRESS & 0xffffffffu));
+		ring(0u);
+		ring(0x80000000u);
+		if (!ring_run("bootstrap Gen8 SQE")) {
+			return false;
+		}
+		printf("adreno: %u: GEN8 3D CORE TAKES COMMANDS\n", step);
+		return true;
 	}
 	announce("write the 3D core's registers as Linux does before it starts the command processor: the first writes "
 	    "to the core itself");
@@ -2893,6 +4779,36 @@ step_core_commands(void)
 	if (!cx_ready() || !core_runs) {
 		return false;
 	}
+	if (is_gen8()) {
+		if (!zap_is_loaded && !gen8_zap_load_now()) {
+			return false;
+		}
+		announce("exit secure mode, set GMEM protect, patch pwrup_reglist, enable HWCG, and run CP_MEM_WRITE smoke test");
+		ring(0x70e60001u);
+		ring(0u);
+		if (!ring_run("leave secure mode")) {
+			return false;
+		}
+		g8_aperture(0, 1);
+		put(&gpu, "rb_gmem_protect (BR)", GPU_WORD(0x8e09), 0x12000000u);
+		g8_aperture_default();
+		if (!gen8_patch_pwrup_reglist()) {
+			return false;
+		}
+		gen8_hwcg_set(true);
+		/* Write to +0x10 so we do not clobber RB RPTR shadows at +0x0 / +0x4. */
+		ring_command(CP_MEM_WRITE, 3);
+		ring(CORE_SCRATCH_ADDRESS + 0x10u);
+		ring(0);
+		ring(0x600dc0deu);
+		if (!ring_run("write Gen8 smoke word to memory")) {
+			return false;
+		}
+		to_memory(core_scratch.memory, 64);
+		printf("adreno: %u: Gen8 scratch[4] reads %#x: %s\n", step, scratch[4], scratch[4] == 0x600dc0deu ?
+		    "GEN8 3D CORE WRITES OUR MEMORY ON COMMAND" : "not what it was told to write");
+		return scratch[4] == 0x600dc0deu;
+	}
 	announce("command the 3D core out of secure mode (it asks the zap shader), then to write a word into a page of ours");
 	ring_command(CP_SET_SECURE_MODE, 1);
 	ring(0);
@@ -2970,6 +4886,10 @@ step_frame(void)
 	const volatile uint8_t *pixel;
 
 	if (!cx_ready() || !core_runs) {
+		return false;
+	}
+	if (is_gen8()) {
+		printf("adreno: %u: step 22 (A660 2D blit) is not supported on Gen8; stop at step 21 (or use gpu=1)\n", step);
 		return false;
 	}
 	announce("make a picture's worth of memory for the 3D core (10 MB) and have it fill three bands of colour");
@@ -3053,13 +4973,6 @@ gx_off(void)
 }
 
 /* What step 4 does when it finds the GPU block running: see there. Nothing here has been set up by this kernel. */
-/* A clock of the GPU block running: its control register says on, and the clock is not said to be off */
-static bool
-gpucc_running(uint32_t cbcr)
-{
-	return (rd(gpucc.base + cbcr) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
-}
-
 /* The register bus's clock, whose control register says nothing on this phone: measured, as cx_ready() does */
 static bool
 ahb_running(void)
@@ -3069,9 +4982,88 @@ ahb_running(void)
 	return hz != MEASURE_FAILED && hz >= 1000000;
 }
 
-static void
+static bool core_bus_halt(bool for_good);
+
+static bool
 stale_stop(void)
 {
+	if (is_gen8()) {
+		bool rscc_asleep;
+		uint32_t cm3_reset, fw_init, rscc_status;
+
+		if (!gpucc_running(G8_GPUCC_CX_GMU_CBCR) || !gpucc_running(G8_GPUCC_HUB_CX_INT_CBCR) ||
+		    !gpucc_unhalted(G8_GPUCC_HUB_AON_CBCR) || !gpucc_unhalted(G8_GPUCC_AHB_CBCR)) {
+			printf("adreno: %u: Gen8 GMU clocks are off: CX alone switched off\n", step);
+			put(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR, rd(gpucc.base + G8_GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
+			for (int i = 0; i < 1000 && cx_is_on(); i++) {
+				sleep_us(100);
+			}
+			get(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR);
+			return true;
+		}
+		need(&gmu);
+		need(&rscc);
+		cm3_reset = g8_gmu_rd(G8_GMU_CM3_SYSRESET_W);
+		fw_init = g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W);
+		rscc_status = rd(rscc.base + G8_RSCC_STATUS0_DRV0);
+		g8_gmu_put("cm3_sysreset", G8_GMU_CM3_SYSRESET_W, 1);
+		rscc_asleep = (rscc_status & G8_RSCC_ASLEEP) != 0;
+		if (!rscc_asleep && (cm3_reset == 1u && fw_init == 0u)) {
+			/* Cold-reset GMU never booted on this CX cycle (matching gen8_rscc_sleep_sequence bit 0 check). */
+			rscc_asleep = true;
+		} else if (!rscc_asleep) {
+			g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 1);
+			hakios_barrier();
+			rscc_asleep = wait_for(&rscc, G8_RSCC_STATUS0_DRV0, G8_RSCC_ASLEEP, G8_RSCC_ASLEEP, 100);
+			g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 0);
+		}
+		if (!rscc_asleep) {
+			printf("adreno: %u: Gen8 stale RSCC did not acknowledge sleep (%#x): leaving SMMU and CX intact\n", step,
+			    rd(rscc.base + G8_RSCC_STATUS0_DRV0));
+			return false;
+		}
+		/* Halt CX GBIF before touching SMMU or collapsing CX so live DMA cannot hang the bus. */
+		need(&gbif);
+		if (!core_bus_halt(false)) {
+			printf("adreno: %u: Gen8 stale GBIF halt did not acknowledge (%#x): leaving SMMU and CX intact\n", step,
+			    rd(gbif.base + GBIF_HALT_ACK));
+			return false;
+		}
+		if (gpucc_cbcr_on(G8_GPUCC_SMMU_VOTE_CBCR)) {
+			if (smmu_layout()) {
+				uint32_t cb_mask = 0x3u;        /* always disable CB0 (3D core) and CB1 (GMU) */
+
+				/* Pass 1: detach all stream matches (incl. Stream 1 on SMR2 -> CB0) BEFORE disabling any CB. */
+				for (uint32_t match = 0; match < 3u && match < smmu_matches; match++) {
+					uint32_t smr = rd(smmu.base + SMMU_SMR(match));
+					uint32_t s2cr = rd(smmu.base + SMMU_S2CR(match));
+
+					if ((smr & SMMU_SMR_VALID) && (s2cr & (3u << 16)) == 0 && (s2cr & 0xffu) < 32u) {
+						cb_mask |= 1u << (s2cr & 0xffu);
+					}
+					put(&smmu, "smr", SMMU_SMR(match), 0);
+					put(&smmu, "s2cr", SMMU_S2CR(match), SMMU_S2CR_FAULT);
+				}
+				hakios_barrier();
+				/* Pass 2: disable CB0, CB1, and any other CB that a valid SMR[0..2] actually targeted. */
+				for (uint32_t cb = 0; cb < 32u && cb < smmu_contexts; cb++) {
+					if (cb_mask & (1u << cb)) {
+						put(&smmu, "cb sctlr", (smmu_pages + cb) * smmu_page + SMMU_CB_SCTLR, 0);
+					}
+				}
+			}
+		} else {
+			printf("adreno: %u: Gen8 SMMU vote clock is off (%#x): skipping SMMU register teardown\n", step,
+			    rd(gpucc.base + G8_GPUCC_SMMU_VOTE_CBCR));
+		}
+		put(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR, rd(gpucc.base + G8_GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
+		for (int i = 0; i < 1000 && cx_is_on(); i++) {
+			sleep_us(100);
+		}
+		get(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR);
+		get(&gpucc, "cx_hw_ctrl", G8_GPUCC_CX_HW_CTRL);
+		return true;
+	}
 	/*
 	 * (the GMU, the RSCC and the SMMU are written only while their clocks run: a kernel that stopped before its step 5,
 	 * or failed in it, leaves CX on with them off -- and a register of a block whose clock is off hangs the bus. Then CX
@@ -3085,7 +5077,7 @@ stale_stop(void)
 			sleep_us(100);
 		}
 		get(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR);
-		return;
+		return true;
 	}
 	need(&gmu);
 	need(&rscc);
@@ -3110,6 +5102,7 @@ stale_stop(void)
 	}
 	get(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR);
 	get(&gpucc, "cx_hw_ctrl", GPUCC_CX_HW_CTRL);
+	return true;
 }
 
 /*
@@ -3127,14 +5120,16 @@ static bool
 core_bus_halt(bool for_good)
 {
 	bool acknowledged = true;
+	const uint32_t rbbm_halt = is_gen8() ? GPU_WORD(G8_RBBM_GBIF_HALT) : RBBM_GBIF_HALT;
+	const uint32_t rbbm_ack = is_gen8() ? GPU_WORD(G8_RBBM_GBIF_HALT_ACK) : RBBM_GBIF_HALT_ACK;
 
 	/* (each acknowledgement waited for 100 ms at most, by the clock -- also with interrupts off, on a run's way back) */
 	if (for_good) {
-		wr(gpu.base + RBBM_GBIF_HALT, 1);
-		for (int i = 0; i < 10000 && !(rd(gpu.base + RBBM_GBIF_HALT_ACK) & 1); i++) {
+		wr(gpu.base + rbbm_halt, 1);
+		for (int i = 0; i < 10000 && !(rd(gpu.base + rbbm_ack) & 1); i++) {
 			spin_us(10);
 		}
-		acknowledged &= (rd(gpu.base + RBBM_GBIF_HALT_ACK) & 1) != 0;
+		acknowledged &= (rd(gpu.base + rbbm_ack) & 1) != 0;
 	}
 	wr(gbif.base + GBIF_HALT, 1);
 	for (int i = 0; i < 10000 && !(rd(gbif.base + GBIF_HALT_ACK) & 1); i++) {
@@ -3155,10 +5150,208 @@ static bool core_stuck;                 /* the 3D core has not finished what it 
 static bool gpu_gx_lost;                /* the 3D core's half found without power or clock: gx_on() */
 
 static void
+gen8_gmu_power_off(void)
+{
+	uint32_t slumber[3] = { 0, gen8_active_bw_vote, gen8_active_perf_idx };
+	bool power_off = cx_ours, gbif_halted = true, safe_power_off = true;
+
+	step = 0;
+	newest_step = ~0u;
+	cx_off = false;
+	gen8_smmu_unsafe = false;
+	if (core_runs && core_is_on && !gpu_gx_lost && gpu.base != 0) {
+		if (gmu.base == 0 || !g8_gx_is_on()) {
+			printf("adreno: Gen8 GX power/clock is not on before shutdown (pwr_clk %#x): skipping RBBM access\n",
+			    gmu.base != 0 ? g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W) : ~0u);
+			gpu_gx_lost = true;
+		} else if (core_stuck) {
+			if (gbif.base == 0 || !core_bus_halt(true)) {
+				printf("adreno: Gen8 stuck-core GBIF halt did not acknowledge\n");
+				safe_power_off = false;
+			}
+		} else {
+			bool idle = false;
+
+			for (int i = 0; i < 1000; i++) {
+				if (!g8_gx_is_on()) {
+					printf("adreno: Gen8 GX power/clock lost while waiting for idle (pwr_clk %#x)\n",
+					    g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W));
+					gpu_gx_lost = true;
+					break;
+				}
+				if (!(rd(gpu.base + GPU_WORD(G8_RBBM_STATUS)) & ~1u)) {
+					idle = true;
+					break;
+				}
+				sleep_us(100);
+			}
+			if (!idle && !gpu_gx_lost) {
+				printf("adreno: Gen8 3D core did not go idle before shutdown (rbbm_status %#x)\n",
+				    rd(gpu.base + GPU_WORD(G8_RBBM_STATUS)));
+				safe_power_off = false;
+			}
+		}
+	}
+	if (rsc_awake && rscc.base != 0) {
+		for (uint32_t i = 0; i < G8_RSCC_TCS_COUNT; i++) {
+			if (!wait_for(&rscc, G8_RSCC_TCS_STATUS(i), 1, 1, 2)) {
+				printf("adreno: Gen8 RSCC TCS%u did not go idle (%#x)\n", i,
+				    rd(rscc.base + G8_RSCC_TCS_STATUS(i)));
+				safe_power_off = false;
+			}
+		}
+	}
+	if (gmu_runs && gmu.base != 0) {
+		g8_gmu_put("cx_pwr_ctr_en", G8_GMU_CX_PWR_CTR_EN_W, 0);
+	}
+	if (core_is_on) {
+		if (gmu.base != 0) {
+			g8_oob_clear(G8_OOB_BOOT_SLUMBER);
+		}
+		core_is_on = false;
+	}
+	if (gmu_talks) {
+		if (!hfi_send("\"Gen8 slumber\"", HFI_PREPARE_SLUMBER, slumber, 3)) {
+			printf("adreno: Gen8 HFI_PREPARE_SLUMBER was not acknowledged\n");
+			safe_power_off = false;
+		}
+		g8_gmu_put("ao_ahb_fence_ctrl", G8_GMU_AO_AHB_FENCE_CTRL_W, 0);
+		g8_gmu_put("rpmh_hyst_ctrl", G8_GMU_RPMH_HYST_CTRL_W, 1);
+		if (!g8_gmu_wait(G8_GMU_AO_CX_BUSY_STATUS_W, 1u << 30, 0, 100)) {
+			printf("adreno: Gen8 GMU CX busy bit did not clear (%#x)\n", g8_gmu_rd(G8_GMU_AO_CX_BUSY_STATUS_W));
+			safe_power_off = false;
+		}
+		gmu_talks = false;
+	}
+	if (gmu_runs) {
+		if (gmu.base != 0) {
+			g8_gmu_put("cm3_sysreset", G8_GMU_CM3_SYSRESET_W, 1);
+			hakios_barrier();
+			gen8_saved_gen9 = g8_gmu_rd(G8_GMU_GENERAL_9_W);
+		}
+		gmu_runs = false;
+		core_runs = false;
+	}
+	if (rsc_awake) {
+		if (gmu.base != 0 && rscc.base != 0) {
+			g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 1);
+			hakios_barrier();
+			if (!wait_for(&rscc, G8_RSCC_STATUS0_DRV0, G8_RSCC_ASLEEP, G8_RSCC_ASLEEP, 100)) {
+				printf("adreno: Gen8 RSCC did not acknowledge sleep (%#x)\n",
+				    rd(rscc.base + G8_RSCC_STATUS0_DRV0));
+				safe_power_off = false;
+			}
+			g8_gmu_put("rscc_control_req", G8_GMU_RSCC_CONTROL_REQ_W, 0);
+		} else {
+			safe_power_off = false;
+		}
+		rsc_awake = false;
+	}
+	if (zap_is_loaded) {
+		zap_unload();
+		zap_is_loaded = false;
+	}
+	/* GX is already down; halt only CX GBIF (for_good=false) so we never touch RBBM in powered-off GX. */
+	if (gmu_space_is_on || core_space_is_on || second_stream_is_on || second_space_is_on) {
+		if (gbif.base == 0 || !core_bus_halt(false)) {
+			gbif_halted = false;
+			safe_power_off = false;
+			gen8_smmu_unsafe = true;
+			printf("adreno: Gen8 GBIF halt did not acknowledge (%#x): leaving SMMU contexts and CX intact\n",
+			    gbif.base != 0 ? rd(gbif.base + GBIF_HALT_ACK) : 0u);
+		}
+	}
+	if (gbif_halted && (gmu_space_is_on || core_space_is_on || second_stream_is_on || second_space_is_on)) {
+		if (gpucc_answers() && gpucc_cbcr_on(G8_GPUCC_SMMU_VOTE_CBCR)) {
+			if (gmu_space_is_on) {
+				space_faulted(&gmu_space);
+				space_off(&gmu_space, GMU_MATCH);
+				gmu_space_is_on = false;
+				power_off = true;
+			}
+			if (second_space_is_on) {
+				space_faulted(&second_space);
+				space_off(&second_space, SECOND_MATCH);
+				second_space_is_on = false;
+				power_off = true;
+			}
+			if (second_stream_is_on) {
+				put(&smmu, "smr", SMMU_SMR(SECOND_MATCH), 0);
+				put(&smmu, "s2cr", SMMU_S2CR(SECOND_MATCH), SMMU_S2CR_FAULT);
+				second_stream_is_on = false;
+				power_off = true;
+			}
+			if (core_space_is_on) {
+				space_faulted(&core_space);
+				space_off(&core_space, CORE_MATCH);
+				core_space_is_on = core_runs = false;
+				power_off = true;
+			}
+		} else {
+			printf("adreno: Gen8 SMMU vote clock off during shutdown: leaving contexts and CX intact\n");
+			safe_power_off = false;
+			gen8_smmu_unsafe = true;
+		}
+	}
+	if (gmu.base != 0) {
+		g8_gmu_wr(G8_GMU_GMU2HOST_INTR_MASK_W, 0xffffffffu);
+		g8_gmu_wr(G8_GMU_AO_HOST_INTR_MASK_W, 0xffffffffu);
+	}
+	if (cx_misc.base != 0) {
+		wr(cx_misc.base + G8_CX_MISC_HOST_INTR_MASK, 0);
+	}
+	if (power_off && safe_power_off && gpucc_answers()) {
+		static const uint32_t branches[] = {
+			G8_GPUCC_SMMU_VOTE_CBCR, G8_GPUCC_CX_GMU_CBCR, G8_GPUCC_MEMNOC_GFX_CBCR,
+			G8_GPUCC_HUB_CX_INT_CBCR, G8_GPUCC_CXO_CBCR, G8_GPUCC_AHB_CBCR,
+		};
+
+		for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+			wr(gpucc.base + branches[i], rd(gpucc.base + branches[i]) & ~CBCR_ENABLE);
+		}
+		put(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR, rd(gpucc.base + G8_GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
+		for (int i = 0; i < 1000 && cx_is_on(); i++) {
+			sleep_us(100);
+		}
+		get(&gpucc, "cx_gdscr", G8_GPUCC_CX_GDSCR);
+		get(&gpucc, "cx_hw_ctrl", G8_GPUCC_CX_HW_CTRL);
+		cx_off = !cx_is_on();
+		cx_ours = false;
+	} else if (power_off && !safe_power_off) {
+		printf("adreno: Gen8 shutdown unconfirmed: keeping GPUCC clocks and CX powered to avoid bus hang\n");
+	}
+	if (cx_off) {
+		if (gcc_ours.memnoc) {
+			put(&gcc, "gpu_gemnoc_gfx", G8_GCC_GPU_GEMNOC_GFX_CBCR,
+			    rd(gcc.base + G8_GCC_GPU_GEMNOC_GFX_CBCR) & ~CBCR_ENABLE);
+		}
+		if (gcc_ours.pll_vote) {
+			put(&gcc, "pll votes", GCC_PLL_VOTE, rd(gcc.base + GCC_PLL_VOTE) & ~GCC_PLL_VOTE_GPU_DIV);
+		}
+		if (gen8_gcc_ahb_ours) {
+			put(&gcc, "qmip_gpu_ahb", G8_GCC_QMIP_GPU_AHB_CBCR,
+			    rd(gcc.base + G8_GCC_QMIP_GPU_AHB_CBCR) & ~CBCR_ENABLE);
+			gen8_gcc_ahb_ours = false;
+		}
+		if (gen8_gcc_cfg_ahb_ours) {
+			put(&gcc, "gpu_cfg_ahb", G8_GCC_GPU_CFG_AHB_CBCR,
+			    rd(gcc.base + G8_GCC_GPU_CFG_AHB_CBCR) & ~CBCR_ENABLE);
+			gen8_gcc_cfg_ahb_ours = false;
+		}
+		bzero(&gcc_ours, sizeof(gcc_ours));
+	}
+}
+
+static void
 gpu_block_stop(void)
 {
 	uint32_t slumber[3] = { 0, 0, 0 };
 	bool power_off = cx_ours;               /* (also where a step failed before the GMU had its memory: steps 5 to 12) */
+
+	if (is_gen8()) {
+		gen8_gmu_power_off();
+		return;
+	}
 
 	step = 0;
 	newest_step = ~0u;
@@ -3266,14 +5459,40 @@ gpu_block_stop(void)
  * end of a run, a panic). Only the two writes that keep the GMU out of memory that is no longer
  * its to use.
  */
+/* Quiet, allocation-free check used during panic/loader_return quiesce before touching Gen8 SMMU MMIO. */
+static bool
+g8_smmu_clock_on_quiet(void)
+{
+	uint32_t cfg, qmip;
+
+	if (gcc.base == 0 || gpucc.base == 0) {
+		return false;
+	}
+	cfg = rd(gcc.base + G8_GCC_GPU_CFG_AHB_CBCR);
+	qmip = rd(gcc.base + G8_GCC_QMIP_GPU_AHB_CBCR);
+	if (!(cfg & CBCR_ENABLE) || ((cfg & CBCR_OFF) && !(cfg & CBCR_HWCG)) ||
+	    !(qmip & CBCR_ENABLE) || ((qmip & CBCR_OFF) && !(qmip & CBCR_HWCG))) {
+		return false;
+	}
+	return cx_is_on() && gpucc_cbcr_on(G8_GPUCC_SMMU_VOTE_CBCR);
+}
+
 void
 hakios_adreno_quiesce(void)
 {
+	bool gen8_gbif_tried = false, gen8_gbif_halted = false;
+
 	if (cx_off) {
 		return;
 	}
 	if (gmu_runs) {
-		wr(gmu.base + GMU_CM3_SYSRESET, 1);
+		if (is_gen8()) {
+			if (gmu.base != 0) {
+				g8_gmu_wr(G8_GMU_CM3_SYSRESET_W, 1);
+			}
+		} else if (gmu.base != 0) {
+			wr(gmu.base + GMU_CM3_SYSRESET, 1);
+		}
 		gmu_runs = false;
 	}
 	if (core_runs) {
@@ -3281,10 +5500,24 @@ hakios_adreno_quiesce(void)
 		 * (only while the 3D core has its power: a stop that a panic cut short after gx_off() leaves core_runs set, and a
 		 * register of a block whose power is off hangs the bus)
 		 */
-		if (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
-			core_bus_halt(true);
+		if (is_gen8() ? (gmu.base != 0 && gpu.base != 0 && gbif.base != 0 && g8_gx_is_on()) :
+		    (gpucc.base != 0 && gpu.base != 0 && gbif.base != 0 && (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) != 0)) {
+			gen8_gbif_tried = true;
+			gen8_gbif_halted = core_bus_halt(true);
 		}
 		core_runs = false;
+	}
+	if (is_gen8() && (gmu_space_is_on || core_space_is_on || second_stream_is_on || second_space_is_on)) {
+		/* Honor gen8_gmu_power_off()'s safeguard and verify SMMU clock + GBIF halt before touching SMMU MMIO. */
+		if (gen8_smmu_unsafe || smmu.base == 0 || smmu_pages == 0 || smmu_page == 0 || !g8_smmu_clock_on_quiet()) {
+			return;
+		}
+		if (gen8_gbif_tried && !gen8_gbif_halted) {
+			return;
+		}
+		if (!gen8_gbif_tried && (gbif.base == 0 || !core_bus_halt(false))) {
+			return;
+		}
 	}
 	/*
 	 * (each stream's match taken away and its stream sent to fault, as space_off() does: a context with its SCTLR alone
@@ -3336,6 +5569,13 @@ hakios_adreno_quiesce(void)
 #define GPU_CHIP_ID             (gpu_profile ? (uint64_t)gpu_profile->chip_id : 0x06030500ull)
 #define GPU_ADDRESSES_START     0x20000000ull   /* above everything the steps use; below 4 GB, as Linux keeps them */
 #define GPU_ADDRESSES_SIZE      0xe0000000ull
+#define GPU_ADDRESSES_SIZE_GEN8 0xd0000000ull   /* leaves [0xf0000000, 0x100000000) reserved for Gen8 secure TSB */
+
+static inline uint64_t
+gpu_va_size(void)
+{
+	return is_gen8() ? GPU_ADDRESSES_SIZE_GEN8 : GPU_ADDRESSES_SIZE;
+}
 #define GPU_FENCE_AT            0x40            /* in the scratch page */
 #define GPU_TIMES_AT            0x400           /* ... and when the core began and ended each of its last submissions */
 #define GPU_TIMES               64
@@ -3349,6 +5589,8 @@ hakios_adreno_quiesce(void)
 #define CP_INDIRECT_BUFFER      0x3f
 #define EVENT_INVALIDATE_DEPTH  0x18
 #define EVENT_INVALIDATE_COLOR  0x19
+/* Gen8 CP_EVENT_WRITE7 (opcode 0x46, 4 payload dwords): WRITE_ENABLED (bit 27) | CACHE_CLEAN (0x31), no IRQ. */
+#define G8_EVENT_CACHE_CLEAN_TS 0x08000031u
 /* and, for a core that has stopped answering (gpu_recover=1: hakios_gpu_recover() below) */
 #define RBBM_SW_RESET_CMD       GPU_WORD(0x0043)        /* a6xx.xml; 1 holds the 3D core's own half (GX) in reset */
 #define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)        /* the bits of rbbm_int_0_status written here are forgotten */
@@ -3508,6 +5750,9 @@ hakios_adreno_core_mhz(void)
 	if (!gpu_kept || !core_is_on) {
 		return 0;
 	}
+	if (is_gen8()) {
+		return core_khz / 1000u;
+	}
 	hz = measure(GPUCC_DEBUG_GX_GFX3D);
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
 }
@@ -3527,13 +5772,17 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = 0;
 		return true;
 	case 0x02:                              /* GMEM_SIZE */
-		*value = gpu_profile->gmem_bytes;
+		*value = (is_gen8() && gen8_gmem_bytes != 0) ? gen8_gmem_bytes : gpu_profile->gmem_bytes;
 		return true;
 	case 0x03:                              /* CHIP_ID, with the speed bin above it */
 		*value = GPU_CHIP_ID | (uint64_t)speed_bin << 32;
 		return true;
 	case 0x04:                              /* MAX_FREQ */
-		*value = core_khz * 1000ull;
+		if (is_gen8() && gpu_profile->speed_count > 1) {
+			*value = (uint64_t)gpu_profile->speeds[gpu_profile->speed_count - 1].khz * 1000ull;
+		} else {
+			*value = core_khz * 1000ull;
+		}
 		return true;
 	case 0x05:                              /* TIMESTAMP */
 		*value = mach_absolute_time();
@@ -3560,7 +5809,7 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		if (gpu_va == 0) {
 			return false;
 		}
-		*value = which == 0x0e ? GPU_ADDRESSES_START : GPU_ADDRESSES_SIZE;
+		*value = which == 0x0e ? GPU_ADDRESSES_START : gpu_va_size();
 		return true;
 	default:
 		return false;
@@ -3686,7 +5935,7 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 		printf("adreno: gpu: %#llx mapped to %#llx%s, a page the kernel does not manage\n", address, phys,
 		    read_only ? " (read only)" : "");
 	}
-	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+	return space_map(&core_space, address, phys, pte_core() | (read_only ? PTE_READ_ONLY : 0));
 }
 
 void
@@ -3790,8 +6039,10 @@ hakios_gpu_last(void)
 static void
 ring_time(uint32_t fence, uint32_t end)
 {
+	const uint32_t counter = is_gen8() ? G8_CP_ALWAYS_ON_COUNTER : CP_ALWAYS_ON_COUNTER;
+
 	ring_command(CP_REG_TO_MEM, 3);
-	ring(CP_ALWAYS_ON_COUNTER | 2u << 18 | 1u << 30);       /* two words, a 64-bit register */
+	ring(counter | 2u << 18 | 1u << 30);       /* two words, a 64-bit register */
 	ring(CORE_SCRATCH_ADDRESS + GPU_TIMES_AT + 16 * (fence % GPU_TIMES) + 8 * end);
 	ring(0);
 }
@@ -3869,6 +6120,29 @@ gx_on(const char *when)
 	if (gpu_gx_lost) {
 		return false;
 	}
+	if (is_gen8()) {
+		status = g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W);
+		if ((status & 3u) == 0) {
+			return true;
+		}
+		for (int i = 0; i < 5000; i++) {
+			uint32_t again;
+
+			spin_us(10);
+			again = g8_gmu_rd(G8_GMU_PWR_CLK_STATUS_W);
+			if ((again & 3u) == 0) {
+				printf("adreno: gpu: Gen8 GX recovered (%s, submission %u): pwr_clk %#x -> %#x after %d us\n",
+				    when, gpu_fence, status, again, 10 * (i + 1));
+				return true;
+			}
+		}
+		gpu_gx_lost = true;
+		printf("adreno: gpu: GEN8 3D CORE LOST GX POWER/CLOCK (%s, submission %u): pwr_clk %#x, cx_busy %#x, "
+		    "gmu2host %#x, fence %#x, fw_init %#x\n", when, gpu_fence, status,
+		    g8_gmu_rd(G8_GMU_AO_CX_BUSY_STATUS_W), g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W),
+		    g8_gmu_rd(G8_GMU_AHB_FENCE_STATUS_W), g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W));
+		return false;
+	}
 	status = rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS);
 	if ((status & 0xc0) == 0) {
 		return true;
@@ -3903,7 +6177,7 @@ gx_on(const char *when)
 uint32_t
 hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t wanted, room = 0;
+	uint32_t wanted, room = 0, saved_ring_at, saved_fence;
 
 	if (count > RING_WORDS / 4) {
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
@@ -3920,7 +6194,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	}
 
 	for (int i = 0; i < 20000; i++) {
-		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
+		room = (rd(gpu.base + (is_gen8() ? GPU_WORD(G8_CP_RB_RPTR) : CP_RB_RPTR)) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
 			break;
 		}
@@ -3930,6 +6204,8 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		return 0;
 	}
 	gpu_times();
+	saved_ring_at = ring_at;
+	saved_fence = gpu_fence;
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
@@ -3948,13 +6224,19 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
 	}
 	ring_time(gpu_fence, 1);
-	ring_register(CP_SCRATCH_REG2, gpu_fence);
+	ring_register(is_gen8() ? G8_CP_SCRATCH_GLOBAL_REG(2) : CP_SCRATCH_REG2, gpu_fence);
 	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_FLUSH);
+	ring(is_gen8() ? G8_EVENT_CACHE_CLEAN_TS : EVENT_CACHE_FLUSH);
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
-	ring_send();
+	if (!ring_send()) {
+		printf("adreno: gpu: Gen8 WPTR fenced write failed for submission %u: rolling back ring %u -> %u\n", gpu_fence,
+		    ring_at, saved_ring_at);
+		ring_at = saved_ring_at;
+		gpu_fence = saved_fence;
+		return 0;
+	}
 	return gpu_fence;
 }
 
@@ -3962,12 +6244,17 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 void
 hakios_gpu_ib(uint64_t ib[2])
 {
+	const uint32_t ib1_base = is_gen8() ? GPU_WORD(G8_CP_IB1_BASE) : CP_IB1_BASE;
+	const uint32_t ib1_rem = is_gen8() ? GPU_WORD(G8_CP_IB1_REM_SIZE) : CP_IB1_REM_SIZE;
+	const uint32_t ib2_base = is_gen8() ? GPU_WORD(G8_CP_IB2_BASE) : CP_IB2_BASE;
+	const uint32_t ib2_rem = is_gen8() ? GPU_WORD(G8_CP_IB2_REM_SIZE) : CP_IB2_REM_SIZE;
+
 	if (!gpu_kept || !gx_on("where the command processor is")) {
 		ib[0] = ib[1] = 0;
 		return;
 	}
-	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
-	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+	ib[0] = rd(gpu.base + ib1_rem) != 0 ? (uint64_t)rd(gpu.base + ib1_base + 4) << 32 | rd(gpu.base + ib1_base) : 0;
+	ib[1] = rd(gpu.base + ib2_rem) != 0 ? (uint64_t)rd(gpu.base + ib2_base + 4) << 32 | rd(gpu.base + ib2_base) : 0;
 }
 
 /* A submission does not come back: what the 3D core and its SMMU context say. */
@@ -3981,6 +6268,29 @@ hakios_gpu_report(const char *why)
 		return;
 	}
 	if (!gx_on(why)) {
+		return;
+	}
+	if (is_gen8()) {
+		uint32_t fault, protect;
+
+		g8_aperture(0, 1);
+		fault = rd(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE));
+		protect = rd(gpu.base + GPU_WORD(G8_CP_PROTECT_STATUS_PIPE));
+		g8_aperture_default();
+		printf("adreno: gpu: %s (Gen8): submission %u, done %u; ring rptr %u wptr %u; status %#x, int %#x, "
+		    "cp_fault %#x, cp_protect %#x\n", why, gpu_fence,
+		    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), rd(gpu.base + GPU_WORD(G8_CP_RB_RPTR)),
+		    ring_at, rd(gpu.base + GPU_WORD(G8_RBBM_STATUS)), rd(gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS)),
+		    fault, protect);
+		printf("adreno: gpu:   IB1 %#llx (%u rem), IB2 %#llx (%u rem)\n",
+		    (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE)),
+		    rd(gpu.base + GPU_WORD(G8_CP_IB1_REM_SIZE)),
+		    (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE)),
+		    rd(gpu.base + GPU_WORD(G8_CP_IB2_REM_SIZE)));
+		step = 0;
+		if (space_faulted(&core_space)) {
+			wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+		}
 		return;
 	}
 
@@ -4057,6 +6367,10 @@ hakios_gpu_recover(void)
 	uint32_t fence_status;
 
 	if (!gpu_kept || !gpu_recover || gpu_gx_lost) {
+		return false;
+	}
+	if (is_gen8()) {
+		printf("adreno: gpu: Gen8 online SW reset recovery is not supported; leaving GPU halted\n");
 		return false;
 	}
 	if (gpu_recoveries >= GPU_RECOVERIES) {
@@ -4509,7 +6823,11 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	static const char *const a660_files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	static const char *const gen8_files[] = { "gen80200_gmu.bin", "gen80200_sqe.fw", "gen80200_zap.mbn" };
+	const char *const *files = is_gen8() ? gen8_files : a660_files;
+	const unsigned count = is_gen8() ? (unsigned)(sizeof(gen8_files) / sizeof(gen8_files[0])) :
+	    (unsigned)(sizeof(a660_files) / sizeof(a660_files[0]));
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = gpu_profile ? gpu_profile->firmware_directory : "fw";
 	const char *missing = NULL;
@@ -4520,7 +6838,7 @@ start_by_itself(void)
 		return false;
 	}
 	image_asked_quietly = true;
-	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]) && missing == NULL; i++) {
+	for (unsigned i = 0; i < count && missing == NULL; i++) {
 		if (image_file(directory, files[i], &size) == NULL) {
 			missing = files[i];
 		}
@@ -4550,7 +6868,8 @@ blocks_of_board(void)
 	const struct hakios_board *board = hakios_board();
 
 	if (board == NULL || board->adreno.gpu == 0 || board->adreno.gmu == 0 || board->adreno.gpucc == 0 ||
-	    board->adreno.cx_misc == 0 || board->adreno.rscc == 0 || board->adreno.smmu == 0 || board->adreno.pdc == 0 ||
+	    board->adreno.cx_misc == 0 || board->adreno.rscc == 0 || board->adreno.smmu == 0 ||
+	    (!is_gen8() && board->adreno.pdc == 0) ||
 	    board->adreno.qfprom == 0 || board->clocks.gcc == 0 || board->rpmh.cmd_db == 0 || board->rpmh.cmd_db_size == 0) {
 		return false;
 	}
@@ -4566,6 +6885,21 @@ blocks_of_board(void)
 	smmu.phys = board->adreno.smmu;
 	pdc.phys = board->adreno.pdc;
 	tsens.phys = board->adreno.tsens;
+	if (is_gen8()) {
+		gmu.size = 0x68000;
+		gpucc.size = 0xa000;
+		cx_misc.size = 0x2000;
+		rscc.size = 0x10000;
+		smmu.size = 0x40000;
+		qfprom.size = 0x1000;
+	} else {
+		gmu.size = 0x34000;
+		gpucc.size = 0x9000;
+		cx_misc.size = 0x1000;
+		rscc.size = 0x2000;
+		smmu.size = 0x20000;
+		qfprom.size = 0x7000;
+	}
 	return true;
 }
 
@@ -4581,12 +6915,12 @@ hakios_adreno_init(void)
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
 
-	if (!hakios_board_has(HAKIOS_HAS_GPU_A660)) {
+	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) && !hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
 		return;                 /* no Adreno on this board: nothing to say */
 	}
 	gpu_profile = adreno_profile_for_board();
 	if (gpu_profile == NULL) {
-		printf("adreno: disabled: the board lists \"gpu-a660\" but its board.dts has no usable gpu { } section\n");
+		printf("adreno: disabled: the board lists a GPU feature but its board.dts has no usable gpu { } section\n");
 		return;
 	}
 	if (!blocks_of_board()) {
@@ -4670,10 +7004,16 @@ hakios_adreno_init(void)
 	if (keep) {
 		if (done >= 21 && failed == 0 && core_runs) {        /* (step 22 asked for and failed: a core not to be kept) */
 			gpu_free[0].start = GPU_ADDRESSES_START;
-			gpu_free[0].size = GPU_ADDRESSES_SIZE;
+			gpu_free[0].size = gpu_va_size();
 			gpu_free_count = 1;
-			bzero((void *)core_scratch.memory, 4096);
-			to_memory(core_scratch.memory, 4096);
+			if (is_gen8()) {
+				/* Preserve live CP_RB_RPTR_ADDR / BV shadow slots at +0x0..+0x7. */
+				bzero((void *)(core_scratch.memory + GPU_FENCE_AT), 4096 - GPU_FENCE_AT);
+				to_memory(core_scratch.memory + GPU_FENCE_AT, 4096 - GPU_FENCE_AT);
+			} else {
+				bzero((void *)core_scratch.memory, 4096);
+				to_memory(core_scratch.memory, 4096);
+			}
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
@@ -4685,7 +7025,7 @@ hakios_adreno_init(void)
 			if (gpu_va != 0) {
 				printf("adreno: the 3D core's addresses: %#llx..%#llx are the kernel's to give, "
 				    "%llu KB a time%s (gpu_va=%u)\n", GPU_ADDRESSES_START,
-				    GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE - 1, GPU_ADDRESS_GRANULE >> 10,
+				    GPU_ADDRESSES_START + gpu_va_size() - 1, GPU_ADDRESS_GRANULE >> 10,
 				    gpu_va >= 2 ? ", with that much again left unmapped after every buffer" : "",
 				    gpu_va);
 			}

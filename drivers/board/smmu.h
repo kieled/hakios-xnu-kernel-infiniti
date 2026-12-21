@@ -12,6 +12,7 @@
 	                                         * faults; bit 3: streams are numbered with 16 bits */
 #define SMMU_IDR0               0x020           /* [7:0] stream match registers */
 #define SMMU_IDR1               0x024           /* bit 31: 64K pages, [30:28] log2(pages)-1, [7:0] translation contexts */
+#define SMMU_IDR2               0x028           /* [2:0] OAS (output address size) */
 #define SMMU_SGFSR              0x048           /* what the SMMU as a whole has refused ... */
 #define SMMU_SGFSYNR1           0x054           /* ... and of which stream */
 #define SMMU_SMR(n)             (0x800 + 4 * (n))       /* bit 31 valid, [30:16] mask, [14:0] stream */
@@ -25,6 +26,7 @@
 
 /* a context bank, at its own page */
 #define SMMU_CB_SCTLR           0x00            /* bit 0: translation on */
+#define SMMU_CB_ACTLR           0x04            /* QSMMU-v500 implementation-defined auxiliary control */
 #define SMMU_CB_TCR2            0x10
 #define SMMU_CB_TTBR0           0x20
 #define SMMU_CB_TTBR1           0x28
@@ -39,8 +41,10 @@
 #define SMMU_CB_TLBSTATUS       0x7f4
 
 /* what the drivers write into a context bank */
+#define SMMU_ACTLR_QSMMU500_GPU 0x32b           /* QSMMU-v500 GPU CB ACTLR (SM8850 phone.dts qcom,actlr) */
 #define SMMU_TCR_39_BITS        (25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23)        /* one table of 4K pages, cached walks */
 #define SMMU_TCR2               (1u | 1u << 4 | 7u << 15)       /* 36 bits of physical address, 16 of context tag */
+#define SMMU_TCR2_PA(oas)       (((oas) & 7u) | (1u << 4) | (7u << 15)) /* OAS from IDR2[2:0], 16-bit ASID, SEP=7 */
 #define SMMU_MAIR0              0xf404ff44      /* Linux's: 0 uncached, 1 cached, 2 device */
 #define SMMU_FSR_ALL            0xc00001fe      /* every kind of fault, and "several" */
 

@@ -654,7 +654,7 @@ class Check(Sandbox):
             ('', '', None),
             ('speed-levels = <64 144>;', 'speed-levels = <64>;', 'one supply level for each of speeds-khz'),
             ('speeds-khz = <285000 490000>;', 'speeds-khz = <490000 285000>;', 'from the slowest up'),
-            ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 5 speeds'),
+            ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 15 speeds'),
             ('default-speed = <2>;', 'default-speed = <3>;', 'which of speeds-khz, 1 to 2'),
             ('default-speed = <2>;', 'default-speed = <0>;', 'which of speeds-khz, 1 to 2'),
             ('chip-id = <0x06060010>;', 'chip-id = <0>;', 'chip-id must not be 0'),
@@ -674,6 +674,47 @@ class Check(Sandbox):
                 else:
                     self.assertIn(reason, said)
                     self.assertIn('devices/phone/board.dts', said)
+        # gpu-a660 rejects > 15 speeds (A660 HFI_PERF_TABLE has 16 entries: OFF + 15 speeds)
+        sixteen_khz = ' '.join(str(100000 + i * 20000) for i in range(16))
+        sixteen_lvl = ' '.join(str(64 + i * 8) for i in range(16))
+        path.write_text(with_gpu.replace('speeds-khz = <285000 490000>;', f'speeds-khz = <{sixteen_khz}>;')
+                        .replace('speed-levels = <64 144>;', f'speed-levels = <{sixteen_lvl}>;'))
+        self.assertIn('one to 15 speeds', self.problems())
+        # gpu-a660 requires nonzero pdc
+        path.write_text(with_gpu)
+        self.soc('pdc = <0xb290000>;', 'pdc = <0>;')
+        self.assertIn('feature "gpu-a660" needs a nonzero pdc', self.problems())
+        # gpu-gen8 accepts pdc = <0>, 18 speeds, optional A660-only fields, and validates zap carveout
+        gen8_gpu = '''/ {
+	gpu {
+		model = "Adreno 840v2";
+		chip-id = <0x44050a01>;
+		firmware = "fw";
+		gmem-kb = <18432>;
+		hang-cycles = <0x00cfffff>;
+		speed-fuse = <0x142>;
+		cpr-fuse = <0x9dc>;
+		highest-bank-bit = <16>;
+		zap-memory = <0x9959a000>;
+		zap-size = <0x2000>;
+		zap-must-authenticate;
+		speeds-khz = <160000 191000 222000 282000 342000 382000 422000 461000 500000 578000 646000 726000 826000 902000 1000000 1050000 1100000 1200000>;
+		speed-levels = <0x32 0x33 0x34 0x36 0x38 0x3c 0x40 0x4c 0x50 0x80 0x90 0xc0 0xe0 0x100 0x180 0x1a0 0x1b0 0x1c0>;
+		default-speed = <3>;
+	};
+};
+'''
+        path.write_text(plain.replace('"cpufreq-epss"', '"cpufreq-epss", "gpu-gen8"') + gen8_gpu)
+        self.assertEqual(self.problems(), '')
+        # missing or unaligned zap-memory / zap-size rejected for gpu-gen8
+        path.write_text(plain.replace('"cpufreq-epss"', '"cpufreq-epss", "gpu-gen8"') + gen8_gpu.replace('zap-memory = <0x9959a000>;\n', ''))
+        self.assertIn('feature "gpu-gen8" needs zap-memory', self.problems())
+        path.write_text(plain.replace('"cpufreq-epss"', '"cpufreq-epss", "gpu-gen8"') + gen8_gpu.replace('zap-memory = <0x9959a000>;', 'zap-memory = <0x9959a001>;'))
+        self.assertIn('zap-memory and zap-size go together', self.problems())
+        # mutual exclusion of gpu-a660 and gpu-gen8
+        self.soc('pdc = <0>;', 'pdc = <0xb290000>;')
+        path.write_text(plain.replace('"cpufreq-epss"', '"gpu-a660", "gpu-gen8"') + gen8_gpu)
+        self.assertIn('drivers of different GPU generations', self.problems())
         # described but not listed: the data may be there before the driver is turned on
         path.write_text(plain + GPU)
         self.assertEqual(self.problems(), '')
@@ -855,7 +896,8 @@ class Generate(Sandbox):
         for expected in ('HAKIOS_HAS_CPUFREQ_EPSS | HAKIOS_HAS_GPU_A660,', '.model = "Adreno 642", .firmware = "fw-phone",',
                          '.alt_model = "Adreno 643", .alt_bins = { 0xac, 0xac },',       # (not bin 0 in the empty place)
                          '.chip_id = 0x06060010, .gmem_bytes = 1536 * 1024,', '.uche_cmdq_config = 0x0,',
-                         '.gcc_debug_gpucc = 0x13c, .zap_must_authenticate = 1,', '.speed_count = 2, .default_speed = 2,',
+                         '.speed_fuse = 0x1e1, .gaming_fuse = 0x1ed, .cpr_fuse = 0x0, .highest_bank_bit = 14,',
+                         '.gcc_debug_gpucc = 0x13c, .zap_memory = 0x00000000, .zap_size = 0x0, .zap_must_authenticate = 1,', '.speed_count = 2, .default_speed = 2,',
                          '.speeds_khz = { 285000, 490000 },', '.speed_levels = { 64, 144 },',
                          '.gpu = 0x03d00000, .gmu = 0x03d6a000, .gpucc = 0x03d90000,',
                          '.pdc = 0x0b290000, .qfprom = 0x00780000, .tsens = 0x00000000,'):
