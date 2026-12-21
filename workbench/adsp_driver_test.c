@@ -194,8 +194,8 @@ shared_memory(void)
 	smem_partition_at(OURS_WITH_ADSP, 0x40000, SMEM_US, SMEM_ADSP);
 }
 
-/* GLINK's descriptor and two queues of 4K, found by the driver as step 8 finds them */
-#define QUEUE_BYTES     0x1000u
+/* GLINK's descriptor and two queues of 16K, found by the driver as step 8 finds them */
+#define QUEUE_BYTES     0x4000u
 static uint32_t descriptor_at, ours_at, theirs_at, ours_read;
 
 static uint32_t
@@ -270,6 +270,9 @@ pump(void)
 /* our messages the DSP has not read yet, read now: how many of each command, and the last of each */
 static struct glink_message last_of[16];
 
+static uint8_t last_data[sizeof(struct gpr_header) + GPR_MAX_PAYLOAD + 64];
+static uint32_t last_data_len;
+
 static void
 dsp_reads(unsigned counts[16])
 {
@@ -285,6 +288,10 @@ dsp_reads(unsigned counts[16])
 		glink_queue_peek(smem_bytes + ours_at, QUEUE_BYTES, ours_read, 0, &message, sizeof(message));
 		if (message.command == GLINK_DATA) {
 			glink_queue_peek(smem_bytes + ours_at, QUEUE_BYTES, ours_read, 8, words, sizeof(words));
+			last_data_len = words[0] < sizeof(last_data) ? words[0] : (uint32_t)sizeof(last_data);
+			if (last_data_len != 0) {
+				glink_queue_peek(smem_bytes + ours_at, QUEUE_BYTES, ours_read, 16, last_data, last_data_len);
+			}
 		}
 		counts[message.command & 15]++;
 		last_of[message.command & 15] = message;
@@ -573,6 +580,337 @@ intent_told_again(void)
 	CHECK(sending.error == ENOBUFS, "and not sent when the DSP refuses it: %d", sending.error);
 }
 
+/*
+ * AudioReach GPR on "adsp_apps": step 11 with adsp_no_apr polls APM_CMD_GET_SPF_STATE with the
+ * exact 24-byte GPR header (dest_domain 2 = ADSP, src_domain 3 = APPS, src_port 3, dest_port 1),
+ * receives APM_CMD_RSP_GET_SPF_STATE (status 1), marks GPR ready, routes unsolicited events to
+ * hakios_adsp_gpr_events(), and handles >256-byte heap-allocated GPR payloads cleanly.
+ */
+static volatile uint32_t gpr_event_count, gpr_event_opcode, gpr_event_token, gpr_event_word0;
+static volatile bool gpr_event_try_sync, gpr_event_sync_rejected;
+
+static bool
+test_gpr_event(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t token, const uint32_t *payload, uint32_t length)
+{
+	if (gpr_event_try_sync) {
+		gpr_event_try_sync = false;
+		/* Synchronous GPR call from the link thread must be refused immediately without deadlocking. */
+		gpr_event_sync_rejected = !hakios_adsp_gpr(GPR_PORT_APM_CLIENT, APM_MODULE_INSTANCE_ID, 0x77,
+		    APM_CMD_GET_SPF_STATE, NULL, 0, 200, NULL);
+	}
+	if (src_port == 0x4001 && dest_port == 0x2001 && opcode == 0x02001004u && length >= 4) {
+		gpr_event_opcode = opcode;
+		gpr_event_token = token;
+		gpr_event_word0 = payload[0];
+		__atomic_add_fetch(&gpr_event_count, 1, __ATOMIC_RELEASE);
+		return true;
+	}
+	return false;
+}
+
+static void *
+gpr_step11_thread(void *parameter)
+{
+	bool *ok = parameter;
+
+	*ok = step_apr();
+	return NULL;
+}
+
+struct gpr_call_req {
+	uint32_t src_port, dest_port, token, opcode, wait_ms;
+	bool ok;
+	struct hakios_gpr_answer ans;
+};
+
+static void *
+gpr_sync_caller(void *parameter)
+{
+	struct gpr_call_req *r = parameter;
+
+	r->ok = hakios_adsp_gpr(r->src_port, r->dest_port, r->token, r->opcode, NULL, 0, r->wait_ms, &r->ans);
+	return NULL;
+}
+
+static void
+gpr_spf_and_events(void)
+{
+	uint32_t intents[4] = { 0x400, 1, 0x1400, 2 };
+	unsigned counts[16] = { 0 };
+	struct gpr_header req = { 0 };
+	struct apm_cmd_header apm_hdr = { 0 };
+	struct {
+		struct gpr_header hdr;
+		uint32_t state;
+	} rsp;
+	struct {
+		struct gpr_header hdr;
+		uint32_t status;
+	} evt;
+	uint8_t big_payload[GPR_MAX_PAYLOAD + 1];
+	bool step_ok = false;
+	thread_t lthread;
+	pthread_t asker;
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	gpr_reset_state();
+	adsp_no_apr = true;
+	step = 11;
+	channel_opened(CHANNEL_GPR, 6);
+	CHECK(glink.channel[CHANNEL_GPR].our_intent_count == 32, "32 GPR intents offered: %u",
+	    glink.channel[CHANNEL_GPR].our_intent_count);
+	dsp_says(GLINK_INTENT, 6, 2, intents, sizeof(intents));
+	pump();
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &lthread) == KERN_SUCCESS, "link thread");
+	thread_deallocate(lthread);
+
+	CHECK(pthread_create(&asker, NULL, gpr_step11_thread, &step_ok) == 0, "step11 thread");
+	for (unsigned waited = 0; counts[GLINK_DATA] == 0 && waited < 2000; waited += 5) {
+		usleep(5000);
+		dsp_reads(counts);
+	}
+	CHECK(counts[GLINK_DATA] == 1 && last_data_len == sizeof(struct gpr_header) + sizeof(struct apm_cmd_header),
+	    "sent 40-byte AudioReach APM_CMD_GET_SPF_STATE (%u)", last_data_len);
+	memcpy(&req, last_data, sizeof(req));
+	memcpy(&apm_hdr, last_data + sizeof(req), sizeof(apm_hdr));
+	CHECK(req.field == GPR_HDR_FIELD(40u), "GPR header field %#x", req.field);
+	CHECK(req.dest_domain == GPR_DOMAIN_ADSP && req.src_domain == GPR_DOMAIN_APPS, "domains %u/%u",
+	    req.dest_domain, req.src_domain);
+	CHECK(req.src_port == GPR_PORT_APM_CLIENT && req.dest_port == APM_MODULE_INSTANCE_ID && req.opcode == APM_CMD_GET_SPF_STATE,
+	    "ports/opcode %#x/%#x/%#x", req.src_port, req.dest_port, req.opcode);
+	CHECK(apm_hdr.payload_address_lsw == 0 && apm_hdr.payload_address_msw == 0 &&
+	    apm_hdr.mem_map_handle == 0 && apm_hdr.payload_size == 0, "zeroed 16-byte apm_cmd_header");
+	dsp_says(GLINK_DONE_REUSE, 6, last_of[GLINK_DATA].param2, NULL, 0);
+
+	memset(&rsp, 0, sizeof(rsp));
+	rsp.hdr.field = GPR_HDR_FIELD(sizeof(rsp));
+	rsp.hdr.dest_domain = GPR_DOMAIN_APPS;
+	rsp.hdr.src_domain = GPR_DOMAIN_ADSP;
+	rsp.hdr.src_port = APM_MODULE_INSTANCE_ID;
+	rsp.hdr.dest_port = GPR_PORT_APM_CLIENT;
+	rsp.hdr.token = req.token;
+	rsp.hdr.opcode = APM_CMD_RSP_GET_SPF_STATE;
+	rsp.state = 1;
+	dsp_sends(6, 1, &rsp, sizeof(rsp));
+	pthread_join(asker, NULL);
+	CHECK(step_ok && audio_up && hakios_adsp_gpr_ready(), "SPF ready via GPR");
+
+	/* Async GPR event dispatch + link-thread synchronous call rejection */
+	gpr_event_count = 0;
+	gpr_event_try_sync = true;
+	gpr_event_sync_rejected = false;
+	hakios_adsp_gpr_events(test_gpr_event);
+	memset(&evt, 0, sizeof(evt));
+	evt.hdr.field = GPR_HDR_FIELD(sizeof(evt));
+	evt.hdr.dest_domain = GPR_DOMAIN_APPS;
+	evt.hdr.src_domain = GPR_DOMAIN_ADSP;
+	evt.hdr.src_port = 0x4001;
+	evt.hdr.dest_port = 0x2001;
+	evt.hdr.token = 0x80000003u;
+	evt.hdr.opcode = 0x02001004u;
+	evt.status = 0x55aa;
+	dsp_sends(6, 2, &evt, sizeof(evt));
+	WAIT_FOR(__atomic_load_n(&gpr_event_count, __ATOMIC_ACQUIRE) == 1, 1000);
+	CHECK(gpr_event_count == 1 && gpr_event_token == 0x80000003u && gpr_event_word0 == 0x55aa, "GPR async event");
+	CHECK(gpr_event_sync_rejected, "sync GPR call from link thread refused");
+	hakios_adsp_gpr_events(NULL);
+
+	/* Payload boundary checks: 4096 accepted, 4097 rejected */
+	memset(big_payload, 0xa5, sizeof(big_payload));
+	CHECK(!hakios_adsp_gpr(GPR_PORT_APM_CLIENT, APM_MODULE_INSTANCE_ID, 0x41, 0x01001000u, big_payload,
+	    GPR_MAX_PAYLOAD + 1, 0, NULL), "4097-byte GPR payload rejected");
+	CHECK(hakios_adsp_gpr(GPR_PORT_APM_CLIENT, APM_MODULE_INSTANCE_ID, 0x42, 0x01001000u, big_payload,
+	    GPR_MAX_PAYLOAD, 0, NULL), "4096-byte GPR payload sent");
+	dsp_reads(counts);
+	CHECK(counts[GLINK_DATA] == 1 && last_data_len == sizeof(struct gpr_header) + GPR_MAX_PAYLOAD, "4096-byte GPR length %u",
+	    last_data_len);
+	memcpy(&req, last_data, sizeof(req));
+	CHECK(GPR_HDR_PKT_SIZE(req.field) == sizeof(struct gpr_header) + GPR_MAX_PAYLOAD &&
+	    last_data[sizeof(req) + GPR_MAX_PAYLOAD - 1] == 0xa5, "large GPR header & payload");
+	CHECK(GPR_HDR_PKT_SIZE(GPR_HDR_FIELD(0x123456u)) == 0x123456u, "24-bit pkt_size macro");
+
+	/* Oversized (>256 byte) response reports wire length and capped copied length separately */
+	{
+		struct gpr_call_req call = { .src_port = 0x2002, .dest_port = 0x4002, .token = 0x55, .opcode = 0x01001007u, .wait_ms = 500 };
+		uint8_t big_rsp[sizeof(struct gpr_header) + 300];
+		struct gpr_header *rh = (struct gpr_header *)big_rsp;
+
+		dsp_says(GLINK_DONE_REUSE, 6, last_of[GLINK_DATA].param2, NULL, 0);
+		counts[GLINK_DATA] = 0;
+		CHECK(pthread_create(&asker, NULL, gpr_sync_caller, &call) == 0, "oversized rsp caller");
+		for (unsigned waited = 0; counts[GLINK_DATA] == 0 && waited < 1000; waited += 5) {
+			usleep(5000);
+			dsp_reads(counts);
+		}
+		CHECK(counts[GLINK_DATA] == 1, "oversized rsp cmd sent");
+		memset(big_rsp, 0x33, sizeof(big_rsp));
+		memset(rh, 0, sizeof(*rh));
+		rh->field = GPR_HDR_FIELD(sizeof(big_rsp));
+		rh->dest_domain = GPR_DOMAIN_APPS;
+		rh->src_domain = GPR_DOMAIN_ADSP;
+		rh->src_port = 0x4002;
+		rh->dest_port = 0x2002;
+		rh->token = 0x55;
+		rh->opcode = 0x02001000u;
+		dsp_sends(6, 3, big_rsp, sizeof(big_rsp));
+		pthread_join(asker, NULL);
+		CHECK(call.ok && call.ans.length == 300 && call.ans.copied == HAKIOS_GPR_ANSWER_BYTES &&
+		    call.ans.words[0] == 0x33333333u && call.ans.words[63] == 0x33333333u,
+		    "oversized rsp wire=%u copied=%u", call.ans.length, call.ans.copied);
+	}
+
+	link_stop();
+	CHECK(!hakios_adsp_gpr_ready() && !link_runs, "GPR down after link_stop");
+}
+
+/*
+ * Malformed packets (truncated pkt_size > received length, bad version), mismatched endpoints,
+ * and late responses arriving after a request timed out must never satisfy or corrupt the next
+ * synchronous GPR request.
+ */
+static void
+gpr_malformed_and_races(void)
+{
+	uint32_t intents[4] = { 0x400, 1, 0x800, 2 };
+	unsigned counts[16] = { 0 };
+	struct gpr_call_req call_a = { .src_port = 0x2010, .dest_port = 0x4010, .token = 0x101, .opcode = 0x01001021u, .wait_ms = 40 };
+	struct gpr_call_req call_b = { .src_port = 0x2010, .dest_port = 0x4010, .token = 0x102, .opcode = 0x01001021u, .wait_ms = 500 };
+	struct {
+		struct gpr_header hdr;
+		uint32_t word;
+	} pkt;
+	thread_t lthread;
+	pthread_t t;
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	gpr_reset_state();
+	adsp_no_apr = true;
+	channel_opened(CHANNEL_GPR, 6);
+	dsp_says(GLINK_INTENT, 6, 2, intents, sizeof(intents));
+	pump();
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &lthread) == KERN_SUCCESS, "link thread");
+	thread_deallocate(lthread);
+
+	/* 1. Request A times out */
+	CHECK(pthread_create(&t, NULL, gpr_sync_caller, &call_a) == 0, "call A");
+	for (unsigned waited = 0; counts[GLINK_DATA] == 0 && waited < 1000; waited += 5) {
+		usleep(5000);
+		dsp_reads(counts);
+	}
+	dsp_says(GLINK_DONE_REUSE, 6, last_of[GLINK_DATA].param2, NULL, 0);
+	pthread_join(t, NULL);
+	CHECK(!call_a.ok, "request A timed out");
+
+	/* 2. Start Request B, then send: (a) truncated pkt_size > len, (b) wrong src_port with B's token,
+	 *    (c) late response for A, and finally (d) genuine response for B. Only (d) may satisfy B. */
+	counts[GLINK_DATA] = 0;
+	CHECK(pthread_create(&t, NULL, gpr_sync_caller, &call_b) == 0, "call B");
+	for (unsigned waited = 0; counts[GLINK_DATA] == 0 && waited < 1000; waited += 5) {
+		usleep(5000);
+		dsp_reads(counts);
+	}
+	dsp_says(GLINK_DONE_REUSE, 6, last_of[GLINK_DATA].param2, NULL, 0);
+
+	/* (a) Truncated packet claiming 64 bytes when only 28 arrive */
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.hdr.field = GPR_HDR_FIELD(64u);
+	pkt.hdr.dest_domain = GPR_DOMAIN_APPS;
+	pkt.hdr.src_domain = GPR_DOMAIN_ADSP;
+	pkt.hdr.src_port = 0x4010;
+	pkt.hdr.dest_port = 0x2010;
+	pkt.hdr.token = 0x102;
+	pkt.hdr.opcode = APM_CMD_RSP_GET_SPF_STATE;
+	pkt.word = 0xbad1;
+	dsp_sends(6, 1, &pkt, sizeof(pkt));
+
+	/* (b) Wrong source port carrying B's token */
+	pkt.hdr.field = GPR_HDR_FIELD(sizeof(pkt));
+	pkt.hdr.src_port = 0x9999;
+	pkt.word = 0xbad2;
+	dsp_sends(6, 2, &pkt, sizeof(pkt));
+
+	/* (c) Late response for timed-out request A */
+	pkt.hdr.src_port = 0x4010;
+	pkt.hdr.token = 0x101;
+	pkt.word = 0xbad3;
+	dsp_sends(6, 3, &pkt, sizeof(pkt));
+
+	/* (d) Real response for B */
+	pkt.hdr.token = 0x102;
+	pkt.word = 0x600d;
+	dsp_sends(6, 4, &pkt, sizeof(pkt));
+
+	pthread_join(t, NULL);
+	CHECK(call_b.ok && call_b.ans.token == 0x102 && call_b.ans.words[0] == 0x600d,
+	    "only genuine response matched B (ok=%d tok=%#x word=%#x)", call_b.ok, call_b.ans.token, call_b.ans.words[0]);
+
+	link_stop();
+}
+
+/*
+ * Closing and reopening "adsp_apps" must invalidate GPR readiness immediately, abort any
+ * in-flight synchronous caller, and keep hakios_adsp_gpr_ready() false on the new opening
+ * until SPF confirms readiness again.
+ */
+static void
+gpr_close_reopen_invalidates(void)
+{
+	uint32_t intents[4] = { 0x400, 1, 0x800, 2 };
+	unsigned counts[16] = { 0 };
+	struct gpr_call_req call = { .src_port = 0x2020, .dest_port = 0x4020, .token = 0x201, .opcode = 0x01001021u, .wait_ms = 2000 };
+	thread_t lthread;
+	pthread_t t;
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	gpr_reset_state();
+	adsp_no_apr = true;
+	channel_opened(CHANNEL_GPR, 6);
+	dsp_says(GLINK_INTENT, 6, 2, intents, sizeof(intents));
+	pump();
+	/* Mark ready on opening 1 */
+	lck_mtx_lock(&gpr_wait_lock);
+	gpr_up = true;
+	gpr_ready_opening = glink.channel[CHANNEL_GPR].openings;
+	lck_mtx_unlock(&gpr_wait_lock);
+	CHECK(hakios_adsp_gpr_ready(), "GPR ready on opening 1");
+
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &lthread) == KERN_SUCCESS, "link thread");
+	thread_deallocate(lthread);
+
+	CHECK(pthread_create(&t, NULL, gpr_sync_caller, &call) == 0, "in-flight caller");
+	for (unsigned waited = 0; counts[GLINK_DATA] == 0 && waited < 1000; waited += 5) {
+		usleep(5000);
+		dsp_reads(counts);
+	}
+	/* DSP closes adsp_apps while caller is waiting */
+	dsp_says(GLINK_CLOSE, 6, 0, NULL, 0);
+	pthread_join(t, NULL);
+	CHECK(!call.ok, "in-flight GPR request aborted on channel close");
+	CHECK(!hakios_adsp_gpr_ready(), "GPR not ready after close");
+
+	/* DSP reopens adsp_apps (opening 2): must remain NOT ready until fresh SPF confirmation */
+	dsp_says(GLINK_OPEN, 7, 10, "adsp_apps", 10);
+	WAIT_FOR(glink.channel[CHANNEL_GPR].asked, 1000);
+	dsp_says(GLINK_OPEN_ACK, glink.channel[CHANNEL_GPR].ours, 0, NULL, 0);
+	WAIT_FOR(glink_channel_alive(&glink.channel[CHANNEL_GPR]), 1000);
+	CHECK(glink.channel[CHANNEL_GPR].openings == 2, "second opening %u", glink.channel[CHANNEL_GPR].openings);
+	CHECK(!hakios_adsp_gpr_ready(), "reopened channel stays unready until SPF confirmed");
+
+	link_stop();
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -582,6 +920,9 @@ static const struct {
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "qrtr_hello_again", qrtr_hello_again },
+	{ "gpr_spf_and_events", gpr_spf_and_events },
+	{ "gpr_malformed_and_races", gpr_malformed_and_races },
+	{ "gpr_close_reopen_invalidates", gpr_close_reopen_invalidates },
 };
 
 int

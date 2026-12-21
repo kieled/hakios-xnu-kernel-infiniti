@@ -373,7 +373,8 @@ struct hakios_board {
 		uint32_t dtb_memory_size;
 		uint32_t dtb_pas_id;            /* TrustZone PAS id for adsp_dtb.mdt (e.g. 0x24); 0: none */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
-		uint8_t no_apr;                 /* 1: audio uses GPR/AudioReach instead of APR; skip step 11 */
+		uint8_t no_apr;                 /* 1: audio uses GPR/AudioReach ("adsp_apps") instead of APR */
+		uint8_t no_pmic_glink;          /* 1: PMIC GLINK does not live on ADSP (e.g. runs on SOCCP); skip battmgr wait */
 	} adsp;
 
 	/* the microphones' codec (board: mic { }) */

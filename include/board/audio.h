@@ -136,6 +136,32 @@ void hakios_adsp_apr_events(hakios_apr_events_t handler);
 const uint8_t *hakios_adsp_fw_file(const char *name, uint64_t *size);        /* /fw/name, read whole; give back with: */
 void hakios_adsp_fw_free(const uint8_t *data, uint64_t size);
 
+/*
+ * AudioReach GPR (Generic Packet Router) over the audio DSP's "adsp_apps" GLINK channel (SM8450+):
+ * 24-byte header addressing ADSP module instance ports (APM = 1, PRM, graph modules) from APPS host
+ * ports. hakios_adsp_gpr() sends one GPR packet (up to 4096 bytes of payload) and, when wait_ms > 0,
+ * waits for a matching response (reversed ports, ADSP->APPS domains, matching token, same channel
+ * opening). words[] retains up to HAKIOS_GPR_ANSWER_BYTES (256) bytes: copied <= length.
+ * Unmatched packets go to the GPR events handler (running on the link thread; callbacks must not
+ * issue synchronous wait_ms > 0 GPR calls, which return false to avoid self-deadlock).
+ */
+#define HAKIOS_GPR_ANSWER_BYTES         256u
+
+struct hakios_gpr_answer {
+	uint32_t src_port, dest_port;
+	uint32_t opcode, token;
+	uint32_t length;                /* full payload length on the wire, in bytes */
+	uint32_t copied;                /* payload bytes copied into words[] (<= HAKIOS_GPR_ANSWER_BYTES) */
+	uint32_t words[64];
+};
+typedef bool (*hakios_gpr_events_t)(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t token,
+    const uint32_t *payload, uint32_t length);
+
+bool hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload,
+    uint32_t length, uint32_t wait_ms, struct hakios_gpr_answer *answer);
+void hakios_adsp_gpr_events(hakios_gpr_events_t handler);
+bool hakios_adsp_gpr_ready(void);
+
 void hakios_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */
 void hakios_sound_dsp_down(void);      /* before the DSP is shut down at the run's end: everything of the sound's stopped */
 void hakios_sound_quiesce(void);       /* on a panic's way out: the amplifiers off, without sleeping */

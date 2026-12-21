@@ -170,7 +170,7 @@ BOARD_SCHEMA = {
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'dtb_memory': (int, False), 'dtb_memory_size': (int, False), 'dtb_pas_id': (int, False),
-             'no_apr': (bool, False), 'charge_counter_divisor': (int, False)},
+             'no_apr': (bool, False), 'no_pmic_glink': (bool, False), 'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -656,41 +656,58 @@ def load_soc(path, problems):
             problems.add(f'{shown(path)} [camera]', 'the clocks\' places are registers\' offsets in their clock controller: '
                          'multiples of 4, below 0x100000')
     platform = data.get('platform')
-    if isinstance(platform, dict) and 'core_mpidr' in platform and isinstance(platform.get('core_mpidr'), list):
-        mpidrs = platform['core_mpidr']
-        cores = platform.get('cores')
-        if isinstance(cores, int) and len(mpidrs) != cores:
-            problems.add(f'{shown(path)} [platform]', f'core_mpidr has {len(mpidrs)} entries, platform has {cores} cores')
-        elif any(v > 0xffffff for v in mpidrs) or len(set(mpidrs)) != len(mpidrs):
-            problems.add(f'{shown(path)} [platform]', 'core_mpidr are distinct 24-bit MPIDR values (0 to 0xffffff)')
+    if isinstance(platform, dict):
+        if 'core_mpidr' in platform and isinstance(platform.get('core_mpidr'), list):
+            mpidrs = platform['core_mpidr']
+            cores = platform.get('cores')
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in mpidrs):
+                if isinstance(cores, int) and not isinstance(cores, bool) and len(mpidrs) != cores:
+                    problems.add(f'{shown(path)} [platform]', f'core_mpidr has {len(mpidrs)} entries, platform has {cores} cores')
+                elif any(not 0 <= v <= 0xffffff for v in mpidrs) or len(set(mpidrs)) != len(mpidrs):
+                    problems.add(f'{shown(path)} [platform]', 'core_mpidr are distinct 24-bit MPIDR values (0 to 0xffffff)')
+        elif 'core_shift' in platform and isinstance(platform.get('core_shift'), int) and not isinstance(platform.get('core_shift'), bool):
+            shift = platform['core_shift']
+            if shift not in (0, 8, 16, 24):
+                problems.add(f'{shown(path)} [platform]', 'core_shift without core_mpidr is an MPIDR affinity bit shift (0, 8, 16 or 24)')
     spmi = data.get('spmi')
-    if isinstance(spmi, dict) and 'cnfg_bus1' in spmi:
-        if not spmi.get('channel_map'):
-            problems.add(f'{shown(path)} [spmi]', 'cnfg_bus1 goes with channel_map (a version 8 arbiter)')
-        elif spmi['cnfg_bus1'] == 0 or spmi['cnfg_bus1'] & 0xfff:
-            problems.add(f'{shown(path)} [spmi]', 'cnfg_bus1 is a nonzero page address')
+    if isinstance(spmi, dict):
+        if 'cnfg_bus1' in spmi:
+            if not spmi.get('channel_map'):
+                problems.add(f'{shown(path)} [spmi]', 'cnfg_bus1 goes with channel_map (a version 8 arbiter)')
+            elif isinstance(spmi['cnfg_bus1'], int) and not isinstance(spmi['cnfg_bus1'], bool) and (spmi['cnfg_bus1'] == 0 or spmi['cnfg_bus1'] & 0xfff):
+                problems.add(f'{shown(path)} [spmi]', 'cnfg_bus1 is a nonzero page address')
+        if spmi.get('channel_map') and isinstance(spmi.get('ee'), int) and not isinstance(spmi.get('ee'), bool) and spmi['ee'] != 0:
+            problems.add(f'{shown(path)} [spmi]', 'a version 8 arbiter (channel_map) requires ee = 0')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
+        def _valid_stream(val):
+            return isinstance(val, list) and len(val) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in val)
+
         for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'fastrpc_stream', 'fastrpc_stream_alt'):
-            if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
-                problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
-                             'two numbers of 15 bits')
-        if 'fastrpc_stream' in smmu and len(smmu['fastrpc_stream']) == 2 and smmu['fastrpc_stream'][0] == 0:
+            if key in smmu:
+                val = smmu[key]
+                if isinstance(val, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in val) and \
+                        (len(val) != 2 or any(not 0 <= v <= 0x7fff for v in val)):
+                    problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
+                                 'two numbers of 15 bits')
+        if 'fastrpc_stream' in smmu and _valid_stream(smmu['fastrpc_stream']) and smmu['fastrpc_stream'][0] == 0:
             problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream ID must not be 0')
         if 'fastrpc_stream_alt' in smmu:
             if 'fastrpc_stream' not in smmu:
                 problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream_alt goes with fastrpc_stream')
-            elif len(smmu['fastrpc_stream_alt']) == 2:
+            elif _valid_stream(smmu['fastrpc_stream_alt']):
                 if smmu['fastrpc_stream_alt'][0] == 0:
                     problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream_alt ID must not be 0')
-                elif len(smmu['fastrpc_stream']) == 2:
+                elif _valid_stream(smmu['fastrpc_stream']):
                     s0, m0 = smmu['fastrpc_stream']
                     s1, m1 = smmu['fastrpc_stream_alt']
                     if ((s0 ^ s1) & ~(m0 | m1)) == 0:
                         problems.add(f'{shown(path)} [smmu]', 'fastrpc_stream and fastrpc_stream_alt must not overlap')
-        if 'fastrpc_sid' in smmu and not 1 <= smmu['fastrpc_sid'] <= 255:
+        if 'fastrpc_sid' in smmu and isinstance(smmu['fastrpc_sid'], int) and not isinstance(smmu['fastrpc_sid'], bool) and \
+                not 1 <= smmu['fastrpc_sid'] <= 255:
             problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid is 1 to 255')
-        if 'fastrpc_sid_pos' in smmu and not 32 <= smmu['fastrpc_sid_pos'] <= 56:
+        if 'fastrpc_sid_pos' in smmu and isinstance(smmu['fastrpc_sid_pos'], int) and not isinstance(smmu['fastrpc_sid_pos'], bool) and \
+                not 32 <= smmu['fastrpc_sid_pos'] <= 56:
             problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid_pos is a bit shift, 32 to 56')
     return data
 
@@ -1307,9 +1324,10 @@ def table_text(socs, boards):
             dtb = (f', .dtb_memory = {adsp["dtb_memory"]:#010x}, .dtb_memory_size = {adsp["dtb_memory_size"]:#010x}, '
                    f'.dtb_pas_id = {adsp["dtb_pas_id"]:#x}') if 'dtb_pas_id' in adsp else ''
             no_apr = ', .no_apr = 1' if adsp.get('no_apr') else ''
+            no_pmic_glink = ', .no_pmic_glink = 1' if adsp.get('no_pmic_glink') else ''
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
                        f'.memory_size = {adsp["memory_size"]:#010x}{dtb}, '
-                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}{no_apr} }},')
+                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}{no_apr}{no_pmic_glink} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

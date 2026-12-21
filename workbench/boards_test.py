@@ -577,11 +577,20 @@ class Check(Sandbox):
         self.assertIn('core-mpidr has 2 entries, platform has 8 cores', self.problems())
         self.soc('core-mpidr = <0x0 0x100>;', 'core-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10000>;')
         self.assertIn('distinct 24-bit MPIDR values', self.problems())
-        self.soc('core-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10000>;\n\t\t', '')
-        # FastRPC stream validation
+        self.soc('core-mpidr = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10000>;', 'core-mpidr = "a", "b", "c", "d", "e", "f", "g", "h";')
+        self.assertIn('core-mpidr', self.problems())
+        self.soc('core-mpidr = "a", "b", "c", "d", "e", "f", "g", "h";\n\t\t', '')
+        # core-shift without core-mpidr must be a valid MPIDR affinity shift
+        self.soc('core-shift = <8>;', 'core-shift = <64>;')
+        self.assertIn('MPIDR affinity bit shift', self.problems())
+        self.soc('core-shift = <64>;', 'core-shift = <8>;')
+        # FastRPC stream validation (and malformed types do not crash checker)
         self.soc('\tthermal {', '\tsmmu {\n\t\tapps = <0x15000000>;\n\t\tfastrpc-stream = <0x1005 0x80>;\n'
                  '\t\tfastrpc-stream-alt = <0x1045 0x20>;\n\t\tfastrpc-sid = <5>;\n\t\tfastrpc-sid-pos = <56>;\n\t};\n\tthermal {')
         self.assertEqual(self.problems(), '')
+        self.soc('fastrpc-sid-pos = <56>;', 'fastrpc-sid-pos = "bad";')
+        self.assertIn('fastrpc-sid-pos', self.problems())
+        self.soc('fastrpc-sid-pos = "bad";', 'fastrpc-sid-pos = <56>;')
         self.soc('fastrpc-stream-alt = <0x1045 0x20>;', 'fastrpc-stream-alt = <0x1085 0x20>;')
         self.assertIn('must not overlap', self.problems())
         self.soc('fastrpc-stream-alt = <0x1085 0x20>;', 'fastrpc-stream-alt = <0x1045 0x20>;')
@@ -591,16 +600,31 @@ class Check(Sandbox):
         self.soc('fastrpc-sid-pos = <56>;', 'fastrpc-sid-pos = <16>;')
         self.assertIn('fastrpc-sid-pos is a bit shift, 32 to 56', self.problems())
         self.soc('fastrpc-sid-pos = <16>;', 'fastrpc-sid-pos = <56>;')
-        # SPMI cnfg-bus1 and haptic-hv / haptic mutual exclusion
+        # SPMI cnfg-bus1, v8 ee == 0, malformed type safety, and haptic-hv / haptic mutual exclusion
         self.soc('\tthermal {', '\tspmi {\n\t\tcore = <0xc400000>;\n\t\tcnfg = <0xc42a000>;\n'
                  '\t\tobserver = <0xc4c0000>;\n\t\tchannels = <0xc900000>;\n\t\tcnfg-bus1 = <0xc43b000>;\n\t};\n\tthermal {')
         self.assertIn('cnfg-bus1 goes with channel-map', self.problems())
-        self.soc('cnfg-bus1 = <0xc43b000>;', 'channel-map = <0xc403000>;\n\t\tcnfg-bus1 = <0xc43b001>;')
+        self.soc('cnfg-bus1 = <0xc43b000>;', 'channel-map = <0xc403000>;\n\t\tcnfg-bus1 = "bad";')
+        self.assertIn('cnfg-bus1', self.problems())
+        self.soc('cnfg-bus1 = "bad";', 'cnfg-bus1 = <0xc43b001>;')
         self.assertIn('cnfg-bus1 is a nonzero page address', self.problems())
-        self.soc('cnfg-bus1 = <0xc43b001>;', 'cnfg-bus1 = <0xc43b000>;')
+        self.soc('cnfg-bus1 = <0xc43b001>;', 'cnfg-bus1 = <0xc43b000>;\n\t\tee = <1>;')
+        self.assertIn('requires ee = 0', self.problems())
+        self.soc('\t\tee = <1>;\n', '')
         self.assertEqual(self.problems(), '')
+        # adsp no-pmic-glink emission
         path = self.dir / 'devices/phone/board.dts'
         base_board = path.read_text()
+        path.write_text(base_board.replace('"cpufreq-epss"', '"cpufreq-epss", "adsp"') +
+                        '/ {\n\tadsp {\n\t\tfirmware = "fw-adsp";\n\t\tmemory = <0xa1400000>;\n\t\tmemory-size = <0x5000000>;\n'
+                        '\t\tno-apr;\n\t\tno-pmic-glink;\n\t};\n};\n')
+        self.soc('\tthermal {', '\tipc {\n\t\tsmem = <0x80900000>;\n\t\tsmem-size = <0x200000>;\n'
+                 '\t\tsmem-lock = <0x1f40000>;\n\t\taoss = <0xc3f0000>;\n\t\tipcc = <0x400000>;\n\t};\n'
+                 '\trpmh {\n\t\tcmd-db = <0x80860000>;\n\t\tcmd-db-size = <0x40000>;\n'
+                 '\t\trsc = <0x17a00000>;\n\t\ttcs-offset = <0x1000>;\n\t};\n\tthermal {')
+        self.assertEqual(self.problems(), '')
+        tbl = boards.table_text(*boards.load())
+        self.assertIn('.no_apr = 1, .no_pmic_glink = 1', tbl)
         path.write_text(base_board + '/ {\n\thaptic-hv {\n\t\tcfg-ppid = <0x7f0>;\n\t\tptn-ppid = <0x7f1>;\n'
                         '\t\tspmi-bus = <1>;\n\t\tvmax-mv = <1600>;\n\t\tlra-period-us = <7692>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')

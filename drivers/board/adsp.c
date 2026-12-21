@@ -784,12 +784,17 @@ crypto_bw(bool on)
 		vals[n++] = BCM_VOTE(0, 1);
 	}
 	if (n == 0) {
-		crypto_bw_held = false;
 		return;
 	}
 	need(&rsc);
 	problem = hakios_rpmh_send_shared(rsc.base, hakios_board()->rpmh.tcs_offset, addrs, vals, n, leaving);
-	crypto_bw_held = on && problem == NULL;
+	if (problem == NULL) {
+		crypto_bw_held = on;
+	} else if (on && strcmp(problem, RPMH_SAYS_BUSY) != 0 && strcmp(problem, RPMH_SAYS_NOT_ONE) != 0) {
+		/* The TCS was already triggered and timed out without an ACK: assume the vote may have
+		 * taken effect so teardown/quiesce still attempts to release it. */
+		crypto_bw_held = true;
+	}
 	printf("adsp: %u: RPMh crypto_ddr %s (%u BCMs): %s%s\n", step, on ? "on" : "off", n,
 	    problem == NULL ? "done" : "FAILED: ", problem != NULL ? problem : "");
 }
@@ -869,7 +874,8 @@ step_survey(void)
 #define ADSP_MEMORY_SIZE        adsp_memory_size
 static uint32_t adsp_memory, adsp_memory_size;  /* the board's adsp { } memory and memory_size */
 static uint32_t adsp_dtb_memory, adsp_dtb_memory_size, adsp_dtb_pas_id; /* optional split adsp_dtb.mdt */
-static bool adsp_no_apr;                        /* 1: audio uses GPR/AudioReach instead of APR */
+static bool adsp_no_apr;                        /* 1: audio uses GPR/AudioReach ("adsp_apps") instead of APR */
+static bool adsp_no_pmic_glink;                 /* 1: PMIC GLINK does not live on ADSP; skip battmgr wait */
 static const char *adsp_firmware = "fw";        /* ... and its firmware directory */
 static uint32_t charge_counter_divisor = 1;     /* ... and what its battery manager counts charge in */
 #define PAS_ADSP                1               /* dt: qcom,pas-id */
@@ -1347,12 +1353,15 @@ dtb_pas_shutdown(void)
 
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
-dsp_shutdown(const char *why)
+dsp_shutdown(const char *why, bool *dtb_ok_out)
 {
 	uint64_t answer = ~0ull;
 	int32_t result;
 	bool dtb_ok;
 
+	if (dtb_ok_out != NULL) {
+		*dtb_ok_out = true;
+	}
 	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
 	if (!leaving) {
 		link_stop();
@@ -1367,6 +1376,9 @@ dsp_shutdown(const char *why)
 		return false;
 	}
 	dtb_ok = dtb_pas_shutdown();
+	if (dtb_ok_out != NULL) {
+		*dtb_ok_out = dtb_ok;
+	}
 	crypto_bw(false);
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
 	need_ipcc();
@@ -1389,7 +1401,7 @@ dsp_shutdown(const char *why)
 		rails(0);
 		rails_asked = false;
 	}
-	return dtb_ok;
+	return true;
 }
 
 /* ---- step 4: TrustZone takes the header ------------------------------------------------------------ */
@@ -1452,7 +1464,7 @@ step_header(void)
 	if (dsp_words(&words)) {
 		show_words("the DSP has left words in the shared memory", &words);
 		announce("ask TrustZone to shut down an audio DSP that a kernel before this one may have left running");
-		if (!dsp_shutdown("it may be running")) {
+		if (!dsp_shutdown("it may be running", NULL)) {
 			return false;
 		}
 		if (!stopped_by_its_word && !option("adsp_again")) {
@@ -1950,8 +1962,11 @@ step_start(void)
 struct glink_packet {
 	struct glink_packet *next;
 	uint32_t length;
+	uint32_t opening;               /* channel->openings generation when this packet was received */
 	uint8_t data[];
 };
+
+static void gpr_invalidate(void);
 
 /*
  * The channels we answer when the DSP opens them, each with our number for it and the intents
@@ -1960,7 +1975,7 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNEL_GPR, CHANNELS };
 
 struct glink_channel {
 	const char *name;
@@ -1979,7 +1994,7 @@ struct glink_channel {
 		uint32_t size, fill;
 		uint8_t *data;
 		bool dropping;                  /* a packet too long for it is being let go of, piece by piece, to its end */
-	} our_intents[24];                      /* what the DSP may send into; an intent's number is its place here + 1 */
+	} our_intents[48];                      /* what the DSP may send into; an intent's number is its place here + 1 */
 	uint32_t our_intent_count;
 	struct glink_packet *first, *last;      /* received, in order */
 	uint32_t openings;                      /* how many times it has been open both ways since step 9 took up the link */
@@ -2003,6 +2018,8 @@ static struct {
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
 		/* FastRPC's (board/fastrpc.c): its answers are 16 bytes each, a context and a value */
 		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x40, 16 }, { 0x200, 2 }, { 0, 0 } } },
+		/* AudioReach GPR (SM8450+): audio_gpr DT intents (<0x200 20 0x400 8>) plus 4 KB headroom for APM/SPF replies */
+		[CHANNEL_GPR] = { .name = "adsp_apps", .ours = 5, .intents = { { 0x200, 20 }, { 0x400, 8 }, { 0x1000, 4 } } },
 	},
 };
 
@@ -2354,6 +2371,7 @@ glink_pump(void)
 				if (packet != NULL) {
 					packet->next = NULL;
 					packet->length = channel->our_intents[intent].fill;
+					packet->opening = channel->openings;
 					memcpy(packet->data, channel->our_intents[intent].data, packet->length);
 					if (channel->last != NULL) {
 						channel->last->next = packet;
@@ -2389,6 +2407,9 @@ glink_pump(void)
 				for (unsigned n = 0; n < sizeof(channel->our_intents) / sizeof(channel->our_intents[0]); n++) {
 					channel->our_intents[n].fill = 0;
 					channel->our_intents[n].dropping = false;
+				}
+				if (channel == &glink.channel[CHANNEL_GPR]) {
+					gpr_invalidate();
 				}
 			}
 			break;
@@ -2477,6 +2498,26 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	glink_put(&header, sizeof(header), data, length);
 	lck_mtx_unlock(&glink_lock);
 	return 0;
+}
+
+static bool
+glink_channel_opening(const struct glink_channel *channel, uint32_t *opening)
+{
+	bool alive;
+
+	lck_mtx_lock(&glink_lock);
+	alive = glink.up && !glink.broken && !glink.given_up && channel->open;
+	if (opening != NULL) {
+		*opening = alive ? channel->openings : 0;
+	}
+	lck_mtx_unlock(&glink_lock);
+	return alive;
+}
+
+static bool
+glink_channel_alive(const struct glink_channel *channel)
+{
+	return glink_channel_opening(channel, NULL);
 }
 
 /* ---- QRTR: hello, the services the DSP tells of, and ports of our own (board/mpss.c's, with the DSP's numbers) ---- */
@@ -3035,6 +3076,339 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 	return hakios_adsp_apr(service, 0, 0, opcode, payload, length, ms, NULL);
 }
 
+/* ---- GPR: AudioReach (Generic Packet Router), on the channel adsp_apps ------------------------------- */
+
+/*
+ * Newer Qualcomm DSP firmware (AudioReach / SPF) replaces apr_audio_svc with GPR on "adsp_apps"
+ * (Linux: drivers/soc/qcom/apr.c, include/linux/soc/qcom/apr.h; sound/soc/qcom/qdsp6/q6apm.c).
+ * Each packet begins with a 24-byte header: version 0, header size 6 words (24 bytes), 24-bit total
+ * packet size in bytes, destination domain 2 (ADSP), source domain 3 (APPS), 32-bit source/dest
+ * ports, token, and opcode. APM (module instance 1) takes a 16-byte apm_cmd_header on
+ * APM_CMD_GET_SPF_STATE (0x01001021) and answers APM_CMD_RSP_GET_SPF_STATE (0x02001007), payload
+ * word 0 = 1 once SPF is ready.
+ *
+ * Lock ordering (strict): gpr_lock -> glink_lock -> gpr_wait_lock.
+ * gpr_wait_lock is a leaf lock, never held across GLINK sends, sleeps, or event callbacks.
+ */
+#define GPR_DOMAIN_ADSP                 2u
+#define GPR_DOMAIN_APPS                 3u
+#define GPR_HDR_WORDS                   6u
+#define GPR_HDR_FIELD(total_bytes)      ((uint32_t)((GPR_HDR_WORDS << 4) | (((total_bytes) & 0xffffffu) << 8)))
+#define GPR_HDR_SIZE_BYTES(field)       ((((field) >> 4) & 0xfu) * 4u)
+#define GPR_HDR_PKT_SIZE(field)         (((field) >> 8) & 0xffffffu)
+#define GPR_MAX_PAYLOAD                 4096u
+#define GPR_AUTO_TOKEN_BASE             0x80000001u
+#define GPR_PORT_APM_CLIENT             3u
+#define APM_MODULE_INSTANCE_ID          1u
+#define APM_CMD_GET_SPF_STATE           0x01001021u
+#define APM_CMD_RSP_GET_SPF_STATE       0x02001007u
+
+struct gpr_header {
+	uint32_t field;
+	uint8_t dest_domain;
+	uint8_t src_domain;
+	uint16_t reserved;
+	uint32_t src_port;
+	uint32_t dest_port;
+	uint32_t token;
+	uint32_t opcode;
+};
+_Static_assert(sizeof(struct gpr_header) == 24, "GPR header is 24 bytes");
+
+struct apm_cmd_header {
+	uint32_t payload_address_lsw;
+	uint32_t payload_address_msw;
+	uint32_t mem_map_handle;
+	uint32_t payload_size;
+};
+_Static_assert(sizeof(struct apm_cmd_header) == 16, "APM command header is 16 bytes");
+
+static struct {
+	bool active;                    /* synchronous waiter installed */
+	bool aborted;                   /* channel closed, DSP died, or link stopping */
+	bool there;                     /* matching response published */
+	uint32_t opening;               /* CHANNEL_GPR openings generation for this request */
+	uint32_t expected_src_port;     /* DSP module port (caller's dest_port) */
+	uint32_t expected_dst_port;     /* APPS client port (caller's src_port) */
+	uint32_t expected_token;
+	uint32_t src_port, dest_port;
+	uint32_t opcode, token, length, copied;
+	uint32_t words[64];
+} gpr_wait;
+static uint32_t gpr_in, gpr_out, gpr_next_token = GPR_AUTO_TOKEN_BASE;
+static bool gpr_up, gpr_stopping;
+static uint32_t gpr_ready_opening;
+static hakios_gpr_events_t gpr_events;
+static LCK_MTX_DECLARE(gpr_lock, &adsp_lock_group);      /* one synchronous question at a time */
+static LCK_MTX_DECLARE(gpr_wait_lock, &adsp_lock_group); /* leaf lock: gpr_wait, gpr_up, gpr_ready_opening, gpr_stopping */
+static LCK_MTX_DECLARE(gpr_calling, &adsp_lock_group);   /* held around gpr_events callbacks and registration */
+
+static void
+gpr_reset_state(void)
+{
+	lck_mtx_lock(&gpr_wait_lock);
+	gpr_stopping = false;
+	gpr_up = false;
+	gpr_ready_opening = 0;
+	bzero(&gpr_wait, sizeof(gpr_wait));
+	lck_mtx_unlock(&gpr_wait_lock);
+}
+
+static void
+gpr_invalidate(void)
+{
+	lck_mtx_lock(&gpr_wait_lock);
+	gpr_up = false;
+	gpr_ready_opening = 0;
+	if (gpr_wait.active) {
+		gpr_wait.aborted = true;
+	}
+	lck_mtx_unlock(&gpr_wait_lock);
+}
+
+/* A GPR packet from the DSP on "adsp_apps". From the link's thread. */
+static void
+gpr_input(const uint8_t *data, uint32_t length, uint32_t opening)
+{
+	struct gpr_header header;
+	uint32_t hdr_len, pkt_size, payload, copy_len;
+	bool matched = false;
+
+	if (length < sizeof(header)) {
+		printf("adsp: gpr: %u bytes, no GPR packet\n", length);
+		return;
+	}
+	memcpy(&header, data, sizeof(header));
+	hdr_len = GPR_HDR_SIZE_BYTES(header.field);
+	pkt_size = GPR_HDR_PKT_SIZE(header.field);
+	if ((header.field & 0xfu) != 0 || hdr_len < sizeof(header) || hdr_len > length ||
+	    pkt_size < hdr_len || pkt_size > length) {
+		printf("adsp: gpr: invalid header (field %#x, hdr %u, pkt %u) in %u bytes: dropped\n",
+		    header.field, hdr_len, pkt_size, length);
+		return;
+	}
+	payload = pkt_size - hdr_len;
+	copy_len = payload < HAKIOS_GPR_ANSWER_BYTES ? payload : HAKIOS_GPR_ANSWER_BYTES;
+	gpr_in++;
+
+	/* Atomically match and publish a synchronous response before falling back to event dispatch. */
+	lck_mtx_lock(&gpr_wait_lock);
+	if (gpr_wait.active && !gpr_wait.there && !gpr_wait.aborted && !gpr_stopping &&
+	    gpr_wait.opening == opening &&
+	    header.dest_domain == GPR_DOMAIN_APPS &&
+	    header.src_domain == GPR_DOMAIN_ADSP &&
+	    header.src_port == gpr_wait.expected_src_port &&
+	    header.dest_port == gpr_wait.expected_dst_port &&
+	    header.token != 0 && header.token == gpr_wait.expected_token) {
+		bzero(gpr_wait.words, sizeof(gpr_wait.words));
+		if (copy_len != 0) {
+			memcpy(gpr_wait.words, data + hdr_len, copy_len);
+		}
+		gpr_wait.src_port = header.src_port;
+		gpr_wait.dest_port = header.dest_port;
+		gpr_wait.opcode = header.opcode;
+		gpr_wait.token = header.token;
+		gpr_wait.length = payload;
+		gpr_wait.copied = copy_len;
+		gpr_wait.there = true;
+		matched = true;
+	}
+	lck_mtx_unlock(&gpr_wait_lock);
+
+	if (!matched) {
+		uint32_t words[64];
+		bool handled = false;
+
+		bzero(words, sizeof(words));
+		if (copy_len != 0) {
+			memcpy(words, data + hdr_len, copy_len);
+		}
+		lck_mtx_lock(&gpr_calling);
+		if (gpr_events != NULL) {
+			handled = gpr_events(header.src_port, header.dest_port, header.opcode, header.token, words, copy_len);
+		}
+		lck_mtx_unlock(&gpr_calling);
+		if (handled) {
+			return;
+		}
+	}
+	if (gpr_in <= 40) {
+		uint32_t w[4] = { 0, 0, 0, 0 };
+
+		if (payload != 0) {
+			memcpy(w, data + hdr_len, payload < sizeof(w) ? payload : sizeof(w));
+		}
+		printf("adsp: gpr: < from domain %u port %#x to domain %u port %#x: opcode %#x, token %#x, %u bytes: %#x %#x %#x %#x\n",
+		    header.src_domain, header.src_port, header.dest_domain, header.dest_port, header.opcode, header.token, payload,
+		    w[0], w[1], w[2], w[3]);
+	}
+}
+
+bool
+hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t wait_ms, struct hakios_gpr_answer *answer)
+{
+	uint8_t stack_buf[sizeof(struct gpr_header) + 256];
+	uint8_t *heap_buf = NULL, *packet = stack_buf;
+	struct gpr_header *header;
+	uint32_t total, opening = 0;
+	bool answered = false, stop_now;
+	int error;
+
+	if (length > GPR_MAX_PAYLOAD || (length != 0 && payload == NULL)) {
+		return false;
+	}
+	if (wait_ms != 0 && link_thread_is != NULL && current_thread() == link_thread_is) {
+		printf("adsp: gpr: refusing synchronous opcode %#x from the link thread (would deadlock)\n", opcode);
+		return false;
+	}
+	if (!glink_channel_opening(&glink.channel[CHANNEL_GPR], &opening) || opening == 0) {
+		return false;
+	}
+	lck_mtx_lock(&gpr_wait_lock);
+	stop_now = gpr_stopping;
+	lck_mtx_unlock(&gpr_wait_lock);
+	if (stop_now) {
+		return false;
+	}
+	total = (uint32_t)sizeof(struct gpr_header) + length;
+	if (total > sizeof(stack_buf)) {
+		heap_buf = kalloc_data(total, Z_WAITOK | Z_ZERO);
+		if (heap_buf == NULL) {
+			return false;
+		}
+		packet = heap_buf;
+	} else {
+		bzero(packet, total);
+	}
+	header = (struct gpr_header *)packet;
+	header->field = GPR_HDR_FIELD(total);
+	header->dest_domain = GPR_DOMAIN_ADSP;
+	header->src_domain = GPR_DOMAIN_APPS;
+	header->reserved = 0;
+	header->src_port = src_port;
+	header->dest_port = dest_port;
+	header->opcode = opcode;
+	if (length != 0) {
+		memcpy(packet + sizeof(*header), payload, length);
+	}
+	if (wait_ms == 0) {
+		header->token = token;
+		error = glink_send(&glink.channel[CHANNEL_GPR], packet, total);
+		if (heap_buf != NULL) {
+			kfree_data(heap_buf, total);
+		}
+		gpr_out += error == 0;
+		return error == 0;
+	}
+	lck_mtx_lock(&gpr_lock);
+	if (!glink_channel_opening(&glink.channel[CHANNEL_GPR], &opening) || opening == 0) {
+		if (heap_buf != NULL) {
+			kfree_data(heap_buf, total);
+		}
+		lck_mtx_unlock(&gpr_lock);
+		return false;
+	}
+	if (token == 0) {
+		token = gpr_next_token++;
+		if (gpr_next_token < GPR_AUTO_TOKEN_BASE) {
+			gpr_next_token = GPR_AUTO_TOKEN_BASE;
+		}
+	}
+	header->token = token;
+	lck_mtx_lock(&gpr_wait_lock);
+	if (gpr_stopping) {
+		lck_mtx_unlock(&gpr_wait_lock);
+		if (heap_buf != NULL) {
+			kfree_data(heap_buf, total);
+		}
+		lck_mtx_unlock(&gpr_lock);
+		return false;
+	}
+	bzero(&gpr_wait, sizeof(gpr_wait));
+	gpr_wait.active = true;
+	gpr_wait.opening = opening;
+	gpr_wait.expected_src_port = dest_port;
+	gpr_wait.expected_dst_port = src_port;
+	gpr_wait.expected_token = token;
+	lck_mtx_unlock(&gpr_wait_lock);
+
+	error = glink_send(&glink.channel[CHANNEL_GPR], packet, total);
+	if (heap_buf != NULL) {
+		kfree_data(heap_buf, total);
+	}
+	if (error != 0) {
+		printf("adsp: gpr: > opcode %#x to port %#x: NOT SENT (%d)\n", opcode, dest_port, error);
+	} else {
+		gpr_out++;
+		for (uint32_t waited = 0; waited < wait_ms; waited++) {
+			uint32_t cur_opening = 0;
+			bool abort_wait;
+
+			lck_mtx_lock(&gpr_wait_lock);
+			if (gpr_wait.there) {
+				answered = true;
+				if (answer != NULL) {
+					answer->src_port = gpr_wait.src_port;
+					answer->dest_port = gpr_wait.dest_port;
+					answer->opcode = gpr_wait.opcode;
+					answer->token = gpr_wait.token;
+					answer->length = gpr_wait.length;
+					answer->copied = gpr_wait.copied;
+					memcpy(answer->words, gpr_wait.words, sizeof(answer->words));
+				}
+				gpr_wait.active = false;
+				gpr_wait.there = false;
+				lck_mtx_unlock(&gpr_wait_lock);
+				break;
+			}
+			abort_wait = gpr_wait.aborted || gpr_stopping;
+			lck_mtx_unlock(&gpr_wait_lock);
+			if (abort_wait || !glink_channel_opening(&glink.channel[CHANNEL_GPR], &cur_opening) ||
+			    cur_opening != opening) {
+				break;
+			}
+			sleep_ms(1);
+		}
+	}
+	lck_mtx_lock(&gpr_wait_lock);
+	gpr_wait.active = false;
+	gpr_wait.aborted = false;
+	gpr_wait.there = false;
+	lck_mtx_unlock(&gpr_wait_lock);
+	lck_mtx_unlock(&gpr_lock);
+	return answered;
+}
+
+void
+hakios_adsp_gpr_events(hakios_gpr_events_t handler)
+{
+	bool outside = link_thread_is == NULL || current_thread() != link_thread_is;
+
+	if (outside) {
+		lck_mtx_lock(&gpr_calling);
+	}
+	gpr_events = handler;
+	if (outside) {
+		lck_mtx_unlock(&gpr_calling);
+	}
+}
+
+bool
+hakios_adsp_gpr_ready(void)
+{
+	uint32_t opening = 0;
+	bool ready;
+
+	if (!glink_channel_opening(&glink.channel[CHANNEL_GPR], &opening) || opening == 0) {
+		return false;
+	}
+	lck_mtx_lock(&gpr_wait_lock);
+	ready = !gpr_stopping && gpr_up && gpr_ready_opening == opening;
+	lck_mtx_unlock(&gpr_wait_lock);
+	return ready;
+}
+
 /* ---- the battery manager, on the channel PMIC_RTR_ADSP_APPS ------------------------------------------ */
 
 /*
@@ -3282,11 +3656,14 @@ static void
 battmgr_start(void)
 {
 	thread_t thread;
-
 	uint32_t wanted = 1;            /* (on with adsp=1 unless battmgr=0) */
+	bool explicit = PE_parse_boot_argn("battmgr", &wanted, sizeof(wanted));
 
-	PE_parse_boot_argn("battmgr", &wanted, sizeof(wanted));
 	if (wanted == 0 || battmgr.runs) {
+		return;
+	}
+	if (adsp_no_pmic_glink && !explicit) {
+		tell("adsp: battmgr: this board has no PMIC GLINK on ADSP (no-pmic-glink): skipped\n");
 		return;
 	}
 	/*
@@ -3340,6 +3717,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_lock(&glink_lock);
 				glink.given_up = true;
 				lck_mtx_unlock(&glink_lock);
+				gpr_invalidate();
 				tell("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 			}
@@ -3371,6 +3749,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				battmgr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_FASTRPC) {
 				hakios_fastrpc_input(packet->data, packet->length);
+			} else if (from == CHANNEL_GPR) {
+				gpr_input(packet->data, packet->length, packet->opening);
 			} else {
 				apr_input(packet->data, packet->length);
 			}
@@ -3389,14 +3769,26 @@ link_stop(void)
 {
 	struct glink_packet *packet;
 
+	lck_mtx_lock(&gpr_wait_lock);
+	gpr_stopping = true;
+	gpr_up = false;
+	gpr_ready_opening = 0;
+	if (gpr_wait.active) {
+		gpr_wait.aborted = true;
+	}
+	lck_mtx_unlock(&gpr_wait_lock);
 	if (link_runs) {
 		link_wanted = false;
-		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
+		for (unsigned ms = 0; ms < 5000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
-		printf("adsp: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams, APR %u and %u "
-		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
-		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, doorbell.glink, doorbell.smp2p);
+		printf("adsp: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams, APR %u and %u, "
+		    "GPR %u and %u packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down",
+		    glink.said, glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, gpr_out, gpr_in, doorbell.glink, doorbell.smp2p);
+	}
+	if (!link_runs) {
+		link_thread_is = NULL;
+		hakios_adsp_gpr_events(NULL);
 	}
 	lck_mtx_lock(&glink_lock);
 	glink.up = false;
@@ -3404,11 +3796,13 @@ link_stop(void)
 		struct glink_channel *channel = &glink.channel[c];
 
 		channel->open = false;
-		while ((packet = channel->first) != NULL) {
-			channel->first = packet->next;
-			kfree_data(packet, sizeof(*packet) + packet->length);
+		if (!link_runs) {
+			while ((packet = channel->first) != NULL) {
+				channel->first = packet->next;
+				kfree_data(packet, sizeof(*packet) + packet->length);
+			}
+			channel->last = NULL;
 		}
-		channel->last = NULL;
 	}
 	lck_mtx_unlock(&glink_lock);
 	lck_mtx_lock(&qrtr_lock);
@@ -3486,7 +3880,9 @@ step_link(void)
 		bzero(channel->their_intents, sizeof(channel->their_intents));
 	}
 	apr_in = apr_out = 0;
+	gpr_in = gpr_out = 0;
 	audio_up = false;
+	gpr_reset_state();
 	bzero(glink.others, sizeof(glink.others));
 	glink.trace = 60;
 	glink.up = true;
@@ -3505,10 +3901,12 @@ step_link(void)
 		sleep_ms(1);
 	}
 	sleep_ms(50);
-	printf("adsp: %u: %llu ms after our version: versions %s (features %#x); the channel \"IPCRTR\" is %s, \"apr_audio_svc\" %s; "
+	printf("adsp: %u: %llu ms after our version: versions %s (features %#x); the channel \"IPCRTR\" is %s, \"%s\" %s; "
 	    "the DSP also opened \"%s\" \"%s\" \"%s\" \"%s\"\n", step, (now_us() - began) / 1000, glink.agreed ? "agreed" :
 	    "NOT AGREED", glink.features, glink.channel[CHANNEL_QRTR].open ? "OPEN" : "NOT OPEN",
-	    glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN", glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
+	    adsp_no_apr ? "adsp_apps" : "apr_audio_svc",
+	    glink.channel[adsp_no_apr ? CHANNEL_GPR : CHANNEL_APR].open ? "OPEN" : "NOT OPEN",
+	    glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
 	return glink.channel[CHANNEL_QRTR].open;
 }
 
@@ -3537,7 +3935,7 @@ step_qrtr(void)
 	return qrtr_hellos != 0;
 }
 
-/* ---- step 11: APR ---------------------------------------------------------------------------------- */
+/* ---- step 11: APR or AudioReach GPR --------------------------------------------------------------- */
 
 static bool
 step_apr(void)
@@ -3545,13 +3943,65 @@ step_apr(void)
 	uint32_t wait_seconds = 10, asked = 0, state = 0;
 	uint64_t began = now_us();
 
+	/* boot-arg adsp_apr_wait=N: for how many seconds (default 10) the audio service (APR or GPR/AudioReach) is asked whether it is up */
+	PE_parse_boot_argn("adsp_apr_wait", &wait_seconds, sizeof(wait_seconds));
 	if (adsp_no_apr) {
-		printf("adsp: %u: this board uses AudioReach/GPR instead of APR (no-apr): skipped\n", step);
+		struct hakios_gpr_answer last_ans = { 0 };
+		struct apm_cmd_header spf_cmd = { 0 };
+		uint32_t opening = 0, ready_opening = 0;
+
+		announce("ask the audio DSP's APM over AudioReach GPR (\"adsp_apps\") whether SPF is ready");
+		for (unsigned ms = 0; ms < 3000 && !glink_channel_opening(&glink.channel[CHANNEL_GPR], &opening); ms++) {
+			sleep_ms(1);
+		}
+		if (!glink_channel_opening(&glink.channel[CHANNEL_GPR], &opening) || opening == 0) {
+			printf("adsp: %u: the channel \"adsp_apps\" is not open: AudioReach/GPR unavailable\n", step);
+			return true;
+		}
+		began = now_us();
+		while (now_us() - began < wait_seconds * 1000000ull) {
+			struct hakios_gpr_answer ans = { 0 };
+			uint32_t req_opening = 0, post_opening = 0;
+
+			if (!glink_channel_opening(&glink.channel[CHANNEL_GPR], &req_opening) || req_opening == 0) {
+				break;
+			}
+			asked++;
+			if (hakios_adsp_gpr(GPR_PORT_APM_CLIENT, APM_MODULE_INSTANCE_ID, 0, APM_CMD_GET_SPF_STATE, &spf_cmd,
+			    sizeof(spf_cmd), 500, &ans)) {
+				last_ans = ans;
+				if (ans.opcode == APM_CMD_RSP_GET_SPF_STATE && ans.copied >= 4 && ans.length >= 4) {
+					state = ans.words[0];
+					if (state == 1 && glink_channel_opening(&glink.channel[CHANNEL_GPR], &post_opening) &&
+					    post_opening == req_opening) {
+						ready_opening = req_opening;
+						break;
+					}
+					state = 0;
+				}
+			}
+			if (!glink_channel_alive(&glink.channel[CHANNEL_GPR])) {
+				break;
+			}
+			sleep_ms(200);
+		}
+		audio_up = state == 1 && ready_opening != 0;
+		lck_mtx_lock(&gpr_wait_lock);
+		if (audio_up && !gpr_stopping) {
+			gpr_up = true;
+			gpr_ready_opening = ready_opening;
+		} else {
+			gpr_up = false;
+			gpr_ready_opening = 0;
+		}
+		lck_mtx_unlock(&gpr_wait_lock);
+		printf("adsp: %u: %s after %llu ms and %u questions (the last answer: opcode %#x, %u bytes, state %#x)\n", step,
+		    audio_up ? "THE AUDIO SERVICES ARE UP (GPR/AudioReach)" :
+		    "THE AUDIO SERVICES (GPR/AudioReach) DO NOT SAY THEY ARE UP", (now_us() - began) / 1000, asked,
+		    last_ans.opcode, last_ans.length, last_ans.words[0]);
 		return true;
 	}
 
-	/* boot-arg adsp_apr_wait=N: for how many seconds (default 10) the core service is asked whether the audio services are up */
-	PE_parse_boot_argn("adsp_apr_wait", &wait_seconds, sizeof(wait_seconds));
 	announce("ask the audio DSP's core service over APR whether the audio services are up (again and again, as Android "
 	    "does), then which services it has");
 	for (unsigned ms = 0; ms < 3000 && !glink.channel[CHANNEL_APR].open; ms++) {
@@ -3609,7 +4059,7 @@ steps_over(uint32_t done)
 	if (dsp_started && done == last_step && keep) {
 		printf("adsp: THE AUDIO DSP STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
 	} else if (dsp_started) {
-		dsp_shutdown("the steps are over");
+		(void)dsp_shutdown("the steps are over", NULL);
 	} else {
 		/* Unlock any PAS metadata initialized in step 4 if steps stopped before step 7 (AUTH_AND_RESET),
 		 * and retry DTB shutdown if an earlier teardown left it running. */
@@ -3645,21 +4095,25 @@ hakios_adsp_stop(void)
 	if (dsp_started) {
 		unsigned services = 0;
 		uint32_t node = qrtr_peer;
-		bool down;
+		bool down, dtb_ok = true;
 
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			services += qrtr_servers[i].there;
 		}
-		down = dsp_shutdown("the run is about to end");
+		down = dsp_shutdown("the run is about to end", &dtb_ok);
 		/* (said again at the end: a long run's log keeps its beginning and its end, and the middle may be gone) */
-		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
+		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s%s\n",
 		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
-		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
+		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN",
+		    (down && !dtb_ok) ? " (DTB shutdown failed)" : "");
 	} else if (dtb_started) {
 		crypto_bw(true);
 		if (dtb_pas_shutdown()) {
 			image_mdata_release(&dtb_image, false);
 		}
+		crypto_bw(false);
+	}
+	if (crypto_bw_held) {
 		crypto_bw(false);
 	}
 	lck_mtx_unlock(&dsp_lock);
@@ -3669,20 +4123,24 @@ hakios_adsp_stop(void)
 void
 hakios_adsp_quiesce(void)
 {
-	bool down = true;
+	bool main_down = !dsp_started;
 
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
 	leaving = true;
 	new_from = ~0u;
 	if (dsp_started) {
-		down = dsp_shutdown("the kernel is on its way back to the loader");
+		main_down = dsp_shutdown("the kernel is on its way back to the loader", NULL);
 	} else if (dtb_started) {
 		crypto_bw(true);
-		down = dtb_pas_shutdown();
+		(void)dtb_pas_shutdown();
 		crypto_bw(false);
 	}
-	/* Restore FastRPC's SMMU match/context registers only once the DSP is confirmed off. */
-	if (down) {
+	if (crypto_bw_held) {
+		crypto_bw(false);
+	}
+	/* Restore FastRPC's SMMU match/context registers once the main ADSP is confirmed off,
+	 * even if companion DTB PAS shutdown failed. */
+	if (main_down) {
 		hakios_fastrpc_quiesce();
 	}
 }
@@ -3723,7 +4181,8 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	if (step == STEPS && dsp_started) {
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED%s, %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n",
-		    adsp_no_apr ? " (no APR)" : ", its audio services up (APR)", (now_us() - began) / 1000, qrtr_peer, services);
+		    adsp_no_apr ? (hakios_adsp_gpr_ready() ? ", its audio services up (GPR/AudioReach)" : " (no APR, GPR not ready)") :
+		    ", its audio services up (APR)", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
@@ -3771,6 +4230,7 @@ hakios_adsp_init(void)
 	adsp_dtb_memory_size = board->adsp.dtb_memory_size;
 	adsp_dtb_pas_id = board->adsp.dtb_pas_id;
 	adsp_no_apr = board->adsp.no_apr != 0;
+	adsp_no_pmic_glink = board->adsp.no_pmic_glink != 0;
 	if (board->adsp.charge_counter_divisor != 0) {
 		charge_counter_divisor = board->adsp.charge_counter_divisor;
 	}
