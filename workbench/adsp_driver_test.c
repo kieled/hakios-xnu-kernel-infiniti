@@ -96,6 +96,7 @@ void hakios_battery_report(const struct hakios_battery_state *state __unused) { 
 void hakios_sound_dsp_up(void) { }
 void hakios_sound_dsp_down(void) { }
 void hakios_sound_quiesce(void) { }
+void hakios_sound_quiesce_dsp_off(void) { }
 void hakios_mic_dsp_up(void) { }
 void hakios_mic_dsp_down(void) { }
 /* the sensor hub's two drivers (board/ssc.c, board/fastrpc.c), with sensors=1: not under test here */
@@ -911,6 +912,140 @@ gpr_close_reopen_invalidates(void)
 	link_stop();
 }
 
+/*
+ * Remote intent table capacity (65, 256, 257 intents):
+ * - 65th and 256th intents are stored cleanly.
+ * - Duplicate advertisement of an in-use intent preserves in_use=true (never double-spent).
+ * - 257th larger intent evicts a smaller unused intent so large commands (e.g. GRAPH_OPEN) still send.
+ */
+static void
+glink_intents_capacity_and_dup(void)
+{
+	struct glink_channel *ch;
+	uint32_t pair[2];
+	uint8_t msg[512];
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	gpr_reset_state();
+	adsp_no_apr = true;
+	channel_opened(CHANNEL_GPR, 6);
+	ch = &glink.channel[CHANNEL_GPR];
+
+	/* Feed 256 small (128 B) intents one batch at a time (including crossing 65 and hitting 256) */
+	for (uint32_t id = 1; id <= 256; id++) {
+		pair[0] = 128u;
+		pair[1] = id;
+		dsp_says(GLINK_INTENT, 6, 1, pair, sizeof(pair));
+		if (id == 65 || id == 256) {
+			pump();
+		}
+	}
+	unsigned count = 0;
+	for (unsigned n = 0; n < 256; n++) {
+		count += ch->their_intents[n].there;
+	}
+	CHECK(count == 256, "all 256 remote intents stored: %u", count);
+
+	/* Mark intent 10 in_use and re-advertise id 10: must remain in_use=true */
+	ch->their_intents[9].in_use = true;
+	pair[0] = 256u;
+	pair[1] = ch->their_intents[9].id;
+	dsp_says(GLINK_INTENT, 6, 1, pair, sizeof(pair));
+	pump();
+	CHECK(ch->their_intents[9].in_use && ch->their_intents[9].size == 128u,
+	    "duplicate advertisement preserved in_use=%d size=%u", ch->their_intents[9].in_use, ch->their_intents[9].size);
+
+	/* 257th intent is 1024 B: must evict a smaller unused 128 B slot, preserving in_use slot 9 */
+	pair[0] = 1024u;
+	pair[1] = 257u;
+	dsp_says(GLINK_INTENT, 6, 1, pair, sizeof(pair));
+	pump();
+	bool found_257 = false;
+	for (unsigned n = 0; n < 256; n++) {
+		if (ch->their_intents[n].there && ch->their_intents[n].id == 257u && ch->their_intents[n].size == 1024u) {
+			found_257 = true;
+		}
+	}
+	CHECK(found_257, "257th larger intent (1024 B) retained by evicting smaller unused intent");
+	CHECK(ch->their_intents[9].in_use, "occupied intent was not evicted");
+	memset(msg, 0x5a, sizeof(msg));
+	CHECK(glink_send_gen(ch, msg, sizeof(msg), ch->openings, false) == 0, "512 B send uses evicted-in 1024 B intent");
+}
+
+/*
+ * A send pinned to opening 1 must fail with ENOTCONN if the channel closes and reopens to opening 2
+ * while waiting for an intent; stale opening / wrong-domain packets must not reach gpr_events.
+ */
+static void
+gpr_reopen_during_send_and_stale_event(void)
+{
+	struct {
+		struct gpr_header hdr;
+		uint32_t word0;
+	} evt;
+	uint8_t payload[64];
+	int err;
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	gpr_reset_state();
+	adsp_no_apr = true;
+	channel_opened(CHANNEL_GPR, 6);
+	uint32_t opening1 = glink.channel[CHANNEL_GPR].openings;
+	CHECK(opening1 == 1, "opening 1");
+
+	/* Close and reopen to opening 2 before sending with expected_opening = 1 */
+	dsp_says(GLINK_CLOSE, 6, 0, NULL, 0);
+	pump();
+	dsp_says(GLINK_OPEN, 7, 10, "adsp_apps", 10);
+	pump();
+	dsp_says(GLINK_OPEN_ACK, glink.channel[CHANNEL_GPR].ours, 0, NULL, 0);
+	uint32_t intents[2] = { 0x400, 1 };
+	dsp_says(GLINK_INTENT, 7, 1, intents, sizeof(intents));
+	pump();
+	CHECK(glink.channel[CHANNEL_GPR].openings == 2, "reopened to opening 2");
+
+	memset(payload, 0, sizeof(payload));
+	err = glink_send_gen(&glink.channel[CHANNEL_GPR], payload, sizeof(payload), opening1, false);
+	CHECK(err == ENOTCONN, "send pinned to opening 1 rejected on opening 2 (err=%d)", err);
+
+	/* Audio send cancellation wakes/fails immediately with ECANCELED */
+	hakios_adsp_audio_cancel(true);
+	err = glink_send_gen(&glink.channel[CHANNEL_GPR], payload, sizeof(payload), 2, true);
+	CHECK(err == ECANCELED, "cancelable audio send returns ECANCELED (err=%d)", err);
+	hakios_adsp_audio_cancel(false);
+
+	/* Stale opening (1 != 2) and wrong domain must NOT reach gpr_events */
+	gpr_event_count = 0;
+	gpr_event_try_sync = false;
+	hakios_adsp_gpr_events(test_gpr_event);
+	memset(&evt, 0, sizeof(evt));
+	evt.hdr.field = GPR_HDR_FIELD(sizeof(evt));
+	evt.hdr.dest_domain = GPR_DOMAIN_APPS;
+	evt.hdr.src_domain = GPR_DOMAIN_ADSP;
+	evt.hdr.src_port = 0x4001u;
+	evt.hdr.dest_port = 0x2001u;
+	evt.hdr.token = 0x40000100u;
+	evt.hdr.opcode = 0x02001004u;
+	evt.word0 = 0x1234u;
+	gpr_input((const uint8_t *)&evt, sizeof(evt), 1); /* stale opening */
+	CHECK(gpr_event_count == 0, "stale opening event dropped (%u)", gpr_event_count);
+
+	evt.hdr.src_domain = GPR_DOMAIN_APPS; /* wrong source domain */
+	gpr_input((const uint8_t *)&evt, sizeof(evt), 2);
+	CHECK(gpr_event_count == 0, "wrong domain event dropped (%u)", gpr_event_count);
+
+	evt.hdr.src_domain = GPR_DOMAIN_ADSP;
+	gpr_input((const uint8_t *)&evt, sizeof(evt), 2);
+	CHECK(gpr_event_count == 1 && gpr_event_word0 == 0x1234u, "valid opening 2 event delivered (%u)", gpr_event_count);
+	hakios_adsp_gpr_events(NULL);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -923,6 +1058,8 @@ static const struct {
 	{ "gpr_spf_and_events", gpr_spf_and_events },
 	{ "gpr_malformed_and_races", gpr_malformed_and_races },
 	{ "gpr_close_reopen_invalidates", gpr_close_reopen_invalidates },
+	{ "glink_intents_capacity_and_dup", glink_intents_capacity_and_dup },
+	{ "gpr_reopen_during_send_and_stale_event", gpr_reopen_during_send_and_stale_event },
 };
 
 int

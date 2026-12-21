@@ -19,12 +19,13 @@
 struct i2c_gpio {
 	unsigned sda, scl;              /* the two pins, by number */
 	uint32_t found_cfg[2], found_io[2];     /* as they were when the bus was taken */
+	uint8_t half_bit_us;            /* 0 -> default 5 us (100 kHz max); per-bus override for weak pull-ups */
 };
 
 static inline void
-i2c_gpio_half_bit(void)
+i2c_gpio_half_bit(const struct i2c_gpio *bus)
 {
-	spin_us(5);                     /* 100 kHz at most */
+	spin_us(bus->half_bit_us ? bus->half_bit_us : 5u);
 }
 
 /* a line let go (high, unless the other side holds it) or driven low */
@@ -46,50 +47,93 @@ i2c_gpio_start(const struct i2c_gpio *bus)
 {
 	i2c_gpio_line(bus->sda, true);
 	i2c_gpio_line(bus->scl, true);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
 	i2c_gpio_line(bus->sda, false);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
 	i2c_gpio_line(bus->scl, false);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
 }
 
 static inline void
 i2c_gpio_stop(const struct i2c_gpio *bus)
 {
 	i2c_gpio_line(bus->sda, false);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
 	i2c_gpio_line(bus->scl, true);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
 	i2c_gpio_line(bus->sda, true);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
+}
+
+/* One bit out (the other side's bit in, if we let the data line go): sets *ok = false if SCL stays stretched low. */
+static inline bool
+i2c_gpio_bit_checked(const struct i2c_gpio *bus, bool out, bool *ok)
+{
+	bool in;
+	unsigned stretched;
+
+	i2c_gpio_line(bus->sda, out);
+	i2c_gpio_half_bit(bus);
+	i2c_gpio_line(bus->scl, true);
+	for (stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
+		i2c_gpio_half_bit(bus); /* (a device may hold the clock low until it is ready) */
+	}
+	if (!i2c_gpio_level(bus->scl)) {
+		if (ok != NULL) {
+			*ok = false;
+		}
+		i2c_gpio_line(bus->scl, false);
+		return true;
+	}
+	i2c_gpio_half_bit(bus);
+	in = i2c_gpio_level(bus->sda);
+	i2c_gpio_line(bus->scl, false);
+	return in;
 }
 
 /* One bit out (the other side's bit in, if we let the data line go): the clock goes up and down once. */
 static inline bool
 i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
 {
-	bool in;
-
-	i2c_gpio_line(bus->sda, out);
-	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, true);
-	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
-		i2c_gpio_half_bit();    /* (a device may hold the clock low until it is ready) */
-	}
-	i2c_gpio_half_bit();
-	in = i2c_gpio_level(bus->sda);
-	i2c_gpio_line(bus->scl, false);
-	return in;
+	return i2c_gpio_bit_checked(bus, out, NULL);
 }
 
-/* A byte out. True if it was acknowledged. */
+/* A byte out. True if it was acknowledged (and clock stretching did not time out). */
 static inline bool
 i2c_gpio_write(const struct i2c_gpio *bus, uint8_t byte)
 {
+	bool ok = true;
+
 	for (int bit = 7; bit >= 0; bit--) {
-		i2c_gpio_bit(bus, (byte >> bit) & 1);
+		(void)i2c_gpio_bit_checked(bus, (byte >> bit) & 1, &ok);
+		if (!ok) {
+			return false;
+		}
 	}
-	return !i2c_gpio_bit(bus, true);
+	return !i2c_gpio_bit_checked(bus, true, &ok) && ok;
+}
+
+/* A byte in; `more': another is wanted after it (it is acknowledged). False if clock stretching timed out. */
+static inline bool
+i2c_gpio_read_checked(const struct i2c_gpio *bus, bool more, uint8_t *out)
+{
+	uint8_t byte = 0;
+	bool ok = true;
+
+	for (int bit = 7; bit >= 0; bit--) {
+		bool in = i2c_gpio_bit_checked(bus, true, &ok);
+
+		if (!ok) {
+			return false;
+		}
+		byte = (uint8_t)(byte << 1 | in);
+	}
+	(void)i2c_gpio_bit_checked(bus, !more, &ok);    /* acknowledge all but the last byte */
+	if (!ok) {
+		return false;
+	}
+	*out = byte;
+	return true;
 }
 
 /* A byte in; `more': another is wanted after it (it is acknowledged). */
@@ -98,21 +142,19 @@ i2c_gpio_read(const struct i2c_gpio *bus, bool more)
 {
 	uint8_t byte = 0;
 
-	for (int bit = 7; bit >= 0; bit--) {
-		byte = (uint8_t)(byte << 1 | i2c_gpio_bit(bus, true));
-	}
-	i2c_gpio_bit(bus, !more);       /* acknowledge all but the last byte */
+	(void)i2c_gpio_read_checked(bus, more, &byte);
 	return byte;
 }
 
-/* The two pins back as they were found. */
+/* The two pins back as they were found (SCL first so a pull-down idle state never looks like an I2C START). */
 static inline void
 i2c_gpio_give_back(const struct i2c_gpio *bus)
 {
-	wr(GPIO_IO(bus->sda), bus->found_io[0] & 2);
 	wr(GPIO_IO(bus->scl), bus->found_io[1] & 2);
-	wr(GPIO_CFG(bus->sda), bus->found_cfg[0]);
 	wr(GPIO_CFG(bus->scl), bus->found_cfg[1]);
+	i2c_gpio_half_bit(bus);
+	wr(GPIO_IO(bus->sda), bus->found_io[0] & 2);
+	wr(GPIO_CFG(bus->sda), bus->found_cfg[0]);
 }
 
 /*
@@ -126,14 +168,18 @@ i2c_gpio_take(struct i2c_gpio *bus)
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));
 	bus->found_io[1] = rd(GPIO_IO(bus->scl));
-	i2c_gpio_line(bus->sda, true);
+	/* Release SCL before SDA: if the lines rested low (pull-down), SDA rising while SCL is high forms a clean STOP. */
 	i2c_gpio_line(bus->scl, true);
-	i2c_gpio_half_bit();
-	if (!i2c_gpio_level(bus->sda) || !i2c_gpio_level(bus->scl)) {
-		i2c_gpio_give_back(bus);
-		return false;
+	i2c_gpio_half_bit(bus);
+	i2c_gpio_line(bus->sda, true);
+	for (unsigned settle = 0; settle < 10; settle++) {
+		i2c_gpio_half_bit(bus);
+		if (i2c_gpio_level(bus->sda) && i2c_gpio_level(bus->scl)) {
+			return true;
+		}
 	}
-	return true;
+	i2c_gpio_give_back(bus);
+	return false;
 }
 
 /*
@@ -153,14 +199,15 @@ i2c_gpio_unwedge(struct i2c_gpio *bus, unsigned *clocks)
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));
 	bus->found_io[1] = rd(GPIO_IO(bus->scl));
-	i2c_gpio_line(bus->sda, true);
 	i2c_gpio_line(bus->scl, true);
-	i2c_gpio_half_bit();
+	i2c_gpio_half_bit(bus);
+	i2c_gpio_line(bus->sda, true);
+	i2c_gpio_half_bit(bus);
 	for (*clocks = 1; i2c_gpio_level(bus->scl) && !i2c_gpio_level(bus->sda) && *clocks <= 9; (*clocks)++) {
 		i2c_gpio_line(bus->scl, false);
-		i2c_gpio_half_bit();
+		i2c_gpio_half_bit(bus);
 		i2c_gpio_line(bus->scl, true);
-		i2c_gpio_half_bit();
+		i2c_gpio_half_bit(bus);
 		if (i2c_gpio_level(bus->sda)) {
 			i2c_gpio_stop(bus);
 			if (i2c_gpio_level(bus->scl) && i2c_gpio_level(bus->sda)) {
@@ -177,7 +224,8 @@ i2c_gpio_unwedge(struct i2c_gpio *bus, unsigned *clocks)
  * `count' registers of the device at `addr' (7 bits) read from `reg' on, on a bus taken: a start, the
  * address, the register, a second start, the bytes (all but the last acknowledged), a stop -- the
  * transaction each part driver on such a bus wrote out. True if the device acknowledged its address
- * both times and the register; else `values' are left as they were. The stop is made either way.
+ * both times and the register, and every byte read without clock-stretch timeout; else `values' are
+ * left as they were. The stop is made either way.
  */
 static inline bool __attribute__((unused))
 i2c_gpio_read_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_t *values, unsigned count)
@@ -191,7 +239,12 @@ i2c_gpio_read_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_
 		answered = i2c_gpio_write(bus, (uint8_t)(addr << 1 | 1));
 	}
 	for (unsigned i = 0; answered && i < count; i++) {
-		values[i] = i2c_gpio_read(bus, i + 1 < count);
+		uint8_t byte = 0;
+
+		answered = i2c_gpio_read_checked(bus, i + 1 < count, &byte);
+		if (answered) {
+			values[i] = byte;
+		}
 	}
 	i2c_gpio_stop(bus);
 	return answered;

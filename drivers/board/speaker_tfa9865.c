@@ -13,24 +13,28 @@
  *   repository), following the TFA9865 bring-up sequence:
  *
  *     prepare  validates tfa98xx.cnt (header + IEEE 802.3 CRC-32 + bounds), pulses active-low
- *              reset pins if present, verifies chip ID/revision (0x03/0x06, rev low byte 0x65),
- *              runs tfa986x_specific (unlock via 0x0f/0xfb/0xa0/0xa1, 18 default registers,
+ *              reset pins if present, verifies chip ID/revision (0x03/0x06, rev low byte 0x65/66),
+ *              runs tfa986x_specific (unlock via 0x0f/0xfb/0xa0/0xa1, variant default registers,
  *              standby), applies the container's device and speaker-profile bitfields, and leaves
- *              both amplifiers muted (0x51[15:8]=0xff), AMPE=0 and PWDN=1
- *     start    only while the I2S/MI2S bit clock runs: mute on, SBSL=1 (0x01[2]), PWDN=0 (0x00[0]),
- *              polls clock-stable status (0x11[0]==1), enables AMPE=1 (0x00[3]), checks health
- *     volume   stepwise at most 6 dB (12 steps of 0.5 dB on 0x51[15:8]) per hop to `below' eighths
- *              of a dB under 0 dB (0x00 = 0 dB, 0xff = mute)
- *     healthy  reads 0x10 and 0x11: over-temperature, under/over-voltage, high-current, OCP or
- *              clock-unstable triggers an immediate power-down of both amplifiers
- *     stop     fades volume to mute, disables AMPE, applies the TFA9865 power-down quirk when
- *              0x5b[15] and 0x11[3] are set (temporarily setting 0x7c[15:14]=3 around PWDN=1),
- *              verifies AMPE=0/PWDN=1 in 0x00, and applies the container's exit-profile bitfields
+ *              both amplifiers at max analog attenuation (0x5f[9:5]=31), AMPE=0 and PWDN=1
+ *     start    only while the I2S/MI2S bit clock runs: max analog attenuation, AMPE=0, SBSL=1
+ *              (0x01[2]), PWDN=0 (0x00[0]), polls clock+PLL lock (0x11[0]&[7]), enables AMPE=1
+ *              (0x00[3]), checks health
+ *     volume   stepwise at most 6 dB (12 steps of 0.5 dB on 0x5f[9:5], from the profile's base
+ *              attenuation up to 31) per hop; any attenuation past the analog range is returned
+ *              via hakios_speaker_tfa9865_digital_below() for smooth PCM scaling in board/guard.c
+ *     healthy  reads 0x10, 0x11 and 0x13: over-temperature, under/over-voltage, high-current,
+ *              OCP, BODNOK, TDM errors or clock/PLL loss triggers immediate bilateral power-down
+ *     stop     ramps 0x5f[9:5] to max attenuation, disables AMPE (hardware mute), applies the
+ *              TFA9866 power-down quirk when 0x5b[15] and 0x11[3] are set (temporarily setting
+ *              0x7c[15:14]=3 around PWDN=1), verifies AMPE=0/PWDN=1 in 0x00, and applies the
+ *              container's exit-profile bitfields (keeping reset pins high until release())
  *     quiesce  non-sleeping emergency power-down on exit/panic; restores any interrupted I2C
  *              transaction's pins and either restores saved reset pins or holds reset low on any
  *              amplifier whose I2C power-down could not be confirmed
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -41,6 +45,9 @@
 #include "kernel.h"
 #include "board.h"
 #include "log.h"
+
+static LCK_GRP_DECLARE(speaker_lock_group, "hakios-tfa9865");
+static LCK_MTX_DECLARE(speaker_lock, &speaker_lock_group); /* serializes probe & playback; quiesce() is lock-free */
 
 static vm_offset_t tlmm, cmd_db;
 static uint32_t probe_level;
@@ -134,10 +141,11 @@ bus_give_back(void)
 	in_transaction = false;
 }
 
-/* A 16-bit big-endian register of an NXP TFA9865 amplifier. Returns false if nobody answers. */
+/* A 16-bit big-endian register of an NXP TFA9865 amplifier. Returns false if nobody answers or SCL stretches too long. */
 static bool
 register_read(uint8_t address, uint8_t reg, uint16_t *value)
 {
+	uint8_t hi = 0, lo = 0;
 	bool answered;
 
 	if (!bus_take()) {
@@ -150,8 +158,10 @@ register_read(uint8_t address, uint8_t reg, uint16_t *value)
 		answered = i2c_gpio_write(&i2c_bus, (uint8_t)(address << 1 | 1));
 	}
 	if (answered) {
-		*value = (uint16_t)(i2c_gpio_read(&i2c_bus, true) << 8);
-		*value |= i2c_gpio_read(&i2c_bus, false);
+		answered = i2c_gpio_read_checked(&i2c_bus, true, &hi) && i2c_gpio_read_checked(&i2c_bus, false, &lo);
+		if (answered) {
+			*value = (uint16_t)((uint16_t)hi << 8 | lo);
+		}
 	}
 	i2c_gpio_stop(&i2c_bus);
 	bus_give_back();
@@ -185,21 +195,25 @@ register_write(uint8_t address, uint8_t reg, uint16_t value)
 #define TFA_STATUS1             0x11u
 #define TFA_STATUS2             0x12u
 #define TFA_STATUS3             0x13u   /* W1C volatile status */
-#define TFA_VOL_REG             0x51u
 #define TFA_BST_CTRL            0x5bu
+#define TFA_GAIN_REG            0x5fu   /* [9:5] 5-bit analog gain attenuation (0..31, higher = quieter) */
 #define TFA_KEY_PROTECT_A0      0xa0u
 #define TFA_KEY_PROTECT_A1      0xa1u
 #define TFA_KEY_SEED            0xfbu
 
 /* Bitfield descriptors: (reg << 8) | (pos << 4) | (len - 1) */
 #define TFA_BF_PWDN             0x0000u /* 0x00[0] */
-#define TFA_BF_AMPE             0x0030u /* 0x00[3] */
+#define TFA_BF_AMPE             0x0030u /* 0x00[3] amplifier enable (0 = muted, 1 = unmuted) */
 #define TFA_BF_SBSL             0x0120u /* 0x01[2] */
 #define TFA_BF_CLKS_EN          0x0460u /* 0x04[6] */
+#define TFA_BF_REV_SUB          0x0687u /* 0x06[15:8] */
 #define TFA_BF_CLKS             0x1100u /* 0x11[0] clock stable */
 #define TFA_BF_MANSTATE         0x1203u /* 0x12[3:0] */
-#define TFA_BF_VOL              0x5187u /* 0x51[15:8] 0.5 dB attenuation steps, 0=0 dB, 0xff=mute */
+#define TFA_BF_GAIN_ATT         0x5f54u /* 0x5f[9:5] 5-bit analog attenuation (0.5 dB/step, 0..31) */
 #define TFA_BF_PDN_QUIRK        0x7ce1u /* 0x7c[15:14] */
+#define TFA_BF_VAR_F090         0xf090u /* 0xf0[9] */
+#define TFA_BF_VAR_F3B1         0xf3b1u /* 0xf3[12:11] */
+#define TFA_BF_VAR_F4F0         0xf4f0u /* 0xf4[15] */
 
 #define TFA_STATUS0_OT          (1u << 1)       /* 0 = over-temperature */
 #define TFA_STATUS0_UV          (1u << 2)       /* 0 = battery under-voltage */
@@ -207,11 +221,21 @@ register_write(uint8_t address, uint8_t reg, uint16_t value)
 #define TFA_STATUS0_CURR_HIGH   (1u << 4)       /* 1 = current high */
 #define TFA_STATUS0_OCP         (1u << 5)       /* 1 = over-current protection */
 #define TFA_STATUS1_CLKS        (1u << 0)       /* 1 = clock stable */
+#define TFA_STATUS1_TDMLUTER    (1u << 2)       /* 1 = TDM LUT error */
 #define TFA_STATUS1_PDN_STATE   (1u << 3)
+#define TFA_STATUS1_PLLS        (1u << 7)       /* 1 = PLL locked */
+#define TFA_STATUS1_TDMER       (1u << 8)       /* 1 = TDM error */
+#define TFA_STATUS3_BODNOK      (1u << 0)       /* 1 = brown-out detect failure */
 
-#define TFA_VOL_MUTE            0xffu
-#define TFA_VOL_STEP            12u             /* 6 dB (12 x 0.5 dB) per volume hop */
+#define TFA_ATT_DEFAULT         5u              /* default speaker profile attenuation (0x5f = 0x00a0) */
+#define TFA_ATT_MAX             31u             /* maximum 5-bit analog attenuation (0x1f) */
+#define TFA_ATT_STEP            12u             /* 6 dB (12 x 0.5 dB) per fade hop */
 #define TFA_POLL_TRIES          50u             /* 50 x 1 ms */
+/*
+ * Without TFADSP excursion/thermal protection in the AudioReach graph, enforce a conservative
+ * attenuation floor (-18 dB = 144 eighths of a dB) in addition to board/guard.c.
+ */
+#define TFA_MIN_BELOW_NO_DSP    (18u * 8u)
 
 /* NXP container ("PM", version "3_", subver "01") */
 #define CNT_HEADER_SIZE         46u
@@ -242,17 +266,23 @@ struct tfa_amp {
 	unsigned enter_bf_count;
 	struct tfa_bf exit_bfs[MAX_PROF_BFS];
 	unsigned exit_bf_count;
-	uint16_t volume;                /* current 0.5 dB attenuation (0..255) */
-	bool prepared, started;
+	uint16_t raw_r3;                /* register 0x03 as read */
+	uint16_t rev;                   /* decoded 16-bit chip revision */
+	uint32_t variant_rev;           /* 32-bit tfa986x_specific variant revid */
+	uint16_t base_att;              /* container speaker profile's 0x5f[9:5] attenuation (0..31) */
+	uint16_t att;                   /* current 0x5f[9:5] analog attenuation (0..31) */
+	bool touched;                   /* hardware power state has been modified */
+	bool prepared, started, profile_entered;
 	bool down_pending;
 	unsigned down_tries;
 };
 
 static struct tfa_amp amps[2] = {
-	{ .reset_pin = -1, .volume = TFA_VOL_MUTE },
-	{ .reset_pin = -1, .volume = TFA_VOL_MUTE },
+	{ .reset_pin = -1, .base_att = TFA_ATT_DEFAULT, .att = TFA_ATT_MAX },
+	{ .reset_pin = -1, .base_att = TFA_ATT_DEFAULT, .att = TFA_ATT_MAX },
 };
 static bool broken;
+static uint32_t digital_below;          /* residual attenuation (eighths of a dB) applied in board/guard.c */
 
 static bool
 wired(void)
@@ -264,6 +294,7 @@ wired(void)
 	}
 	i2c_bus.sda = b->speaker.sda;
 	i2c_bus.scl = b->speaker.scl;
+	i2c_bus.half_bit_us = 10u;      /* 50 kHz max: headroom for weak pull-ups on the TFA986x bus */
 	for (unsigned i = 0; i < 2; i++) {
 		amps[i].address = b->speaker.address[i];
 		amps[i].reset_pin = b->speaker.reset[i];
@@ -347,6 +378,7 @@ cnt_parse_profile(const uint8_t *cnt, uint32_t size, uint32_t poff, struct tfa_a
 	*matched = true;
 	a->enter_bf_count = 0;
 	a->exit_bf_count = 0;
+	a->base_att = TFA_ATT_DEFAULT;
 	for (uint32_t k = 1; k < plen; k++) {
 		uint32_t pe = le32(cnt + poff + 4u + k * 4u);
 		uint32_t pt = pe >> 24;
@@ -363,13 +395,20 @@ cnt_parse_profile(const uint8_t *cnt, uint32_t size, uint32_t poff, struct tfa_a
 			return false;
 		}
 		if (!after_marker) {
+			uint16_t val, field;
+
 			if (a->enter_bf_count >= MAX_PROF_BFS) {
 				say("speaker: profile \"%s\" has too many enter bitfields\n", pname);
 				return false;
 			}
-			a->enter_bfs[a->enter_bf_count].value = le16(cnt + boff);
-			a->enter_bfs[a->enter_bf_count].field = le16(cnt + boff + 2u);
+			val = le16(cnt + boff);
+			field = le16(cnt + boff + 2u);
+			a->enter_bfs[a->enter_bf_count].value = val;
+			a->enter_bfs[a->enter_bf_count].field = field;
 			a->enter_bf_count++;
+			if (field == TFA_BF_GAIN_ATT) {
+				a->base_att = val <= TFA_ATT_MAX ? val : TFA_ATT_MAX;
+			}
 		} else {
 			if (a->exit_bf_count >= MAX_PROF_BFS) {
 				say("speaker: profile \"%s\" has too many exit bitfields\n", pname);
@@ -642,8 +681,7 @@ power_down_one(struct tfa_amp *a)
 
 	a->down_pending = true;
 	a->down_tries++;
-	/* best-effort mute first; continue straight to AMPE=0, PWDN=1 even if mute fails */
-	(void)register_write(a->address, TFA_VOL_REG, (uint16_t)(TFA_VOL_MUTE << 8));
+	/* On TFA9865/66, AMPE=0 is the hardware mute: go straight to AMPE=0, PWDN=1 on 0x00. */
 	if (!register_read(a->address, TFA_SYS_CONTROL0, &ctrl)) {
 		ctrl = 0x0001u;
 	}
@@ -665,7 +703,8 @@ power_down_one(struct tfa_amp *a)
 	if (a->down_tries > 1) {
 		say("speaker: THE AMPLIFIER %s IS POWERED DOWN, at try %u\n", a->where, a->down_tries);
 	}
-	a->volume = TFA_VOL_MUTE;
+	a->att = TFA_ATT_MAX;
+	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
 	a->down_pending = false;
 	a->down_tries = 0;
 	a->started = false;
@@ -681,7 +720,7 @@ power_down_now(const char *why)
 	for (unsigned i = 0; i < 2; i++) {
 		struct tfa_amp *a = &amps[i];
 
-		if (!a->prepared && !a->started && !a->down_pending) {
+		if (!a->touched && !a->prepared && !a->started && !a->down_pending) {
 			continue;
 		}
 		(void)power_down_one(a);
@@ -754,12 +793,15 @@ reset_pins_restore(bool force_low_on_pending)
 	}
 }
 
-/* ---- TFA9865 initialization & lifecycle ------------------------------------------------------------ */
+/* ---- TFA9865/TFA9866 initialization & lifecycle ---------------------------------------------------- */
 
-static const struct {
+struct tfa_reg_init {
 	uint8_t reg;
 	uint16_t val;
-} tfa986x_defaults[] = {
+};
+
+/* Variant 0x00013a65 / 0x00103a65 (and native 0x9865 rev 0x3a65) */
+static const struct tfa_reg_init tfa986x_defaults_3a65[] = {
 	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x50, 0xc000 }, { 0x5a, 0x5f4c },
 	{ 0x5b, 0x74e2 }, { 0x5c, 0x302b }, { 0x5f, 0x00a0 }, { 0x62, 0x05c4 },
 	{ 0x63, 0x80d4 }, { 0x67, 0x0066 }, { 0x68, 0x0820 }, { 0x74, 0x60f0 },
@@ -767,12 +809,78 @@ static const struct {
 	{ 0xd7, 0x1000 }, { 0xdd, 0x0036 },
 };
 
+/* Variant 0x00003a64 / 0x00013a64 (+ 0x76=0xbf00) */
+static const struct tfa_reg_init tfa986x_defaults_3a64[] = {
+	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x50, 0xc000 }, { 0x5a, 0x5f4c },
+	{ 0x5b, 0x74e2 }, { 0x5c, 0x302b }, { 0x5f, 0x00a0 }, { 0x62, 0x05c4 },
+	{ 0x63, 0x80d4 }, { 0x67, 0x0066 }, { 0x68, 0x0820 }, { 0x74, 0x60f0 },
+	{ 0x75, 0x0e00 }, { 0x76, 0xbf00 }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 },
+	{ 0xcf, 0x2cd7 }, { 0xd7, 0x1000 }, { 0xdd, 0x0036 },
+};
+
+/* Variant 0x00100b64 / 0x00110b64 */
+static const struct tfa_reg_init tfa986x_defaults_0b64[] = {
+	{ 0x00, 0xf241 }, { 0x02, 0x0c28 }, { 0x08, 0x009a }, { 0x50, 0xc000 },
+	{ 0x54, 0x10e0 }, { 0x5a, 0x5f5e }, { 0x5b, 0x74e2 }, { 0x5c, 0xb02b },
+	{ 0x5f, 0x00a0 }, { 0x62, 0x06c4 }, { 0x63, 0x80d4 }, { 0x65, 0x0c58 },
+	{ 0x67, 0x006e }, { 0x68, 0x0820 }, { 0x69, 0x0119 }, { 0x74, 0x6028 },
+	{ 0x75, 0x1daa }, { 0x76, 0xbe00 }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 },
+	{ 0xdd, 0x01b6 },
+};
+
+/* Variant 0x00110b65 / 0x00200b65 */
+static const struct tfa_reg_init tfa986x_defaults_0b65[] = {
+	{ 0x00, 0xf241 }, { 0x02, 0x0c28 }, { 0x08, 0x009a }, { 0x50, 0xc000 },
+	{ 0x54, 0x10e0 }, { 0x5a, 0x5f5e }, { 0x5b, 0x74e2 }, { 0x5c, 0xb02b },
+	{ 0x5f, 0x00a0 }, { 0x62, 0x06c4 }, { 0x63, 0x80d4 }, { 0x65, 0x0c58 },
+	{ 0x67, 0x006e }, { 0x68, 0x0820 }, { 0x69, 0x0119 }, { 0x74, 0x6028 },
+	{ 0x75, 0x1daa }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 }, { 0xdd, 0x01b6 },
+};
+
+static bool
+tfa986x_select_table(const struct tfa_amp *a, uint32_t vrev, const struct tfa_reg_init **table, size_t *count)
+{
+	switch (vrev) {
+	case 0x00013a65u:
+	case 0x00103a65u:
+		*table = tfa986x_defaults_3a65;
+		*count = sizeof(tfa986x_defaults_3a65) / sizeof(tfa986x_defaults_3a65[0]);
+		return true;
+	case 0x00003a64u:
+	case 0x00013a64u:
+		*table = tfa986x_defaults_3a64;
+		*count = sizeof(tfa986x_defaults_3a64) / sizeof(tfa986x_defaults_3a64[0]);
+		return true;
+	case 0x00100b64u:
+	case 0x00110b64u:
+		*table = tfa986x_defaults_0b64;
+		*count = sizeof(tfa986x_defaults_0b64) / sizeof(tfa986x_defaults_0b64[0]);
+		return true;
+	case 0x00110b65u:
+	case 0x00200b65u:
+		*table = tfa986x_defaults_0b65;
+		*count = sizeof(tfa986x_defaults_0b65) / sizeof(tfa986x_defaults_0b65[0]);
+		return true;
+	default:
+		if ((a->raw_r3 & 0x00ffu) == 0x0065u && vrev == 0x00003a65u) {
+			*table = tfa986x_defaults_3a65;
+			*count = sizeof(tfa986x_defaults_3a65) / sizeof(tfa986x_defaults_3a65[0]);
+			return true;
+		}
+		return false;
+	}
+}
+
 static bool
 tfa986x_specific(struct tfa_amp *a)
 {
+	const struct tfa_reg_init *table = NULL;
+	size_t table_count = 0;
 	uint16_t state = 0, seed = 0;
+	uint32_t vrev = a->rev;
 	unsigned tries;
 
+	a->touched = true;
 	if (!set_bf(a, TFA_BF_PWDN, 0) || !set_bf(a, TFA_BF_CLKS_EN, 0)) {
 		return false;
 	}
@@ -791,7 +899,50 @@ tfa986x_specific(struct tfa_amp *a)
 		power_down_now("TFA9865 did not enter init state");
 		return false;
 	}
-	/* Unlock protected register space (0x0f / 0xfb / 0xa0 / 0xa1). */
+	/* Resolve 32-bit variant revid from OTP/status bitfields (matching vendor tfa986x_specific). */
+	if ((a->rev & 0x00ffu) == 0x0066u) {
+		uint16_t f3b1 = 0, f090 = 0, f4f0 = 0, r06_hi = 0;
+
+		if (!get_bf(a, TFA_BF_VAR_F3B1, &f3b1)) {
+			power_down_now("TFA9866 variant bitfield 0xf3b1 could not be read");
+			return false;
+		}
+		if (f3b1 != 0) {
+			vrev -= 1u;
+			if (!get_bf(a, TFA_BF_VAR_F090, &f090) || !get_bf(a, TFA_BF_VAR_F4F0, &f4f0)) {
+				power_down_now("TFA9866 variant bitfields 0xf090/0xf4f0 could not be read");
+				return false;
+			}
+			if (f090 == 0) {
+				vrev |= 0x00010000u;
+			} else if (f4f0 == 0) {
+				vrev |= 0x00100000u;
+			}
+			if (f4f0 != 0) {
+				vrev -= 1u;
+			}
+		}
+		if (!get_bf(a, TFA_BF_REV_SUB, &r06_hi)) {
+			power_down_now("TFA9866 sub-revision bitfield 0x0687 could not be read");
+			return false;
+		}
+		vrev += (uint32_t)(r06_hi & 3u) << 20;
+		say("speaker: the amplifier %s: variant fields f3b1=%u f090=%u f4f0=%u 0687=%#x -> revid 0x%08x\n",
+		    a->where, f3b1, f090, f4f0, r06_hi, vrev);
+	}
+	a->variant_rev = vrev;
+	if (!tfa986x_select_table(a, vrev, &table, &table_count)) {
+		say("speaker: the amplifier %s: unsupported TFA986x variant 0x%08x: refusing to enable output\n",
+		    a->where, vrev);
+		power_down_now("unsupported TFA986x variant");
+		return false;
+	}
+	/*
+	 * Unlock protected register space (0x0f / 0xfb / 0xa0 / 0xa1).
+	 * On TFA986x (matching vendor tfa98xx_key2_v6 with [tfa+0x160]=1), do NOT
+	 * clear 0x0f back to 0x0000 after unlocking 0xa1: doing so re-locks protected
+	 * registers such as 0xcf bit 13 before the variant default table is written.
+	 */
 	if (!put_raw(a, TFA_KEY2_PROTECT, 0x5a6bu, false) ||
 	    !get(a, TFA_KEY_SEED, &seed)) {
 		if (!broken) {
@@ -801,12 +952,11 @@ tfa986x_specific(struct tfa_amp *a)
 	}
 	if (!put_raw(a, TFA_KEY_PROTECT_A0, (uint16_t)(seed ^ 0x005au), false) ||
 	    !put_raw(a, TFA_KEY2_PROTECT, 0x5a6bu, false) ||
-	    !put_raw(a, TFA_KEY_PROTECT_A1, 0x005au, false) ||
-	    !put_raw(a, TFA_KEY2_PROTECT, 0x0000u, false)) {
+	    !put_raw(a, TFA_KEY_PROTECT_A1, 0x005au, false)) {
 		return false;
 	}
-	for (unsigned i = 0; i < sizeof(tfa986x_defaults) / sizeof(tfa986x_defaults[0]); i++) {
-		if (!put_raw(a, tfa986x_defaults[i].reg, tfa986x_defaults[i].val, true)) {
+	for (size_t i = 0; i < table_count; i++) {
+		if (!put_raw(a, table[i].reg, table[i].val, true)) {
 			return false;
 		}
 	}
@@ -832,18 +982,30 @@ tfa986x_specific(struct tfa_amp *a)
 }
 
 static bool
-faulty(struct tfa_amp *a, uint16_t *r10, uint16_t *r11)
+faulty(struct tfa_amp *a, uint16_t *r10, uint16_t *r11, uint16_t *r13)
 {
-	if (!get(a, TFA_STATUS0, r10) || !get(a, TFA_STATUS1, r11)) {
+	if (!get(a, TFA_STATUS0, r10) || !get(a, TFA_STATUS1, r11) || !get(a, TFA_STATUS3, r13)) {
 		*r10 = 0x0000u;
 		*r11 = 0x0000u;
+		*r13 = 0x0000u;
 		return true;
 	}
 	if (!(*r10 & TFA_STATUS0_OT) || !(*r10 & TFA_STATUS0_UV) || !(*r10 & TFA_STATUS0_OV) ||
-	    (*r10 & TFA_STATUS0_CURR_HIGH) || (*r10 & TFA_STATUS0_OCP) || !(*r11 & TFA_STATUS1_CLKS)) {
+	    (*r10 & TFA_STATUS0_CURR_HIGH) || (*r10 & TFA_STATUS0_OCP) ||
+	    !(*r11 & TFA_STATUS1_CLKS) || !(*r11 & TFA_STATUS1_PLLS) ||
+	    (*r11 & (TFA_STATUS1_TDMLUTER | TFA_STATUS1_TDMER)) ||
+	    (*r13 & TFA_STATUS3_BODNOK)) {
 		return true;
 	}
 	return false;
+}
+
+static bool
+tfa986x_rev_ok(uint16_t r3, uint16_t rev)
+{
+	uint16_t low = rev & 0x00ffu;
+
+	return (r3 & 0xff00u) == 0x9800u && (low == 0x0065u || low == 0x0066u);
 }
 
 static uint16_t
@@ -853,149 +1015,234 @@ tfa_rev_decode(uint16_t r3, uint16_t r6)
 }
 
 static bool
-set_volume_one(struct tfa_amp *a, uint16_t vol)
+set_att_one(struct tfa_amp *a, uint16_t att)
 {
-	if (vol > TFA_VOL_MUTE) {
-		vol = TFA_VOL_MUTE;
+	if (att > TFA_ATT_MAX) {
+		att = TFA_ATT_MAX;
 	}
-	if (broken || !set_bf(a, TFA_BF_VOL, vol)) {
+	if (broken || !set_bf(a, TFA_BF_GAIN_ATT, att)) {
 		return false;
 	}
-	a->volume = vol;
+	a->att = att;
+	return true;
+}
+
+static bool
+apply_enter_profile(struct tfa_amp *a)
+{
+	for (unsigned b = 0; b < a->enter_bf_count; b++) {
+		if (!set_bf(a, a->enter_bfs[b].field, a->enter_bfs[b].value)) {
+			return false;
+		}
+	}
+	a->profile_entered = true;
+	return true;
+}
+
+static bool
+healthy_locked(void)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		struct tfa_amp *a = &amps[i];
+		uint16_t r10, r11, r13;
+
+		if (broken) {
+			return false;
+		}
+		if (!a->started) {
+			continue;
+		}
+		if (faulty(a, &r10, &r11, &r13)) {
+			say("speaker: the amplifier %s: fault (0x10=0x%04x, 0x11=0x%04x, 0x13=0x%04x)\n",
+			    a->where, r10, r11, r13);
+			power_down_now("a TFA9865 reports a fault");
+			return false;
+		}
+	}
 	return true;
 }
 
 bool
 hakios_speaker_tfa9865_prepare(const uint8_t *cnt, uint64_t size)
 {
+	bool ok = false;
+
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9865) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-tfa9865\", or its SoC file has no pins { }\n");
 		return false;
 	}
+	lck_mtx_lock(&speaker_lock);
 	if (!wired()) {
 		say("speaker: the board file does not say which pins the amplifiers are on (speaker { })\n");
-		return false;
+		goto out;
 	}
 	if (tlmm == 0) {
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	}
 	broken = false;
+	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
 	for (unsigned i = 0; i < 2; i++) {
+		amps[i].raw_r3 = 0;
+		amps[i].rev = 0;
+		amps[i].variant_rev = 0;
+		amps[i].base_att = TFA_ATT_DEFAULT;
+		amps[i].att = TFA_ATT_MAX;
+		amps[i].touched = false;
 		amps[i].prepared = false;
 		amps[i].started = false;
+		amps[i].profile_entered = false;
 		amps[i].down_pending = false;
 		amps[i].down_tries = 0;
-		amps[i].volume = TFA_VOL_MUTE;
 	}
 	say("speaker: preparing TFA9865 amplifiers from tfa98xx.cnt; pins as found:\n");
 	show_pins();
 	if (!cnt_parse(cnt, size)) {
-		return false;
+		goto out;
 	}
 	reset_pins_pulse();
 	for (unsigned i = 0; i < 2; i++) {
 		struct tfa_amp *a = &amps[i];
 		uint16_t r3 = 0, r6 = 0, rev;
+		bool got_r3 = false;
 
-		if (!get(a, TFA_REV, &r3) || !get(a, TFA_REV_EXTRA, &r6)) {
+		for (unsigned tries = 0; tries < 5; tries++) {
+			if (register_read(a->address, TFA_REV, &r3)) {
+				got_r3 = true;
+				break;
+			}
+			wait_ms(2);
+		}
+		if (!got_r3 || !get(a, TFA_REV_EXTRA, &r6)) {
 			say("speaker: nobody at I2C address %#x: not powered, or not there\n", a->address);
 			power_down_now("a TFA9865 amplifier does not answer");
 			reset_pins_restore(true);
-			return false;
+			goto out;
 		}
 		rev = tfa_rev_decode(r3, r6);
+		a->raw_r3 = r3;
+		a->rev = rev;
 		say("speaker: the amplifier %s: reg03=0x%04x reg06=0x%04x -> rev 0x%04x\n", a->where, r3, r6, rev);
-		if ((r3 & 0xff00u) != 0x9800u || (rev & 0x00ffu) != 0x0065u) {
-			say("speaker: the amplifier %s is not a TFA9865 (rev 0x%04x)\n", a->where, rev);
+		if (!tfa986x_rev_ok(r3, rev)) {
+			say("speaker: the amplifier %s is not a TFA9865/TFA9866 (rev 0x%04x)\n", a->where, rev);
 			power_down_now("unexpected TFA chip ID");
 			reset_pins_restore(true);
-			return false;
+			goto out;
 		}
-		a->prepared = true;
 		if (!tfa986x_specific(a)) {
 			reset_pins_restore(true);
-			return false;
+			goto out;
 		}
 		for (unsigned b = 0; b < a->dev_bf_count; b++) {
 			if (!set_bf(a, a->dev_bfs[b].field, a->dev_bfs[b].value)) {
 				reset_pins_restore(true);
-				return false;
+				goto out;
 			}
 		}
-		for (unsigned b = 0; b < a->enter_bf_count; b++) {
-			if (!set_bf(a, a->enter_bfs[b].field, a->enter_bfs[b].value)) {
-				reset_pins_restore(true);
-				return false;
-			}
-		}
-		if (!set_volume_one(a, TFA_VOL_MUTE) || !set_bf(a, TFA_BF_AMPE, 0) || !set_bf(a, TFA_BF_PWDN, 1)) {
+		if (!apply_enter_profile(a)) {
 			reset_pins_restore(true);
-			return false;
+			goto out;
 		}
+		if (!set_att_one(a, TFA_ATT_MAX) || !set_bf(a, TFA_BF_AMPE, 0) || !set_bf(a, TFA_BF_PWDN, 1)) {
+			reset_pins_restore(true);
+			goto out;
+		}
+		a->prepared = true;
 	}
 	say("speaker: BOTH TFA9865 AMPLIFIERS ARE CONFIGURED from tfa98xx.cnt: powered down, muted\n");
-	return true;
+	ok = true;
+out:
+	lck_mtx_unlock(&speaker_lock);
+	return ok;
 }
 
 bool
 hakios_speaker_tfa9865_start(void)
 {
+	bool ok = false;
+
+	lck_mtx_lock(&speaker_lock);
 	if (broken || !amps[0].prepared || !amps[1].prepared) {
-		return false;
+		goto out;
 	}
+	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
 	for (unsigned i = 0; i < 2; i++) {
 		struct tfa_amp *a = &amps[i];
-		uint16_t clks = 0, r10 = 0, r11 = 0;
+		uint16_t r10 = 0, r11 = 0, r13 = 0;
 		unsigned tries;
 
 		say("speaker: the amplifier %s: starting (SBSL=1, PWDN=0)\n", a->where);
+		if (!a->profile_entered && !apply_enter_profile(a)) {
+			goto out;
+		}
 		a->started = true;
-		if (!set_volume_one(a, TFA_VOL_MUTE) || !set_bf(a, TFA_BF_SBSL, 1) || !set_bf(a, TFA_BF_PWDN, 0)) {
-			return false;
+		if (!set_att_one(a, TFA_ATT_MAX) || !set_bf(a, TFA_BF_AMPE, 0) ||
+		    !set_bf(a, TFA_BF_SBSL, 1) || !set_bf(a, TFA_BF_PWDN, 0)) {
+			goto out;
 		}
 		for (tries = 0; tries < TFA_POLL_TRIES; tries++) {
-			if (!get_bf(a, TFA_BF_CLKS, &clks)) {
-				power_down_now("clock-stable status could not be read");
-				return false;
+			if (!get(a, TFA_STATUS1, &r11)) {
+				power_down_now("clock/PLL status could not be read");
+				goto out;
 			}
-			if (clks == 1u) {
+			if ((r11 & (TFA_STATUS1_CLKS | TFA_STATUS1_PLLS)) == (TFA_STATUS1_CLKS | TFA_STATUS1_PLLS)) {
 				break;
 			}
 			wait_ms(1);
 		}
 		if (tries == TFA_POLL_TRIES) {
-			say("speaker: the amplifier %s: clock did not become stable (0x11[0] == 0)\n", a->where);
-			power_down_now("TFA9865 clock not stable");
-			return false;
+			say("speaker: the amplifier %s: clock/PLL did not lock (0x11=0x%04x)\n", a->where, r11);
+			power_down_now("TFA9865 clock/PLL not stable");
+			goto out;
 		}
 		if (!set_bf(a, TFA_BF_AMPE, 1)) {
-			return false;
+			goto out;
 		}
-		if (faulty(a, &r10, &r11)) {
-			say("speaker: the amplifier %s: fault after start (0x10=0x%04x, 0x11=0x%04x)\n", a->where, r10, r11);
+		if (faulty(a, &r10, &r11, &r13)) {
+			say("speaker: the amplifier %s: fault after start (0x10=0x%04x, 0x11=0x%04x, 0x13=0x%04x)\n",
+			    a->where, r10, r11, r13);
 			power_down_now("a TFA9865 reports a fault");
-			return false;
+			goto out;
 		}
-		say("speaker: THE AMPLIFIER %s RUNS, muted (0x10=0x%04x, 0x11=0x%04x)\n", a->where, r10, r11);
+		say("speaker: THE AMPLIFIER %s RUNS, at max analog attenuation (0x5f[9:5]=0x%02x, 0x10=0x%04x, 0x11=0x%04x, 0x13=0x%04x)\n",
+		    a->where, a->att, r10, r11, r13);
 	}
-	return true;
+	ok = true;
+out:
+	lck_mtx_unlock(&speaker_lock);
+	return ok;
 }
 
 bool
 hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 {
-	uint32_t target = (below + 2u) / 4u;    /* eighths of a dB -> half-dB steps (rounded) */
-	uint16_t r10, r11;
+	uint32_t max_hw0, max_hw1, max_hw_steps, req_steps, hw_steps, hw_below, rem_below;
+	uint16_t target[2], r10, r11, r13;
+	bool ok = false;
 
-	if (target > TFA_VOL_MUTE) {
-		target = TFA_VOL_MUTE;
+	lck_mtx_lock(&speaker_lock);
+	if (below < TFA_MIN_BELOW_NO_DSP) {
+		say("speaker: clamping TFA986x volume floor to -%u dB (no TFADSP excursion protection)\n",
+		    TFA_MIN_BELOW_NO_DSP / 8u);
+		below = TFA_MIN_BELOW_NO_DSP;
 	}
+	/* Preserve L/R container calibration by applying identical analog steps relative to each amp's base_att. */
+	max_hw0 = amps[0].base_att < TFA_ATT_MAX ? TFA_ATT_MAX - amps[0].base_att : 0u;
+	max_hw1 = amps[1].base_att < TFA_ATT_MAX ? TFA_ATT_MAX - amps[1].base_att : 0u;
+	max_hw_steps = max_hw0 < max_hw1 ? max_hw0 : max_hw1;
+	req_steps = (below + 2u) / 4u;          /* eighths of a dB -> 0.5 dB analog steps */
+	hw_steps = req_steps > max_hw_steps ? max_hw_steps : req_steps;
+	hw_below = hw_steps * 4u;
+	rem_below = below > hw_below ? below - hw_below : 0u;
+	__atomic_store_n(&digital_below, rem_below, __ATOMIC_RELEASE);
+
 	for (unsigned i = 0; i < 2; i++) {
 		if (broken || !amps[i].started) {
-			return false;
+			goto out;
 		}
-		say("speaker: the amplifier %s: volume to -%u.%u dB (reg 0x51[15:8]=0x%02x), up to 6 dB per %u ms\n",
-		    amps[i].where, target / 2u, (target & 1u) * 5u, target, step_ms);
+		target[i] = (uint16_t)(amps[i].base_att + hw_steps);
+		say("speaker: the amplifier %s: attenuation to -%u.%03u dB (analog 0x5f[9:5]=0x%02x = -%u.%u dB below profile 0x%02x, digital -%u.%03u dB), up to 6 dB per %u ms\n",
+		    amps[i].where, below / 8u, (below % 8u) * 125u, target[i], hw_steps / 2u, (hw_steps & 1u) * 5u,
+		    amps[i].base_att, rem_below / 8u, (rem_below % 8u) * 125u, step_ms);
 	}
 	for (;;) {
 		bool moved = false;
@@ -1004,22 +1251,22 @@ hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 			struct tfa_amp *a = &amps[i];
 			uint32_t next;
 
-			if (a->volume == target) {
+			if (a->att == target[i]) {
 				continue;
 			}
-			if (a->volume > target) {
-				next = (a->volume - target > TFA_VOL_STEP) ? (uint32_t)a->volume - TFA_VOL_STEP : target;
+			if (a->att > target[i]) {
+				next = (a->att - target[i] > TFA_ATT_STEP) ? (uint32_t)a->att - TFA_ATT_STEP : target[i];
 			} else {
-				next = (target - a->volume > TFA_VOL_STEP) ? (uint32_t)a->volume + TFA_VOL_STEP : target;
+				next = (target[i] - a->att > TFA_ATT_STEP) ? (uint32_t)a->att + TFA_ATT_STEP : target[i];
 			}
-			if (!set_volume_one(a, (uint16_t)next)) {
-				return false;
+			if (!set_att_one(a, (uint16_t)next)) {
+				goto out;
 			}
-			if (step_ms >= 10 && faulty(a, &r10, &r11)) {
-				say("speaker: the amplifier %s: fault during fade (0x10=0x%04x, 0x11=0x%04x)\n",
-				    a->where, r10, r11);
+			if (faulty(a, &r10, &r11, &r13)) {
+				say("speaker: the amplifier %s: fault during fade (0x10=0x%04x, 0x11=0x%04x, 0x13=0x%04x)\n",
+				    a->where, r10, r11, r13);
 				power_down_now("a TFA9865 reports a fault");
-				return false;
+				goto out;
 			}
 			moved = true;
 		}
@@ -1030,64 +1277,68 @@ hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 			wait_ms(step_ms);
 		}
 	}
-	return hakios_speaker_tfa9865_healthy();
+	ok = healthy_locked();
+out:
+	lck_mtx_unlock(&speaker_lock);
+	return ok;
+}
+
+uint32_t
+hakios_speaker_tfa9865_digital_below(void)
+{
+	return __atomic_load_n(&digital_below, __ATOMIC_ACQUIRE);
 }
 
 bool
 hakios_speaker_tfa9865_healthy(void)
 {
-	for (unsigned i = 0; i < 2; i++) {
-		struct tfa_amp *a = &amps[i];
-		uint16_t r10, r11;
+	bool ok;
 
-		if (broken) {
-			return false;
-		}
-		if (!a->started) {
-			continue;
-		}
-		if (faulty(a, &r10, &r11)) {
-			say("speaker: the amplifier %s: fault (0x10=0x%04x, 0x11=0x%04x)\n", a->where, r10, r11);
-			power_down_now("a TFA9865 reports a fault");
-			return false;
-		}
-	}
-	return true;
+	lck_mtx_lock(&speaker_lock);
+	ok = healthy_locked();
+	lck_mtx_unlock(&speaker_lock);
+	return ok;
 }
 
 /*
- * TFA9865 relies on DSP speaker protection (tfa_container / TFADSP) rather than a host register
- * temperature/vbat attenuation table; verify status health here and return 0 extra attenuation.
+ * Without TFADSP excursion/thermal feedback, host board/guard.c and TFA_MIN_BELOW_NO_DSP limit
+ * acoustic power while this monitor polls hardware fault status (0x10, 0x11, 0x13).
  */
 uint32_t
 hakios_speaker_tfa9865_monitor(bool tell)
 {
+	lck_mtx_lock(&speaker_lock);
 	for (unsigned i = 0; i < 2; i++) {
 		struct tfa_amp *a = &amps[i];
-		uint16_t r10, r11;
+		uint16_t r10, r11, r13;
 
 		if (broken || !a->started) {
 			continue;
 		}
-		if (faulty(a, &r10, &r11)) {
-			say("speaker: the amplifier %s: monitor fault (0x10=0x%04x, 0x11=0x%04x)\n", a->where, r10, r11);
+		if (faulty(a, &r10, &r11, &r13)) {
+			say("speaker: the amplifier %s: monitor fault (0x10=0x%04x, 0x11=0x%04x, 0x13=0x%04x)\n",
+			    a->where, r10, r11, r13);
 			power_down_now("a TFA9865 reports a fault");
+			lck_mtx_unlock(&speaker_lock);
 			return 0;
 		}
 		if (tell) {
-			say("speaker: the amplifier %s: healthy (0x10=0x%04x, 0x11=0x%04x, vol 0x%02x)\n",
-			    a->where, r10, r11, a->volume);
+			say("speaker: the amplifier %s: healthy (0x10=0x%04x, 0x11=0x%04x, 0x13=0x%04x, att 0x%02x)\n",
+			    a->where, r10, r11, r13, a->att);
 		}
 	}
+	lck_mtx_unlock(&speaker_lock);
 	return 0;
 }
 
 void
 hakios_speaker_tfa9865_stop(void)
 {
+	lck_mtx_lock(&speaker_lock);
 	if (broken) {
 		power_down_again();
 		reset_pins_restore(true);
+		lck_mtx_unlock(&speaker_lock);
 		return;
 	}
 	for (unsigned i = 0; i < 2; i++) {
@@ -1098,38 +1349,60 @@ hakios_speaker_tfa9865_stop(void)
 			continue;
 		}
 		say("speaker: stopping TFA9865 amplifier %s\n", a->where);
-		while (a->volume < TFA_VOL_MUTE) {
-			uint16_t next = (uint16_t)(a->volume + TFA_VOL_STEP > TFA_VOL_MUTE ?
-			    TFA_VOL_MUTE : a->volume + TFA_VOL_STEP);
+		while (a->att < TFA_ATT_MAX) {
+			uint16_t next = (uint16_t)(a->att + TFA_ATT_STEP > TFA_ATT_MAX ?
+			    TFA_ATT_MAX : a->att + TFA_ATT_STEP);
 
-			if (!set_volume_one(a, next)) {
+			if (!set_att_one(a, next)) {
+				if (!broken) {
+					power_down_now("attenuation ramp failed during stop");
+				}
 				reset_pins_restore(true);
+				lck_mtx_unlock(&speaker_lock);
 				return;
 			}
 			wait_ms(1);
 		}
 		if (!set_bf(a, TFA_BF_AMPE, 0)) {
+			if (!broken) {
+				power_down_now("AMPE=0 failed during stop");
+			}
 			reset_pins_restore(true);
+			lck_mtx_unlock(&speaker_lock);
 			return;
 		}
 		if (!get(a, TFA_BST_CTRL, &r5b) || !get(a, TFA_STATUS1, &r11)) {
 			power_down_now("stop status registers could not be read");
 			reset_pins_restore(true);
+			lck_mtx_unlock(&speaker_lock);
 			return;
 		}
-		if ((r5b & 0x8000u) != 0 && (r11 & TFA_STATUS1_PDN_STATE) != 0) {
+		if ((a->raw_r3 & 0x00ffu) == 0x0066u && (r5b & 0x8000u) != 0 && (r11 & TFA_STATUS1_PDN_STATE) != 0) {
 			uint16_t saved_q = 0;
 
-			if (!get_bf(a, TFA_BF_PDN_QUIRK, &saved_q) ||
-			    !set_bf(a, TFA_BF_PDN_QUIRK, 3u) ||
+			if (!get_bf(a, TFA_BF_PDN_QUIRK, &saved_q)) {
+				power_down_now("TFA9866 power-down quirk register 0x7c could not be read");
+				reset_pins_restore(true);
+				lck_mtx_unlock(&speaker_lock);
+				return;
+			}
+			if (!set_bf(a, TFA_BF_PDN_QUIRK, 3u) ||
 			    !set_bf(a, TFA_BF_PWDN, 1u) ||
 			    !set_bf(a, TFA_BF_PDN_QUIRK, saved_q)) {
+				if (!broken) {
+					power_down_now("TFA9866 power-down quirk write failed");
+				}
 				reset_pins_restore(true);
+				lck_mtx_unlock(&speaker_lock);
 				return;
 			}
 		} else {
 			if (!set_bf(a, TFA_BF_PWDN, 1u)) {
+				if (!broken) {
+					power_down_now("PWDN=1 failed during stop");
+				}
 				reset_pins_restore(true);
+				lck_mtx_unlock(&speaker_lock);
 				return;
 			}
 		}
@@ -1137,18 +1410,42 @@ hakios_speaker_tfa9865_stop(void)
 			say("speaker: the amplifier %s: 0x00=0x%04x after power-down\n", a->where, r00);
 			power_down_now("TFA9865 did not confirm power-down");
 			reset_pins_restore(true);
+			lck_mtx_unlock(&speaker_lock);
 			return;
 		}
 		for (unsigned b = 0; b < a->exit_bf_count; b++) {
 			if (!set_bf(a, a->exit_bfs[b].field, a->exit_bfs[b].value)) {
+				if (!broken) {
+					power_down_now("exit profile bitfield failed during stop");
+				}
 				reset_pins_restore(true);
+				lck_mtx_unlock(&speaker_lock);
 				return;
 			}
 		}
 		a->started = false;
+		a->profile_entered = false;
 		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
 	}
-	reset_pins_restore(false);
+	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
+	/* Keep reset pins asserted high through standby so a subsequent start() can resume without resetting the chips. */
+	lck_mtx_unlock(&speaker_lock);
+}
+
+void
+hakios_speaker_tfa9865_release(void)
+{
+	lck_mtx_lock(&speaker_lock);
+	for (unsigned i = 0; i < 2; i++) {
+		amps[i].prepared = false;
+		amps[i].started = false;
+		amps[i].profile_entered = false;
+		if (!amps[i].down_pending) {
+			amps[i].touched = false;
+		}
+	}
+	reset_pins_restore(true);
+	lck_mtx_unlock(&speaker_lock);
 }
 
 void
@@ -1158,15 +1455,15 @@ hakios_speaker_tfa9865_quiesce(void)
 	struct i2c_gpio as_found;
 
 	for (unsigned i = 0; i < 2; i++) {
-		any |= amps[i].started || amps[i].down_pending;
+		any |= amps[i].touched || amps[i].prepared || amps[i].started || amps[i].down_pending;
 		any_reset |= amps[i].reset_saved;
 	}
-	if ((!any && !any_reset) || tlmm == 0) {
+	interrupted = in_transaction;
+	if ((!any && !any_reset && !interrupted) || tlmm == 0) {
 		return;
 	}
 	leaving = true;
 	hushed = false;
-	interrupted = in_transaction;
 	as_found = i2c_bus;
 	if (any) {
 		power_down_now("the kernel is on its way out");
@@ -1190,7 +1487,7 @@ show_amplifiers(void)
 		{ TFA_SYS_CONTROL0, "sys_control0" },
 		{ TFA_STATUS0, "status0" },
 		{ TFA_STATUS1, "status1" },
-		{ TFA_VOL_REG, "volume" },
+		{ TFA_GAIN_REG, "gain_att" },
 	};
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1203,7 +1500,7 @@ show_amplifiers(void)
 		(void)register_read(amps[i].address, TFA_REV_EXTRA, &r6);
 		say("speaker: the amplifier %s is there: reg03=0x%04x reg06=0x%04x (rev 0x%04x%s)\n",
 		    amps[i].where, r3, r6, tfa_rev_decode(r3, r6),
-		    ((r3 & 0xff00u) == 0x9800u && (tfa_rev_decode(r3, r6) & 0xffu) == 0x65u) ? ", TFA9865" : "");
+		    tfa986x_rev_ok(r3, tfa_rev_decode(r3, r6)) ? ", TFA9865/66" : "");
 		for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
 			if (register_read(amps[i].address, regs[r].reg, &val)) {
 				say("speaker:   register 0x%02x (%s) = 0x%04x\n", regs[r].reg, regs[r].name, val);
@@ -1236,6 +1533,7 @@ show_power(void)
 static void
 probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	lck_mtx_lock(&speaker_lock);
 	if (tlmm == 0) {
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	}
@@ -1247,6 +1545,7 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 		show_amplifiers();
 	}
 	say("speaker: done\n");
+	lck_mtx_unlock(&speaker_lock);
 	thread_terminate(current_thread());
 }
 

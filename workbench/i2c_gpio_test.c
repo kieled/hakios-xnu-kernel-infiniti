@@ -264,8 +264,28 @@ clock_held_for_good(void)
 	i2c_gpio_stop(&bus);
 	i2c_gpio_give_back(&bus);
 	absolutetime_to_nanoseconds(mach_absolute_time() - start, &taken);
-	CHECK(device.reg[0x30] != 0x99 || !acked, "not written as if nothing happened");
+	CHECK(!acked && device.reg[0x30] != 0x99, "stretch timeout fails write: acked=%d reg=%#x", acked, device.reg[0x30]);
 	CHECK(taken < 1000000000ull, "given up within a second: %llu ns", (unsigned long long)taken);
+}
+
+/* read_regs fails cleanly without overwriting output bytes if SCL stays stretched low */
+static void
+read_stretch_timeout(void)
+{
+	uint8_t out[2] = { 0xaa, 0xbb };
+	struct i2c_gpio slow = { .sda = SDA, .scl = SCL, .half_bit_us = 10 };
+
+	a_bus();
+	CHECK(i2c_gpio_take(&slow), "slow bus taken");
+	CHECK(i2c_gpio_read_regs(&slow, ADDRESS, 0x10, out, 2) && out[0] == 0x31 && out[1] == 0x34,
+	    "slow bus reads normally: %#x %#x", out[0], out[1]);
+	out[0] = 0xaa;
+	out[1] = 0xbb;
+	device.stretch = 1000000;
+	CHECK(!i2c_gpio_read_regs(&slow, ADDRESS, 0x10, out, 2), "stretch timeout fails read_regs");
+	CHECK(out[0] == 0xaa && out[1] == 0xbb, "output bytes untouched on stretch timeout: %#x %#x", out[0], out[1]);
+	i2c_gpio_give_back(&slow);
+	never();
 }
 
 /* the pins go back to whatever they were, not to one fixed setting */
@@ -324,7 +344,8 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "a_write", a_write }, { "a_read", a_read }, { "every_bit", every_bit }, { "nobody_there", nobody_there },
 		{ "not_at_rest", not_at_rest }, { "stuck_midbyte", stuck_midbyte }, { "stuck_for_good", stuck_for_good },
-		{ "clock_held", clock_held }, { "clock_held_for_good", clock_held_for_good }, { "stuck_nine_clocks", stuck_nine_clocks }, { "given_back", given_back },
+		{ "clock_held", clock_held }, { "clock_held_for_good", clock_held_for_good }, { "read_stretch_timeout", read_stretch_timeout },
+		{ "stuck_nine_clocks", stuck_nine_clocks }, { "given_back", given_back },
 		{ "registers", registers },
 	};
 

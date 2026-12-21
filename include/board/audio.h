@@ -88,8 +88,10 @@ bool hakios_speaker_tfa9865_start(void);
 bool hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms);
 bool hakios_speaker_tfa9865_healthy(void);
 void hakios_speaker_tfa9865_stop(void);
+void hakios_speaker_tfa9865_release(void);
 void hakios_speaker_tfa9865_quiesce(void);
 uint32_t hakios_speaker_tfa9865_monitor(bool tell);
+uint32_t hakios_speaker_tfa9865_digital_below(void);
 
 /*
  * The speakers' guard (bsd/dev/board/guard.c): what the samples go through in the feeder on their
@@ -174,10 +176,12 @@ bool hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint
     uint32_t length, uint32_t wait_ms, struct hakios_gpr_answer *answer);
 void hakios_adsp_gpr_events(hakios_gpr_events_t handler);
 bool hakios_adsp_gpr_ready(void);
+void hakios_adsp_audio_cancel(bool cancel);
 
 void hakios_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */
 void hakios_sound_dsp_down(void);      /* before the DSP is shut down at the run's end: everything of the sound's stopped */
 void hakios_sound_quiesce(void);       /* on a panic's way out: the amplifiers off, without sleeping */
+void hakios_sound_quiesce_dsp_off(void); /* once the audio DSP is confirmed off: restore retained SMMU/TDM state without sleeping */
 /* the microphones' part of the memory the DSP sees (board/sound.c): false if it cannot be had; given back with _put() */
 bool hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes);
 void hakios_audio_dsp_memory_put(void);

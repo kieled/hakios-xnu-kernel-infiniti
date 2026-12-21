@@ -179,11 +179,20 @@ void hakios_adsp_apr_events(hakios_apr_events_t handler __unused) { }
 
 /* GPR transport stub: records sent commands and replies with BASIC_RSP or MAP_MEM_RSP */
 static struct {
-	uint32_t src_port, dst_port, opcode, length;
+	uint32_t src_port, dst_port, token, opcode, length;
 	uint8_t payload[512];
-} gpr_heard[16];
+} gpr_heard[32];
 static unsigned gpr_asked;
 static hakios_gpr_events_t gpr_event_cb;
+static bool gpr_reject_generic_container;
+static uint32_t gpr_fail_opcode;
+static bool audio_cancel_state;
+
+void
+hakios_adsp_audio_cancel(bool cancel)
+{
+	audio_cancel_state = cancel;
+}
 
 bool
 hakios_adsp_gpr_ready(void)
@@ -197,14 +206,21 @@ hakios_adsp_gpr_events(hakios_gpr_events_t handler)
 	gpr_event_cb = handler;
 }
 
+static uint32_t
+read_le32_stub(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 bool
 hakios_adsp_gpr(uint32_t src_port, uint32_t dst_port, uint32_t token, uint32_t opcode, const void *payload,
     uint32_t length, uint32_t wait_ms, struct hakios_gpr_answer *answer)
 {
-	unsigned n = gpr_asked++ % 16;
+	unsigned n = gpr_asked++ % 32;
 
 	gpr_heard[n].src_port = src_port;
 	gpr_heard[n].dst_port = dst_port;
+	gpr_heard[n].token = token;
 	gpr_heard[n].opcode = opcode;
 	gpr_heard[n].length = length;
 	if (payload != NULL && length > 0) {
@@ -215,6 +231,31 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dst_port, uint32_t token, uint32_t o
 	}
 	memset(answer, 0, sizeof(*answer));
 	answer->token = token;
+	if (gpr_fail_opcode != 0 && opcode == gpr_fail_opcode) {
+		answer->opcode = GPR_BASIC_RSP_RESULT;
+		answer->length = 8;
+		answer->copied = 8;
+		answer->words[0] = opcode;
+		answer->words[1] = 1u;  /* AR_EFAILED */
+		return true;
+	}
+	if (opcode == APM_CMD_GRAPH_OPEN && payload != NULL && length >= 16u + 64u + 144u) {
+		const uint8_t *c = (const uint8_t *)payload + 16 + 64;
+		uint32_t cap0 = read_le32_stub(c + 40), cap1 = read_le32_stub(c + 100);
+		bool ok_generic = (cap0 == AR_CONTAINER_TYPE_GENERIC && cap1 == AR_CONTAINER_TYPE_GENERIC);
+		bool ok_legacy = (cap0 == 1u && cap1 == 3u);
+
+		answer->opcode = GPR_BASIC_RSP_RESULT;
+		answer->length = 8;
+		answer->copied = 8;
+		answer->words[0] = opcode;
+		if (gpr_reject_generic_container) {
+			answer->words[1] = ok_legacy ? 0u : 1u;
+		} else {
+			answer->words[1] = ok_generic ? 0u : 1u;
+		}
+		return true;
+	}
 	if (opcode == APM_CMD_SHARED_MEM_MAP_REGIONS) {
 		answer->opcode = APM_CMD_RSP_SHARED_MEM_MAP_REGIONS;
 		answer->length = 4;
@@ -269,10 +310,12 @@ bool hakios_speaker_healthy(void) { return speakers_play; }
 bool hakios_speaker_tfa9865_healthy(void) { return speakers_play; }
 void hakios_speaker_stop(void) { speaker_stops++; }
 void hakios_speaker_tfa9865_stop(void) { speaker_stops++; }
+void hakios_speaker_tfa9865_release(void) { }
 void hakios_speaker_quiesce(void) { }
 void hakios_speaker_tfa9865_quiesce(void) { }
 uint32_t hakios_speaker_monitor(bool tell __unused) { return 0; }
 uint32_t hakios_speaker_tfa9865_monitor(bool tell __unused) { return 0; }
+uint32_t hakios_speaker_tfa9865_digital_below(void) { return 0; }
 void hakios_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
 static volatile uint32_t guard_attenuation;
@@ -639,8 +682,8 @@ the_tone_in_both_channels(void)
 	buffer = (vm_offset_t)periods;
 	tone_at = 0;
 	memset(periods, 0x55, sizeof(periods));
-	period_fill(0, false);
-	period_fill(1, true);
+	period_fill(0, false, false);
+	period_fill(1, true, false);
 	for (unsigned f = 0; f < PERIOD_FRAMES; f++) {
 		both &= periods[2 * f] == tone[f % 48] && periods[2 * f + 1] == tone[f % 48];
 		silent &= periods[4096 / 2 + 2 * f] == 0 && periods[4096 / 2 + 2 * f + 1] == 0;
@@ -970,22 +1013,28 @@ gpr_graph_and_stream(void)
 	CHECK(gpr_stream_on(), "APM map + graph open + cfg + prepare + start");
 	CHECK(map_handle == 0x12345678u, "map_handle captured: %#x", map_handle);
 
-	/* Find APM_CMD_GRAPH_OPEN in recorded GPR commands and verify exact container offsets/sizes */
-	unsigned open_idx = ~0u;
-	for (unsigned i = 0; i < gpr_asked && i < 16; i++) {
-		if (gpr_heard[i].opcode == APM_CMD_GRAPH_OPEN) {
+	/* Find APM_CMD_GRAPH_OPEN in recorded GPR commands and verify exact container offsets/sizes/types */
+	unsigned open_idx = ~0u, set_cfg_count = 0;
+	for (unsigned i = 0; i < gpr_asked && i < 32; i++) {
+		if (gpr_heard[i].opcode == APM_CMD_GRAPH_OPEN && open_idx == ~0u) {
 			open_idx = i;
-			break;
+		}
+		if (gpr_heard[i].opcode == APM_CMD_SET_CFG) {
+			set_cfg_count++;
 		}
 	}
-	CHECK(open_idx < 16, "APM_CMD_GRAPH_OPEN was sent");
-	if (open_idx < 16) {
+	CHECK(open_idx < 32, "APM_CMD_GRAPH_OPEN was sent");
+	CHECK(set_cfg_count == 3, "all 3 SET_CFG commands sent: %u", set_cfg_count);
+	if (open_idx < 32) {
 		CHECK(gpr_heard[open_idx].length == 16u + 432u, "graph open length 448: %u", gpr_heard[open_idx].length);
 		const uint8_t *b = gpr_heard[open_idx].payload;
 		CHECK(get_le32_test(b + 12) == 432u, "apm_cmd_header payload_size == 432: %u", get_le32_test(b + 12));
 		const uint8_t *c = b + 16 + 64;
 		CHECK(get_le32_test(c + 4) == APM_PARAM_ID_CONTAINER_CONFIG && get_le32_test(c + 8) == 128u,
 		    "CONTAINER_CONFIG param_size == 128: %u", get_le32_test(c + 8));
+		CHECK(get_le32_test(c + 40) == AR_CONTAINER_TYPE_GENERIC && get_le32_test(c + 100) == AR_CONTAINER_TYPE_GENERIC,
+		    "both containers use AR_CONTAINER_TYPE_GENERIC (0x0b001001): %#x %#x",
+		    get_le32_test(c + 40), get_le32_test(c + 100));
 		CHECK(get_le32_test(c + 20) == AR_CONT_STREAM_ID && get_le32_test(c + 76) == 2u,
 		    "container 0 intact (id=%#x domain=%u)", get_le32_test(c + 20), get_le32_test(c + 76));
 		CHECK(get_le32_test(c + 80) == AR_CONT_DEV_ID && get_le32_test(c + 136) == 2u,
@@ -998,18 +1047,110 @@ gpr_graph_and_stream(void)
 		CHECK(get_le32_test(mc + 4) == APM_PARAM_ID_MODULE_CONN, "MODULE_CONN at +96: %#x", get_le32_test(mc + 4));
 	}
 
+	/* Verify WRITE_V2 layout (timestamps 0, flags 0xff00) and disjoint 0x40000000 token namespace */
+	unsigned write_idx = gpr_asked;
 	CHECK(period_write(0), "data write V2 sent");
-	uint32_t done_payload[4] = { 0, 0, 0, 0 };
+	CHECK((gpr_heard[write_idx % 32].token & GPR_WRITE_TOKEN_MASK) == GPR_WRITE_TOKEN_BASE,
+	    "write token in disjoint 0x40000000 namespace: %#x", gpr_heard[write_idx % 32].token);
+	const uint8_t *wp = gpr_heard[write_idx % 32].payload;
+	CHECK(gpr_heard[write_idx % 32].length == 44u &&
+	    get_le32_test(wp + 16) == 0u && get_le32_test(wp + 20) == 0u &&
+	    get_le32_test(wp + 24) == AR_WR_SHMEM_FLAGS_NO_TIMESTAMP,
+	    "WRITE_V2 timestamp=0 flags=0xff00 (%#x %#x %#x)",
+	    get_le32_test(wp + 16), get_le32_test(wp + 20), get_le32_test(wp + 24));
+
+	/* Full 32-byte V2 DONE validation: reject wrong src_port, accept genuine once, ignore duplicate */
+	uint32_t tok0 = gpr_heard[write_idx % 32].token;
+	uint32_t done_payload[8] = {
+		(uint32_t)buffer_address, (uint32_t)(buffer_address >> 32), map_handle, 0u,
+		0u, 0u, 0u, 0u
+	};
 	written_done = 0;
 	write_errors = 0;
 	returned = 0;
+	CHECK(!gpr_events(GPR_APM_MODULE_IID, GPR_HOST_DATA_PORT, AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2,
+	    tok0, done_payload, sizeof(done_payload)), "wrong src_port rejected");
 	CHECK(gpr_events(AR_MOD_WR_SHMEM_IID, GPR_HOST_DATA_PORT, AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2,
-	    WRITE_TOKEN | 0u, done_payload, sizeof(done_payload)), "GPR buffer done event accepted");
+	    tok0, done_payload, sizeof(done_payload)), "GPR 32B V2 DONE accepted");
 	CHECK(written_done == 1 && write_errors == 0 && (returned & 1u) != 0, "GPR buffer done counted");
+	CHECK(gpr_events(AR_MOD_WR_SHMEM_IID, GPR_HOST_DATA_PORT, AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2,
+	    tok0, done_payload, sizeof(done_payload)), "duplicate DONE consumed");
+	CHECK(written_done == 1, "duplicate DONE did not double-increment written_done (%u)", written_done);
 
-	gpr_stream_off();
+	/* Bad address/status in V2 DONE increments write_errors */
+	CHECK(period_write(1), "period 1 written");
+	uint32_t tok1 = gpr_heard[(gpr_asked - 1) % 32].token;
+	uint32_t bad_done[8] = { 0xdeadbeefu, 0u, map_handle, 1u, 0, 0, 0, 0 };
+	CHECK(gpr_events(AR_MOD_WR_SHMEM_IID, GPR_HOST_DATA_PORT, AR_DATA_RSP_WR_SHMEM_BUFFER_DONE_V2,
+	    tok1, bad_done, sizeof(bad_done)), "bad V2 DONE consumed");
+	CHECK(write_errors == 1, "bad V2 DONE counted as write error (%u)", write_errors);
+
+	CHECK(gpr_stream_off(), "clean stream teardown");
 	gpr_port_off();
 	CHECK(!gpr_graph_started && !gpr_graph_open && !mapped && !prm_core_on && !prm_clk_on, "clean teardown");
+}
+
+static void
+gpr_fallback_teardown_and_smmu(void)
+{
+	/* 1. Legacy container fallback (1/3) when DSP refuses 0x0B001001 */
+	override_board = *hakios_board();
+	override_board.adsp.no_apr = true;
+	override_board.smmu.apps = SMMU_AT;
+	override_board.smmu.audio_stream[0] = 0x1001;
+	override_board.smmu.audio_stream[1] = 0x0080;
+	found = &override_board;
+	apps_smmu.phys = SMMU_AT;
+	gpr_reject_generic_container = true;
+	gpr_asked = 0;
+	buffer_address = AUDIO_ADDRESSES | (1ull << 32);
+	CHECK(gpr_stream_on(), "fallback to legacy container IDs succeeded");
+	gpr_reject_generic_container = false;
+
+	/* 2. Teardown error retains gpr_graph_started/mapped flags (must not unmap SMMU prematurely) */
+	gpr_fail_opcode = APM_CMD_GRAPH_STOP;
+	CHECK(!gpr_stream_off(), "STOP failure reported by gpr_stream_off");
+	CHECK(gpr_graph_started && gpr_graph_open && mapped, "flags retained when STOP failed");
+	gpr_fail_opcode = 0;
+	CHECK(gpr_stream_off(), "retry teardown succeeds once DSP responds");
+	CHECK(!gpr_graph_started && !gpr_graph_open && !mapped, "flags cleared on clean teardown");
+
+	/* 3. Partial bypass SMR overlap must be rejected in space_find() */
+	memset(smmu_regs, 0, sizeof(smmu_regs));
+	*smmu(SMMU_AT + SMMU_IDR0) = 16;
+	*smmu(SMMU_AT + SMMU_IDR1) = 6u << 28 | 8u; /* 128 pages of 4K, 8 contexts */
+	/* Bypass SMR covering 0x1001 with mask 0 (does NOT cover 0x1081 from audio_stream_mask=0x80) */
+	*smmu(SMMU_AT + SMMU_SMR(0)) = (1u << 31) | 0x1001u;
+	*smmu(SMMU_AT + SMMU_S2CR(0)) = 1u << 16; /* bypass */
+	memset(&space, 0, sizeof(space));
+	CHECK(!space_find(), "partial bypass SMR overlap rejected");
+
+	/* 4. Full SMMU context state restored even on TLB sync failure + quiesce_dsp_off restores SMMU */
+	*smmu(SMMU_AT + SMMU_SMR(0)) = 0;
+	*smmu(SMMU_AT + SMMU_S2CR(0)) = 0;
+	*smmu(SMMU_AT + 0x1000 + SMMU_CBA2R(0)) = 0x1234u;
+	*smmu(SMMU_AT + 0x1000 + SMMU_CBAR(0)) = 0x15678u; /* Stage-1 CBAR restored */
+	*smmu(CONTEXT_AT(0) + SMMU_CB_TTBR0) = 0xaaaa0000u;
+	*smmu(CONTEXT_AT(0) + SMMU_CB_MAIR0) = 0xbbu;
+	tlb_stuck = true;
+	CHECK(space_find(), "free context 0 found");
+	CHECK(!space_on(), "space_on fails on stuck TLB sync");
+	CHECK(*smmu(SMMU_AT + 0x1000 + SMMU_CBA2R(0)) == 0x1234u &&
+	    *smmu(SMMU_AT + 0x1000 + SMMU_CBAR(0)) == 0x15678u &&
+	    *smmu(CONTEXT_AT(0) + SMMU_CB_TTBR0) == 0xaaaa0000u &&
+	    *smmu(CONTEXT_AT(0) + SMMU_CB_MAIR0) == 0xbbu,
+	    "context registers restored on TLB sync timeout (%#x %#x %#x %#x)",
+	    *smmu(SMMU_AT + 0x1000 + SMMU_CBA2R(0)), *smmu(SMMU_AT + 0x1000 + SMMU_CBAR(0)),
+	    *smmu(CONTEXT_AT(0) + SMMU_CB_TTBR0), *smmu(CONTEXT_AT(0) + SMMU_CB_MAIR0));
+	tlb_stuck = false;
+	/* Also verify Stage-2 (TYPE == 0) CBAR is NOT written back (stays Stage-1) */
+	*smmu(SMMU_AT + 0x1000 + SMMU_CBAR(0)) = 0;
+	CHECK(space_find() && space_on(), "space_on succeeds once TLB sync works");
+	hakios_sound_quiesce_dsp_off();
+	CHECK(!space.on && !space.ctx_dirty && *smmu(SMMU_AT + SMMU_SMR(0)) == 0 &&
+	    *smmu(SMMU_AT + 0x1000 + SMMU_CBAR(0)) == SMMU_CBAR_STAGE_1 &&
+	    *smmu(CONTEXT_AT(0) + SMMU_CB_TTBR0) == 0xaaaa0000u,
+	    "hakios_sound_quiesce_dsp_off restored SMR/context without writing Stage-2 CBAR");
 }
 
 int
@@ -1033,6 +1174,7 @@ main(int argc, char **argv)
 		{ "pins_preserve_egpio", pins_preserve_egpio, 1 },
 		{ "smmu_dual_stream", smmu_dual_stream, 1 },
 		{ "gpr_graph_and_stream", gpr_graph_and_stream, 1 },
+		{ "gpr_fallback_teardown_and_smmu", gpr_fallback_teardown_and_smmu, 1 },
 	};
 	char name[64];
 	const char *colon;

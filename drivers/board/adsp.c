@@ -1989,7 +1989,7 @@ struct glink_channel {
 	struct {
 		uint32_t id, size;
 		bool there, in_use;
-	} their_intents[64];                    /* what we may send into */
+	} their_intents[256];                   /* what we may send into (AudioReach adsp_apps can offer >64) */
 	struct {
 		uint32_t size, fill;
 		uint8_t *data;
@@ -2276,28 +2276,53 @@ glink_pump(void)
 		case GLINK_INTENT:
 			channel = glink_theirs(message.param1);
 			for (uint32_t i = 0; channel != NULL && i < message.param2; i++) {
-				int place = -1;
+				int place = -1, existing = -1, smallest_unused = -1;
 
 				glink_peek(words, 8 + 8 * i, 8);
 				/*
 				 * (an intent we know of, told again, in its place -- looked for among all of them before a free one is
-				 * taken: a free place before it, of an intent taken back, would have it twice, the old size kept beside
-				 * the new, and a message sent into it at the old)
+				 * taken: preserve in_use on a duplicate advertisement so an in-flight intent is never double-spent;
+				 * if the table is full, evict the smallest unused slot strictly smaller than the new intent so large
+				 * intents are not crowded out by many small ones)
 				 */
 				for (unsigned n = 0; n < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); n++) {
 					if (channel->their_intents[n].there && channel->their_intents[n].id == words[1]) {
-						place = (int)n;
+						existing = (int)n;
 						break;
 					}
 					if (!channel->their_intents[n].there && place < 0) {
 						place = (int)n;
 					}
+					if (channel->their_intents[n].there && !channel->their_intents[n].in_use &&
+					    channel->their_intents[n].size < words[0] &&
+					    (smallest_unused < 0 ||
+					     channel->their_intents[n].size < channel->their_intents[smallest_unused].size)) {
+						smallest_unused = (int)n;
+					}
 				}
-				if (place >= 0) {
+				if (existing >= 0) {
+					if (channel->their_intents[existing].in_use) {
+						tell("adsp: glink: \"%s\": duplicate intent id %u (%u bytes) while in use: kept in use\n",
+						    channel->name, words[1], words[0]);
+					} else {
+						channel->their_intents[existing].size = words[0];
+					}
+				} else if (place >= 0) {
 					channel->their_intents[place].there = true;
 					channel->their_intents[place].in_use = false;
 					channel->their_intents[place].size = words[0];
 					channel->their_intents[place].id = words[1];
+				} else if (smallest_unused >= 0) {
+					tell("adsp: glink: \"%s\": remote intent table full, replaced unused id %u (%u B) with id %u (%u B)\n",
+					    channel->name, channel->their_intents[smallest_unused].id,
+					    channel->their_intents[smallest_unused].size, words[1], words[0]);
+					channel->their_intents[smallest_unused].there = true;
+					channel->their_intents[smallest_unused].in_use = false;
+					channel->their_intents[smallest_unused].size = words[0];
+					channel->their_intents[smallest_unused].id = words[1];
+				} else {
+					tell("adsp: glink: \"%s\": remote intent table full, dropped id %u (%u bytes)\n",
+					    channel->name, words[1], words[0]);
 				}
 			}
 			glink_advance(length);
@@ -2331,6 +2356,9 @@ glink_pump(void)
 			if ((channel = glink_theirs(message.param1)) != NULL) {
 				channel->request_answered = true;
 				channel->request_granted = message.param2 != 0;
+			} else {
+				tell("adsp: glink: < intent-request-ack for unknown channel %u (granted %u)\n",
+				    message.param1, message.param2);
 			}
 			break;
 		case GLINK_DATA:
@@ -2440,12 +2468,21 @@ glink_pump(void)
 	}
 }
 
+static volatile bool audio_send_cancel;
+
+void
+hakios_adsp_audio_cancel(bool cancel)
+{
+	__atomic_store_n(&audio_send_cancel, cancel, __ATOMIC_RELEASE);
+}
+
 /*
  * One whole message to the DSP on a channel; waits up to five seconds for an intent of the DSP's that it fits, and
  * not at all once the DSP has said it has given up: a DSP that has died gives no intent back (board/wifi.c).
+ * When expected_opening != 0, refuses to send across a close/reopen to a different channel generation.
  */
 static int
-glink_send(struct glink_channel *channel, const void *data, uint32_t length)
+glink_send_gen(struct glink_channel *channel, const void *data, uint32_t length, uint32_t expected_opening, bool cancelable)
 {
 	struct {
 		struct glink_message message;
@@ -2461,9 +2498,14 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	}
 	for (unsigned waited = 0;; waited++) {
 		glink_pump();
-		if (!glink.up || !channel->open || glink.broken || glink.given_up) {
+		if (!glink.up || !channel->open || glink.broken || glink.given_up ||
+		    (expected_opening != 0 && channel->openings != expected_opening)) {
 			lck_mtx_unlock(&glink_lock);
 			return ENOTCONN;
+		}
+		if (cancelable && __atomic_load_n(&audio_send_cancel, __ATOMIC_ACQUIRE)) {
+			lck_mtx_unlock(&glink_lock);
+			return ECANCELED;
 		}
 		found = -1;
 		fits = false;
@@ -2486,6 +2528,22 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 			asked = true;
 		}
 		if (waited >= 5000 || (!fits && asked && channel->request_answered && !channel->request_granted)) {
+			unsigned total_intents = 0, free_intents = 0;
+			uint32_t max_intent = 0;
+			for (unsigned n = 0; n < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); n++) {
+				if (channel->their_intents[n].there) {
+					total_intents++;
+					if (!channel->their_intents[n].in_use) {
+						free_intents++;
+					}
+					if (channel->their_intents[n].size > max_intent) {
+						max_intent = channel->their_intents[n].size;
+					}
+				}
+			}
+			tell("adsp: glink: \"%s\": send of %u bytes failed (%d): %u remote intents (max %u, free %u), asked=%u ans=%u granted=%u room=%u\n",
+			    channel->name, length, found < 0 ? ENOBUFS : EAGAIN, total_intents, max_intent, free_intents,
+			    asked, channel->request_answered, channel->request_granted, glink_room());
 			lck_mtx_unlock(&glink_lock);
 			return found < 0 ? ENOBUFS : EAGAIN;
 		}
@@ -2498,6 +2556,12 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	glink_put(&header, sizeof(header), data, length);
 	lck_mtx_unlock(&glink_lock);
 	return 0;
+}
+
+static int
+glink_send(struct glink_channel *channel, const void *data, uint32_t length)
+{
+	return glink_send_gen(channel, data, length, 0, false);
 }
 
 static bool
@@ -3019,7 +3083,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	if (ms == 0) {
 		/* (sent and not waited for: what comes back is the events' handler's) */
 		header->token = token;
-		error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
+		error = glink_send_gen(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length, 0, true);
 		apr_out += error == 0;
 		return error == 0;
 	}
@@ -3171,8 +3235,8 @@ static void
 gpr_input(const uint8_t *data, uint32_t length, uint32_t opening)
 {
 	struct gpr_header header;
-	uint32_t hdr_len, pkt_size, payload, copy_len;
-	bool matched = false;
+	uint32_t hdr_len, pkt_size, payload, copy_len, cur_opening = 0;
+	bool matched = false, valid_event = false;
 
 	if (length < sizeof(header)) {
 		printf("adsp: gpr: %u bytes, no GPR packet\n", length);
@@ -3190,10 +3254,12 @@ gpr_input(const uint8_t *data, uint32_t length, uint32_t opening)
 	payload = pkt_size - hdr_len;
 	copy_len = payload < HAKIOS_GPR_ANSWER_BYTES ? payload : HAKIOS_GPR_ANSWER_BYTES;
 	gpr_in++;
+	(void)glink_channel_opening(&glink.channel[CHANNEL_GPR], &cur_opening);
 
 	/* Atomically match and publish a synchronous response before falling back to event dispatch. */
 	lck_mtx_lock(&gpr_wait_lock);
 	if (gpr_wait.active && !gpr_wait.there && !gpr_wait.aborted && !gpr_stopping &&
+	    cur_opening != 0 && opening == cur_opening &&
 	    gpr_wait.opening == opening &&
 	    header.dest_domain == GPR_DOMAIN_APPS &&
 	    header.src_domain == GPR_DOMAIN_ADSP &&
@@ -3212,10 +3278,13 @@ gpr_input(const uint8_t *data, uint32_t length, uint32_t opening)
 		gpr_wait.copied = copy_len;
 		gpr_wait.there = true;
 		matched = true;
+	} else if (!gpr_stopping && cur_opening != 0 && opening == cur_opening &&
+	    header.dest_domain == GPR_DOMAIN_APPS && header.src_domain == GPR_DOMAIN_ADSP) {
+		valid_event = true;
 	}
 	lck_mtx_unlock(&gpr_wait_lock);
 
-	if (!matched) {
+	if (!matched && valid_event) {
 		uint32_t words[64];
 		bool handled = false;
 
@@ -3294,7 +3363,7 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 	}
 	if (wait_ms == 0) {
 		header->token = token;
-		error = glink_send(&glink.channel[CHANNEL_GPR], packet, total);
+		error = glink_send_gen(&glink.channel[CHANNEL_GPR], packet, total, opening, true);
 		if (heap_buf != NULL) {
 			kfree_data(heap_buf, total);
 		}
@@ -3333,7 +3402,7 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 	gpr_wait.expected_token = token;
 	lck_mtx_unlock(&gpr_wait_lock);
 
-	error = glink_send(&glink.channel[CHANNEL_GPR], packet, total);
+	error = glink_send_gen(&glink.channel[CHANNEL_GPR], packet, total, opening, false);
 	if (heap_buf != NULL) {
 		kfree_data(heap_buf, total);
 	}
@@ -4106,6 +4175,9 @@ hakios_adsp_stop(void)
 		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
 		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN",
 		    (down && !dtb_ok) ? " (DTB shutdown failed)" : "");
+		if (down) {
+			hakios_sound_quiesce_dsp_off();
+		}
 	} else if (dtb_started) {
 		crypto_bw(true);
 		if (dtb_pas_shutdown()) {
@@ -4138,10 +4210,11 @@ hakios_adsp_quiesce(void)
 	if (crypto_bw_held) {
 		crypto_bw(false);
 	}
-	/* Restore FastRPC's SMMU match/context registers once the main ADSP is confirmed off,
+	/* Restore FastRPC and any retained audio SMMU/pin state once the main ADSP is confirmed off,
 	 * even if companion DTB PAS shutdown failed. */
 	if (main_down) {
 		hakios_fastrpc_quiesce();
+		hakios_sound_quiesce_dsp_off();
 	}
 }
 
