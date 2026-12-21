@@ -1173,7 +1173,7 @@ stream_off(void)
  * Async GPR write tokens use a disjoint namespace (0x40000000..) from synchronous GPR auto-tokens
  * (0x80000001.. in board/adsp.c), tagged with a 16-bit stream generation and period index.
  */
-#define GPR_WRITE_TOKEN_BASE                    0x40000000u
+#define GPR_WRITE_TOKEN_TAG                     0x40000000u
 #define GPR_WRITE_TOKEN_MASK                    0xf0000000u
 #define GPR_WRITE_GEN_SHIFT                     8u
 #define GPR_WRITE_GEN_MASK                      0x00ffff00u
@@ -1581,7 +1581,7 @@ gpr_events(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t toke
 	if (dest_port != GPR_HOST_DATA_PORT || src_port != AR_MOD_WR_SHMEM_IID) {
 		return false;
 	}
-	if ((token & GPR_WRITE_TOKEN_MASK) != GPR_WRITE_TOKEN_BASE) {
+	if ((token & GPR_WRITE_TOKEN_MASK) != GPR_WRITE_TOKEN_TAG) {
 		return false;
 	}
 	gen = (token & GPR_WRITE_GEN_MASK) >> GPR_WRITE_GEN_SHIFT;
@@ -1740,7 +1740,7 @@ period_write(unsigned period)
 
 	if (use_gpr()) {
 		uint32_t gen = __atomic_load_n(&gpr_stream_gen, __ATOMIC_ACQUIRE) & 0xffffu;
-		uint32_t tok = GPR_WRITE_TOKEN_BASE | (gen << GPR_WRITE_GEN_SHIFT) | (period & GPR_WRITE_PERIOD_MASK);
+		uint32_t tok = GPR_WRITE_TOKEN_TAG | (gen << GPR_WRITE_GEN_SHIFT) | (period & GPR_WRITE_PERIOD_MASK);
 		uint32_t bit = 1u << period;
 		uint32_t write[11] = {
 			(uint32_t)addr, (uint32_t)(addr >> 32),

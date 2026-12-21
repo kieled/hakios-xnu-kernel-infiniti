@@ -8,7 +8,7 @@ beside the code, so the file named in each heading has the full explanation.
 - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
 - An argument that is not given leaves its feature off unless the text says otherwise: drivers of a phone's
   hardware do nothing until asked.
-- 18 arguments have no comment naming them yet and show "—".
+- 14 arguments have no comment naming them yet and show "—".
 - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
 - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
 
@@ -616,10 +616,10 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `synaptics_spi_hz` | — |
-| `touch_flip` | — |
-| `touch_look_mask` | — |
-| `touch_trace` | — |
+| `synaptics_spi_hz` | synaptics_spi_hz=HZ: GENI SPI clock frequency in Hz (1..20 MHz, default 10000000) |
+| `touch_flip` | touch_flip=MASK: invert reported axes (bit 0 flips X, bit 1 flips Y; default 0) |
+| `touch_look_mask` | touch_look_mask=MASK: subsystems inspected by touchscreen=-1 (bit 0 cmd-db, 1 AVDD SPMI, 2 TLMM, 3 GCC; default 0xf) |
+| `touch_trace` | touch_trace=1: log the first 40 decoded touch positions to the kernel log |
 | `touchscreen` | touchscreen=-1 only looks: the clocks', pins', RPMh command database entry's and PMIC GPIO's state as the firmware left them, in the log, with nothing powered, configured or sent. |
 
 ### `bsd/kern/kern_exec.c`

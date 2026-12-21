@@ -1128,9 +1128,13 @@ hakios_synaptics_init(void)
 	}
 	panel_x = WIRED->max_x != 0 ? WIRED->max_x : 12719;
 	panel_y = WIRED->max_y != 0 ? WIRED->max_y : 27719;
+	/* touch_flip=MASK: invert reported axes (bit 0 flips X, bit 1 flips Y; default 0) */
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+	/* touch_trace=1: log the first 40 decoded touch positions to the kernel log */
 	PE_parse_boot_argn("touch_trace", &trace, sizeof(trace));
+	/* touch_look_mask=MASK: subsystems inspected by touchscreen=-1 (bit 0 cmd-db, 1 AVDD SPMI, 2 TLMM, 3 GCC; default 0xf) */
 	PE_parse_boot_argn("touch_look_mask", &look_mask, sizeof(look_mask));
+	/* synaptics_spi_hz=HZ: GENI SPI clock frequency in Hz (1..20 MHz, default 10000000) */
 	PE_parse_boot_argn("synaptics_spi_hz", &spi_hz, sizeof(spi_hz));
 	if (spi_hz < 1000000 || spi_hz > 20000000) {
 		printf("synaptics: invalid synaptics_spi_hz=%u (allowed 1..20 MHz)\n", spi_hz);

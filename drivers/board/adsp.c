@@ -3161,7 +3161,7 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define GPR_HDR_SIZE_BYTES(field)       ((((field) >> 4) & 0xfu) * 4u)
 #define GPR_HDR_PKT_SIZE(field)         (((field) >> 8) & 0xffffffu)
 #define GPR_MAX_PAYLOAD                 4096u
-#define GPR_AUTO_TOKEN_BASE             0x80000001u
+#define GPR_AUTO_TOKEN_FIRST            0x80000001u
 #define GPR_PORT_APM_CLIENT             3u
 #define APM_MODULE_INSTANCE_ID          1u
 #define APM_CMD_GET_SPF_STATE           0x01001021u
@@ -3199,7 +3199,7 @@ static struct {
 	uint32_t opcode, token, length, copied;
 	uint32_t words[64];
 } gpr_wait;
-static uint32_t gpr_in, gpr_out, gpr_next_token = GPR_AUTO_TOKEN_BASE;
+static uint32_t gpr_in, gpr_out, gpr_next_token = GPR_AUTO_TOKEN_FIRST;
 static bool gpr_up, gpr_stopping;
 static uint32_t gpr_ready_opening;
 static hakios_gpr_events_t gpr_events;
@@ -3380,8 +3380,8 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 	}
 	if (token == 0) {
 		token = gpr_next_token++;
-		if (gpr_next_token < GPR_AUTO_TOKEN_BASE) {
-			gpr_next_token = GPR_AUTO_TOKEN_BASE;
+		if (gpr_next_token < GPR_AUTO_TOKEN_FIRST) {
+			gpr_next_token = GPR_AUTO_TOKEN_FIRST;
 		}
 	}
 	header->token = token;

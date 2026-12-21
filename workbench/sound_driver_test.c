@@ -1100,7 +1100,7 @@ gpr_graph_and_stream(void)
 	/* Verify WRITE_V2 layout (timestamps 0, flags 0) and disjoint 0x40000000 token namespace */
 	unsigned write_idx = gpr_asked;
 	CHECK(period_write(0), "data write V2 sent");
-	CHECK((gpr_heard[write_idx % 32].token & GPR_WRITE_TOKEN_MASK) == GPR_WRITE_TOKEN_BASE,
+	CHECK((gpr_heard[write_idx % 32].token & GPR_WRITE_TOKEN_MASK) == GPR_WRITE_TOKEN_TAG,
 	    "write token in disjoint 0x40000000 namespace: %#x", gpr_heard[write_idx % 32].token);
 	const uint8_t *wp = gpr_heard[write_idx % 32].payload;
 	CHECK(gpr_heard[write_idx % 32].length == 44u &&
