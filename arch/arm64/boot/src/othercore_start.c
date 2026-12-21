@@ -52,6 +52,33 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 }
 
 /*
+ * Some Qualcomm UEFI implementations (e.g. multi-core DXE on SM8850) keep an auxiliary core
+ * online in PSCI alongside core 0 while waiting in the loader. On those systems masking core 0's
+ * IRQ/FIQ lines or calling UEFI's GLINK-backed charger DXE after XNU reprograms GICD can starve
+ * the UEFI scheduler and trigger a hardware watchdog reset. Detect active firmware cores before
+ * starting the kernel.
+ */
+static int
+uefi_has_other_active_core(uint64_t this_mpidr)
+{
+	for (int core = 0; core < PLAT->cores; core++) {
+		uint64_t mpidr = (uint64_t)core << PLAT->core_shift;
+
+		if (mpidr != this_mpidr && psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0) == 0) {
+			return 1;
+		}
+	}
+	for (int core = 0; core < PLAT->cores; core++) {
+		uint64_t mpidr = (1ULL << 16) | ((uint64_t)core << PLAT->core_shift);
+
+		if (mpidr != this_mpidr && psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
  * Run the kernel on the core with that MPIDR and wait until it is back. Returns 0 when it has
  * been and gone (the caller goes on as after loader_return_stub), a negative number if the
  * firmware refused to start the core, OTHER_CPU_NOT_STARTED, or OTHER_CPU_HUNG: then the kernel
@@ -64,8 +91,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
     uint64_t budget)
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF;
 	int64_t status;
-	int arrived = 0, watching_only = 0;
+	int arrived = 0, watching_only = 0, irqs_masked = 0;
+	int uefi_smp = uefi_has_other_active_core(this_mpidr);
 
 	running_live = live;
 	running_slide = slide;
@@ -104,6 +133,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	block_area.watch.beats = 0;
 	watch_stage(WATCH_PASS, 0);
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
+	if (uefi_smp) {
+		print("firmware has another core active (SMP UEFI): keeping core 0 interrupts unmasked\n");
+	}
 	if (PLAT->log_other_cpu) {
 		flush_log();
 	}
@@ -128,15 +160,20 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			}
 		}
 		/*
-		 * After that this core only watches: no interrupts (the kernel reprograms the interrupt
-		 * controller's shared half; UEFI's handlers had better not run on top of that for long).
+		 * After that this core only watches: no interrupts on single-core UEFI (the kernel
+		 * reprograms the interrupt controller's shared half; UEFI's handlers had better not
+		 * run on top of that for long). On SMP UEFI, core 0 must keep its timer/IPI interrupts
+		 * unmasked so UEFI's scheduler stays responsive across its active firmware core(s).
 		 */
 		if (!watching_only && seconds_since(started) >= NOTE_SECONDS) {
 			watching_only = 1;
-			daif = READ_SYSREG(DAIF);
-			__asm__ volatile ("msr daifset, #0xf");
-			group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
-			__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+			if (!uefi_smp) {
+				irqs_masked = 1;
+				daif = READ_SYSREG(DAIF);
+				__asm__ volatile ("msr daifset, #0xf");
+				group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
+				__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+			}
 		}
 		/* both are written by a core with its caches off: look at memory, not at our copy */
 		flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
@@ -163,10 +200,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			last_pet = READ_SYSREG(CNTVCT_EL0);
 		}
 		/* Qualcomm's UEFI charger stack owns the PMIC/GLINK side; keep XNU's cache live.
-		 * On SM8850 (infiniti), QcomChargerDxe uses PMIC GLINK interrupts on core 0 which
-		 * stop arriving once XNU takes over GICD, hanging core 0 if polled mid-run; keep the
+		 * On SMP UEFI systems, QcomChargerDxe waits on PMIC GLINK interrupts on core 0 which
+		 * stop arriving once XNU takes over GICD, stalling core 0 if polled mid-run; keep the
 		 * fresh pre-launch snapshot from charger_start() instead. */
-		if (charger_enabled && !str_eq(PLAT->name, "infiniti") &&
+		if (charger_enabled && !uefi_smp &&
 		    seconds_since(last_battery) >= 5 && hc_list_is_uefis()) {
 			/* (not while the kernel's own transfer list is in: Qualcomm's DXEs are not to touch the storage) */
 			watch_stage(WATCH_CHARGER, 0);
@@ -217,7 +254,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	}
 	running_live = NULL;
 
-	if (watching_only) {
+	if (irqs_masked) {
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (daif));
 	}

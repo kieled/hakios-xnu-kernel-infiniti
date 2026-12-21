@@ -19,10 +19,10 @@ charger_start(void)
 	}
 	ex_status = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&CHARGER_EX);
 	qcom_status = BS->locate_protocol(&qcom_charger_guid, NULL, (void **)&QCOM_CHARGER);
-	if (!EFI_ERROR(qcom_status) && QCOM_CHARGER != NULL && !str_eq(PLAT->name, "infiniti")) {
+	if (!EFI_ERROR(qcom_status) && QCOM_CHARGER != NULL && !PLAT->uefi_charger_noself) {
 		/* Re-open the driver's status path after QcomChargerApp handed off to the OS.
-		 * (On SM8850 / infiniti, slot +0x08 is EnableCharging(BOOLEAN) with no `self` arg
-		 * and QcomChargerDxe is already ready.) */
+		 * (On newer Qualcomm UEFI charger ABIs with no `This` pointer, slot +0x08 is
+		 * EnableCharging(BOOLEAN) rather than Initialize, and QcomChargerDxe is already ready.) */
 		init_status = QCOM_CHARGER->initialize(QCOM_CHARGER, 1);
 	}
 	charger_enabled = (!EFI_ERROR(ex_status) && CHARGER_EX != NULL) ||

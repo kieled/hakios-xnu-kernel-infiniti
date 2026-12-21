@@ -34,7 +34,7 @@ charger_poll(void)
 	}
 	memset(&status, 0, sizeof(status));
 
-	int noself = str_eq(PLAT->name, "infiniti");
+	int noself = PLAT->uefi_charger_noself;
 
 	charger_shared.sequence++;
 	__asm__ volatile ("dmb ish" ::: "memory");
