@@ -167,6 +167,30 @@ typedef struct efi_qcom_charger {
 	efi_status (EFIAPI *take_action)(struct efi_qcom_charger *self, uint32_t action, const void *battery_status);
 } efi_qcom_charger;
 
+/*
+ * Standard Qualcomm EDK2 ChargerEx / QcomCharger ABIs without a leading `self`
+ * pointer (verified from OnePlus 15 SM8850 ChargerExDxe rev 0x10004 and
+ * QcomChargerDxe rev 0x10015). Passing `self` as x0 to these treats the
+ * protocol vtable itself as the output pointer and smashes the stack.
+ */
+typedef struct efi_charger_ex_noself {
+	uint64_t revision;
+	efi_status (EFIAPI *get_charger_presence)(uint8_t *present);
+	efi_status (EFIAPI *get_battery_presence)(uint8_t *present);
+	efi_status (EFIAPI *get_battery_voltage)(uint32_t *millivolts);
+	efi_status (EFIAPI *is_offmode_charging)(uint8_t *offmode);
+	efi_status (EFIAPI *is_power_ok)(uint32_t type, void *info);
+} efi_charger_ex_noself;
+
+typedef struct efi_qcom_charger_noself {
+	uint64_t revision;
+	efi_status (EFIAPI *enable_charging)(uint8_t enable);
+	void *reserved_10;
+	void *reserved_18;
+	efi_status (EFIAPI *get_charging_action)(uint32_t *action, void *battery_status, uint8_t display);
+	efi_status (EFIAPI *take_action)(uint32_t action, const void *battery_status);
+} efi_qcom_charger_noself;
+
 /* Block I/O + Partition Info (used to persist the log on the phone) */
 typedef struct {
 	uint32_t media_id; uint8_t removable, present, logical, read_only, write_caching; uint8_t pad[3];

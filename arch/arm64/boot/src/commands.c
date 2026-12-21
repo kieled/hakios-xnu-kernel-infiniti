@@ -1,4 +1,23 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+/* Check that a virtual/identity address is mapped readable in EL1 before touching MMIO. */
+static int
+addr_is_mapped_ro(uint64_t addr)
+{
+	uint64_t par;
+
+	__asm__ volatile ("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r" (par) : "r" (addr) : "memory");
+	return (par & 1) == 0;
+}
+
+static int
+addr_is_mapped_rw(uint64_t addr)
+{
+	uint64_t par;
+
+	__asm__ volatile ("at s1e1w, %1\n\tisb\n\tmrs %0, par_el1" : "=r" (par) : "r" (addr) : "memory");
+	return (par & 1) == 0;
+}
+
 static void
 fb_command(char *cmd)
 {
@@ -9,7 +28,8 @@ fb_command(char *cmd)
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
-		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
+		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap") ||
+		    starts_with(cmd, "oem reg") || starts_with(cmd, "oem spmi") || starts_with(cmd, "oem battery"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
@@ -110,6 +130,143 @@ fb_command(char *cmd)
 			}
 			staged_data = (const char *)(uintptr_t)at;
 			staged_len = len;
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem reg ") && !busy) {
+			/*
+			 * "oem reg ADDR [COUNT]" (ADDR in hex, 4-byte aligned; optional COUNT 1..64, decimal):
+			 * read-only 32-bit MMIO inspection from UEFI, verifying every touched page with AT S1E1R
+			 * first so unmapped addresses fail cleanly instead of taking a Data Abort.
+			 */
+			const char *c = cmd + 8;
+			uint64_t addr = 0, count = 1;
+			char line[60];
+
+			if (!number_given(&c, 16, &addr)) {
+				fb_reply("FAIL", "oem reg ADDR_HEX [COUNT_1_64]");
+				return;
+			}
+			if (*c != 0 && (!number_given(&c, 10, &count) || *c != 0)) {
+				fb_reply("FAIL", "bad count");
+				return;
+			}
+			if ((addr & 3) != 0 || count == 0 || count > 64) {
+				fb_reply("FAIL", "addr must be 4-byte aligned, count 1..64");
+				return;
+			}
+			for (uint64_t i = 0; i < count; i++) {
+				uint64_t a = addr + i * 4;
+				if (!addr_is_mapped_ro(a)) {
+					format_into(line, sizeof(line), "unmapped: 0x%x", a);
+					fb_reply("FAIL", line);
+					return;
+				}
+			}
+			for (uint64_t i = 0; i < count; i++) {
+				uint64_t a = addr + i * 4;
+				uint32_t v = *(volatile uint32_t *)(uintptr_t)a;
+				format_into(line, sizeof(line), "0x%x: 0x%x", a, (uint64_t)v);
+				fb_reply("INFO", line);
+			}
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem spmi ") && !busy) {
+			/*
+			 * "oem spmi PPID REG [COUNT]" (PPID = slave<<8|periph in hex, REG in hex, COUNT 1..8):
+			 * read-only SPMI v8 observer transfer on SM8850 (infiniti) bus 0.
+			 */
+			const char *c = cmd + 9;
+			uint64_t ppid = 0, reg = 0, count = 1;
+			char line[60];
+
+			if (!str_eq(PLAT->name, "infiniti")) {
+				fb_reply("FAIL", "oem spmi only configured for sm8850/infiniti");
+				return;
+			}
+			if (!number_given(&c, 16, &ppid) || !number_given(&c, 16, &reg)) {
+				fb_reply("FAIL", "oem spmi PPID_HEX REG_HEX [COUNT_1_8]");
+				return;
+			}
+			if (*c != 0 && (!number_given(&c, 10, &count) || *c != 0)) {
+				fb_reply("FAIL", "bad count");
+				return;
+			}
+			if (ppid > 0xfff || reg > 0xff || count == 0 || count > 8) {
+				fb_reply("FAIL", "range: ppid<=0xfff reg<=0xff count=1..8");
+				return;
+			}
+			const uint64_t arb_core = 0x0c400000ULL;
+			const uint64_t arb_map  = 0x0c403000ULL;
+			const uint64_t arb_cnfg = 0x0c42a000ULL;
+			const uint64_t arb_obs  = 0x0c4c0000ULL;
+			if (!addr_is_mapped_ro(arb_core) || !addr_is_mapped_ro(arb_map) || !addr_is_mapped_ro(arb_cnfg)) {
+				fb_reply("FAIL", "spmi arbiter not mapped in UEFI");
+				return;
+			}
+			uint32_t ver = *(volatile uint32_t *)(uintptr_t)(arb_core + 0x000);
+			uint32_t nch = *(volatile uint32_t *)(uintptr_t)(arb_core + 0x004) & 0x1fff;
+			if (nch == 0 || nch > 0x2000) {
+				nch = 0x2000;
+			}
+			int found = -1;
+			uint32_t found_own = 0;
+			for (uint32_t n = 0; n < nch; n++) {
+				uint64_t ma = arb_map + 4ULL * n;
+				uint64_t ca = arb_cnfg + 4ULL * n;
+				if ((ma & 0xfff) == 0 && !addr_is_mapped_ro(ma)) {
+					break;
+				}
+				uint32_t m = *(volatile uint32_t *)(uintptr_t)ma & 0x1fff;
+				if ((m & 0xfff) != (uint32_t)ppid) {
+					continue;
+				}
+				uint32_t own = addr_is_mapped_ro(ca) ? (*(volatile uint32_t *)(uintptr_t)ca & 7) : 7;
+				if (found < 0 || own == 0) {
+					found = (int)n;
+					found_own = own;
+				}
+			}
+			if (found < 0) {
+				format_into(line, sizeof(line), "ppid 0x%x not in table (ver=0x%x nch=%u)", ppid, (uint64_t)ver, nch);
+				fb_reply("FAIL", line);
+				return;
+			}
+			uint64_t ch = arb_obs + 0x20ULL * (uint64_t)found;
+			if (!addr_is_mapped_rw(ch)) {
+				format_into(line, sizeof(line), "observer ch=%d addr=0x%x not mapped rw", (uint64_t)found, ch);
+				fb_reply("FAIL", line);
+				return;
+			}
+			*(volatile uint32_t *)(uintptr_t)(ch + 0x00) = (1u << 27) | ((uint32_t)reg << 4) | (uint32_t)(count - 1);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			uint64_t t0 = READ_SYSREG(CNTVCT_EL0), lim = READ_SYSREG(CNTFRQ_EL0) / 500;
+			uint32_t st = 0;
+			do {
+				st = *(volatile uint32_t *)(uintptr_t)(ch + 0x08);
+			} while (!(st & 1u) && (READ_SYSREG(CNTVCT_EL0) - t0) < lim);
+			uint32_t d0 = *(volatile uint32_t *)(uintptr_t)(ch + 0x18);
+			uint32_t d1 = count > 4 ? *(volatile uint32_t *)(uintptr_t)(ch + 0x1c) : 0;
+			format_into(line, sizeof(line), "ppid=0x%x reg=0x%x ch=%d own=%u st=0x%x",
+			    ppid, reg, (uint64_t)found, found_own, (uint64_t)st);
+			fb_reply("INFO", line);
+			char hex[60];
+			uint32_t pos = 0;
+			for (uint64_t i = 0; i < count && pos + 4 < sizeof(hex); i++) {
+				uint8_t b = (uint8_t)(((i < 4 ? d0 : d1) >> (8 * (i & 3))) & 0xff);
+				if (i > 0) hex[pos++] = ' ';
+				hex[pos++] = "0123456789abcdef"[b >> 4];
+				hex[pos++] = "0123456789abcdef"[b & 0xf];
+			}
+			hex[pos] = 0;
+			fb_reply("INFO", hex);
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem battery") && !busy) {
+			/* Read-only battery query via UEFI ChargerEx + QcomCharger protocols. */
+			char line[60];
+			charger_start();
+			format_into(line, sizeof(line), "flags=0x%x soc=%d v=%d i=%d t=%d act=%u",
+			    (uint64_t)charger_shared.flags, (uint64_t)(int64_t)charger_shared.soc_percent,
+			    (uint64_t)(int64_t)charger_shared.voltage_mv, (uint64_t)(int64_t)charger_shared.current_ma,
+			    (uint64_t)(int64_t)charger_shared.temperature_c, charger_shared.charger_action);
+			fb_reply("INFO", line);
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem dsu") && !busy) {
 			dsu_command(cmd);

@@ -666,12 +666,46 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+#ifdef ONE_SHOT_EXIT_BS
+				/* In one-shot UEFI boot, ExitBootServices() parks UEFI's DXE scheduler worker core(s) before XNU runs. */
+				if (state == 1 || state == PSCI_NOT_SUPPORTED ||
+				    (state == 0 && !block_enabled && !battery_requested && kernel_mpidr == this_mpidr)) {
+					cpu_mpidr[cpu_count++] = mpidr;
+				} else if (state >= 0) {
+					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+				}
+#else
 				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
 					cpu_mpidr[cpu_count++] = mpidr;
 				} else if (state >= 0) {
 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
 				}
+#endif
 			}
+		}
+		/* Multi-cluster SoCs (e.g. SM8850 Oryon: cluster 0 = 0x000..0x500, cluster 1 prime = 0x10000..0x10100). */
+		for (int c = 0; c < plat->cores && cpu_count < 8 && cpu_count < plat->cores; c++) {
+			uint64_t mpidr = (1ULL << 16) | ((uint64_t)c << plat->core_shift);
+			int64_t state;
+
+			if (mpidr == this_mpidr) {
+				continue;
+			}
+			state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+#ifdef ONE_SHOT_EXIT_BS
+			if (state == 1 ||
+			    (state == 0 && !block_enabled && !battery_requested && kernel_mpidr == this_mpidr)) {
+				cpu_mpidr[cpu_count++] = mpidr;
+			} else if (state >= 0) {
+				print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+			}
+#else
+			if (state == 1) {
+				cpu_mpidr[cpu_count++] = mpidr;
+			} else if (state >= 0) {
+				print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+			}
+#endif
 		}
 		print("cores for the kernel, in the order it takes them:");
 		for (int i = 0; i < cpu_count; i++) {
@@ -697,7 +731,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
 		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
 		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		if ((cpu_mpidr[i] & 0xFF0000ULL) == 0 && (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31)))) {
 			dt_prop_u32(&w, "small-core", 1);
 			dt_prop_u32(&w, "cluster-type", 'E');
 		} else {
@@ -788,6 +822,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+#ifdef ONE_SHOT_EXIT_BS
+		/* In one-shot real-UEFI boot (no USB return loop, no UEFI proxy drivers),
+		 * call ExitBootServices() so vendor firmware (e.g. OnePlus Phoenix) disarms
+		 * its 60-second UEFI hardware watchdog and flushes UefiLog before XNU runs. */
+		if (!block_enabled && !battery_requested && kernel_mpidr == this_mpidr && checkpoint != CHECKPOINT_SELFTEST) {
+			for (int tries = 0; tries < 4; tries++) {
+				map_size = sizeof(map_buf);
+				if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+					if (!EFI_ERROR(BS->exit_boot_services(IMAGE, map_key))) {
+						break;
+					}
+				}
+			}
+		}
+#endif
 		flush_dcache(phys_base, top);
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
