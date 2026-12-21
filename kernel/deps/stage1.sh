@@ -25,12 +25,6 @@ MACOS_SDK_SHA256=518e35eae6039b3f64e8025f4525c1c43786cc5cf39459d609852faf091e34b
 log() { echo "stage1: $*"; }
 die() { echo "stage1: $*" >&2; exit 1; }
 
-missing=
-for tool in git curl tar xz make cc flex bison m4 perl autoreconf automake; do
-	command -v "$tool" > /dev/null || missing="$missing $tool"
-done
-[ -z "$missing" ] || die "not installed:$missing"
-
 # fetch NAME URL COMMIT: one commit of a repository, without its history
 fetch() {
 	[ -d "$D/$1/.git" ] && [ "$(git -C "$D/$1" rev-parse -q --verify HEAD)" = "$3" ] && return 0
@@ -80,6 +74,12 @@ if [ "$(uname -s)" = Darwin ]; then
 	stage1_darwin
 	exit 0
 fi
+
+missing=
+for tool in git curl tar xz make cc flex bison m4 perl autoreconf automake; do
+	command -v "$tool" > /dev/null || missing="$missing $tool"
+done
+[ -z "$missing" ] || die "not installed:$missing"
 
 fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
 	5d9baee345b3bc72b26c71adc65f94f2d5e9ced2        # AvailabilityVersions-115.4

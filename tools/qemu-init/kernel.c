@@ -305,22 +305,64 @@ command_uptime(int argc, char **argv)
 
 #define PROC_INFO_CALL_KERNMSGBUF 4
 
-/* [LINES]: the last LINES lines (20 if not said) of the kernel's message buffer */
+/* [LINES | FILTER]: the last LINES lines (20 if not said), or lines containing FILTER */
+static int
+contains_sub(const char *line, size_t len, const char *sub)
+{
+	size_t slen = length(sub);
+	if (slen == 0 || slen > len) {
+		return 0;
+	}
+	for (size_t i = 0; i + slen <= len; i++) {
+		size_t j = 0;
+		while (j < slen && line[i + j] == sub[j]) {
+			j++;
+		}
+		if (j == slen) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 void
 command_dmesg(int argc, char **argv)
 {
 	static char text[128 * 1024];
-	unsigned lines = argc > 1 ? parse_number(argv[1]) : 20;
+	const char *filter = (argc > 1 && !(argv[1][0] >= '0' && argv[1][0] <= '9')) ? argv[1] : NULL;
+	unsigned lines = (argc > 1 && filter == NULL) ? parse_number(argv[1]) : 20;
 
 	long got = syscall6(SYS_proc_info, PROC_INFO_CALL_KERNMSGBUF, 0, 0, 0, (long)text, sizeof(text));
-	if (got <= 0 || lines == 0) {
-		say(got <= 0 ? "dmesg: the kernel will not give its messages\n" : "dmesg [LINES]: a number of lines\n");
+	if (got <= 0 || (filter == NULL && lines == 0)) {
+		say(got <= 0 ? "dmesg: the kernel will not give its messages\n" : "dmesg [LINES|FILTER]\n");
 		return;
 	}
 	while (got > 0 && (text[got - 1] == '\0' || text[got - 1] == '\n')) {
 		got--;
 	}
 	text[got] = '\0';
+	if (filter != NULL) {
+		long i = 0;
+		unsigned shown = 0;
+		while (i < got && shown < 20) {
+			long start = i;
+			while (i < got && text[i] != '\n') {
+				i++;
+			}
+			if (contains_sub(text + start, (size_t)(i - start), filter)) {
+				char saved = text[i];
+				text[i] = '\0';
+				say(text + start);
+				say("\n");
+				text[i] = saved;
+				shown++;
+			}
+			if (i < got && text[i] == '\n') {
+				i++;
+			}
+		}
+		return;
+	}
 	long from = got;
 	for (unsigned seen = 0; from > 0; from--) {
 		if (text[from - 1] == '\n' && ++seen == lines) {
