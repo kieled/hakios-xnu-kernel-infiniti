@@ -925,7 +925,7 @@ class Generate(Sandbox):
         path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <12>;\n\t\tscl = <13>;\n\t\taddresses = <0x35 0x34>;\n\t\tinterrupts = <102 45>;\n\t\tsound-pins = <97 100 98 99>;\n\t\tsound-function = <1>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
         self.assertIn('.speaker = { .sda = 12, .scl = 13, .address = { 0x35, 0x34 }, .interrupt = { 102, 45 }, .reset = { -1, -1 },\n\t\t\t'
-                      '.sound_pin = { 97, 100, 98, 99 }, .sound_function = 1, .tdm = 0 },',
+                      '.sound_pin = { 97, 100, 98, 99 }, .sound_function = 1, .tdm = 0, .i2s_sd_line = 1 },',
                       boards.table_text(*boards.load()))
 
     def test_speaker_tfa9865_and_audio_stream_alt(self):
@@ -936,12 +936,14 @@ class Generate(Sandbox):
         self.soc('<0x1041 0x10000>', '<0x1041 0x20>')
         path = self.dir / 'devices/phone/board.dts'
         plain = path.read_text()
-        path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <80>;\n\t\tscl = <83>;\n\t\taddresses = <0x34 0x35>;\n\t\tresets = <2 160>;\n\t\tsound-pins = <122 125 123 124>;\n\t\tsound-function = <1>;\n\t};\n};\n')
+        path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <80>;\n\t\tscl = <83>;\n\t\taddresses = <0x34 0x35>;\n\t\tresets = <2 160>;\n\t\tsound-pins = <122 125 123 124>;\n\t\tsound-function = <1>;\n\t\ti2s-sd-line = <5>;\n\t};\n};\n')
+        self.assertIn('i2s-sd-line is the I2S data line', self.problems())
+        path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <80>;\n\t\tscl = <83>;\n\t\taddresses = <0x34 0x35>;\n\t\tresets = <2 160>;\n\t\tsound-pins = <122 125 123 124>;\n\t\tsound-function = <1>;\n\t\ti2s-sd-line = <2>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
         table = boards.table_text(*boards.load())
         self.assertIn('.audio_stream = { 0x1001, 0x80 }, .audio_stream_alt = { 0x1041, 0x20 }', table)
         self.assertIn('.speaker = { .sda = 80, .scl = 83, .address = { 0x34, 0x35 }, .interrupt = { -1, -1 }, .reset = { 2, 160 },\n\t\t\t'
-                      '.sound_pin = { 122, 125, 123, 124 }, .sound_function = 1, .tdm = 0 },', table)
+                      '.sound_pin = { 122, 125, 123, 124 }, .sound_function = 1, .tdm = 0, .i2s_sd_line = 2 },', table)
         # AW88261 and TFA9865 are mutually exclusive
         self.board('"speaker-tfa9865"', '"speaker-aw88261", "speaker-tfa9865"')
         self.assertIn('are drivers of different speaker amplifiers', self.problems())

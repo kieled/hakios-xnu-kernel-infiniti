@@ -286,11 +286,23 @@ void hakios_adsp_fw_free(const uint8_t *data __unused, uint64_t size __unused) {
 static volatile bool start_held, in_guard, speakers_play;
 static volatile unsigned speaker_stops;
 static volatile uint32_t least_asked = UINT32_MAX;
+static volatile uint32_t guard_attenuation, guard_monitor;
+static volatile uint32_t guard_monitor_at_start, guard_monitor_at_vol;
+static volatile uint32_t tfa_stub_digital_below;
+static bool guard_holds;
+static uint32_t
+tfa_stub_split(uint32_t level_below)
+{
+	uint32_t eff = level_below < 144u ? 144u : level_below;
+
+	return eff > 28u ? eff - 28u : 0u;
+}
 bool hakios_speaker_prepare(const uint8_t *acf __unused, uint64_t size __unused) { return false; }
 bool hakios_speaker_tfa9865_prepare(const uint8_t *cnt __unused, uint64_t size __unused) { return false; }
 bool
 hakios_speaker_start(void)
 {
+	guard_monitor_at_start = guard_monitor;
 	for (int ms = 0; start_held && !in_guard && ms < 5000; ms++) {
 		usleep(1000);
 	}
@@ -300,28 +312,37 @@ bool hakios_speaker_tfa9865_start(void) { return hakios_speaker_start(); }
 bool
 hakios_speaker_volume(uint32_t level_below, uint32_t step_ms __unused)
 {
+	guard_monitor_at_vol = guard_monitor;
 	if (level_below < least_asked) {
 		least_asked = level_below;
 	}
 	return speakers_play;
 }
-bool hakios_speaker_tfa9865_volume(uint32_t level_below, uint32_t step_ms) { return hakios_speaker_volume(level_below, step_ms); }
+bool
+hakios_speaker_tfa9865_volume(uint32_t level_below, uint32_t step_ms)
+{
+	bool ok = hakios_speaker_volume(level_below, step_ms);
+
+	if (ok) {
+		tfa_stub_digital_below = tfa_stub_split(level_below);
+	}
+	return ok;
+}
 bool hakios_speaker_healthy(void) { return speakers_play; }
 bool hakios_speaker_tfa9865_healthy(void) { return speakers_play; }
 void hakios_speaker_stop(void) { speaker_stops++; }
 void hakios_speaker_tfa9865_stop(void) { speaker_stops++; }
-void hakios_speaker_tfa9865_release(void) { }
+void hakios_speaker_tfa9865_release(void) { tfa_stub_digital_below = 0; }
 void hakios_speaker_quiesce(void) { }
 void hakios_speaker_tfa9865_quiesce(void) { }
 uint32_t hakios_speaker_monitor(bool tell __unused) { return 0; }
 uint32_t hakios_speaker_tfa9865_monitor(bool tell __unused) { return 0; }
-uint32_t hakios_speaker_tfa9865_digital_below(void) { return 0; }
+uint32_t hakios_speaker_tfa9865_digital_below(void) { return tfa_stub_digital_below; }
+uint32_t hakios_speaker_tfa9865_digital_for(uint32_t level_below) { return tfa_stub_split(level_below); }
 void hakios_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
-static volatile uint32_t guard_attenuation;
-static bool guard_holds;
 void hakios_guard_attenuation(uint32_t below) { guard_attenuation = below; }
-void hakios_guard_monitor(uint32_t below __unused) { }
+void hakios_guard_monitor(uint32_t below) { guard_monitor = below; }
 void
 hakios_guard_process(int16_t *frames __unused, uint32_t count __unused)
 {
@@ -340,10 +361,12 @@ static volatile uint32_t darwin_below, darwin_generation;
 bool
 hakios_audio_volume(uint32_t *level_below, bool *muted, uint32_t *generation)
 {
+	uint32_t gen = __atomic_load_n(&darwin_generation, __ATOMIC_ACQUIRE);
+
 	*level_below = darwin_below;
 	*muted = false;
-	*generation = darwin_generation;
-	return darwin_generation != 0;
+	*generation = gen;
+	return gen != 0;
 }
 /* what is played, fed to a recording (board/audio.c) while a scenario says one is fed */
 static bool recording;
@@ -1005,6 +1028,7 @@ gpr_graph_and_stream(void)
 {
 	override_board = *hakios_board();
 	override_board.adsp.no_apr = true;
+	override_board.speaker.i2s_sd_line = 2;         /* I2S_SD1 */
 	found = &override_board;
 	CHECK(use_gpr(), "no_apr board selects GPR");
 
@@ -1013,13 +1037,16 @@ gpr_graph_and_stream(void)
 	CHECK(gpr_stream_on(), "APM map + graph open + cfg + prepare + start");
 	CHECK(map_handle == 0x12345678u, "map_handle captured: %#x", map_handle);
 
-	/* Find APM_CMD_GRAPH_OPEN in recorded GPR commands and verify exact container offsets/sizes/types */
-	unsigned open_idx = ~0u, set_cfg_count = 0;
+	/* Find APM_CMD_GRAPH_OPEN and the three SET_CFG commands and verify exact offsets/fields */
+	unsigned open_idx = ~0u, set_cfg_idx[3] = { ~0u, ~0u, ~0u }, set_cfg_count = 0;
 	for (unsigned i = 0; i < gpr_asked && i < 32; i++) {
 		if (gpr_heard[i].opcode == APM_CMD_GRAPH_OPEN && open_idx == ~0u) {
 			open_idx = i;
 		}
 		if (gpr_heard[i].opcode == APM_CMD_SET_CFG) {
+			if (set_cfg_count < 3) {
+				set_cfg_idx[set_cfg_count] = i;
+			}
 			set_cfg_count++;
 		}
 	}
@@ -1046,8 +1073,31 @@ gpr_graph_and_stream(void)
 		const uint8_t *mc = mp + 96;
 		CHECK(get_le32_test(mc + 4) == APM_PARAM_ID_MODULE_CONN, "MODULE_CONN at +96: %#x", get_le32_test(mc + 4));
 	}
+	if (set_cfg_count == 3) {
+		const uint8_t *i2s = gpr_heard[set_cfg_idx[0]].payload + 16;
+		const uint8_t *pcm = gpr_heard[set_cfg_idx[1]].payload + 16;
+		const uint8_t *shm = gpr_heard[set_cfg_idx[2]].payload + 16;
 
-	/* Verify WRITE_V2 layout (timestamps 0, flags 0xff00) and disjoint 0x40000000 token namespace */
+		/* I2S_INTF_CFG: param_size=12, sd_line=2 (SD1), ws_src=1; HW_EP_MF_CFG: param_size=12, 24-bit */
+		CHECK(get_le32_test(i2s + 8) == 12u && (i2s[24] | ((uint16_t)i2s[25] << 8)) == 2u &&
+		    (i2s[26] | ((uint16_t)i2s[27] << 8)) == 1u,
+		    "I2S_INTF_CFG param_size=12 sd_line=2 ws_src=1");
+		CHECK(get_le32_test(i2s + 32 + 8) == 12u && (i2s[32 + 20] | ((uint16_t)i2s[32 + 21] << 8)) == 24u,
+		    "HW_EP_MF_CFG param_size=12 bit_width=24");
+		CHECK(get_le32_test(i2s + 64 + 8) == 4u && get_le32_test(i2s + 64 + 16) == 1u,
+		    "HW_EP_FRAME_SIZE_FACTOR param_size=4 factor=1");
+		/* PCM_CNV: param_size=30, payload_size=18, 24-bit Q27 unpacked deinterleaved (3) */
+		CHECK(get_le32_test(pcm + 8) == 30u && get_le32_test(pcm + 24) == 18u &&
+		    (pcm[28] | ((uint16_t)pcm[29] << 8)) == 24u && (pcm[32] | ((uint16_t)pcm[33] << 8)) == 32u &&
+		    (pcm[34] | ((uint16_t)pcm[35] << 8)) == 27u &&
+		    (pcm[38] | ((uint16_t)pcm[39] << 8)) == AR_PCM_DEINTERLEAVED_UNPACKED,
+		    "PCM_OUTPUT_FORMAT_CFG 24-bit Q27 deinterleaved unpacked");
+		/* WR_SHMEM media format: param_size=30, payload_size=18 */
+		CHECK(get_le32_test(shm + 8) == 30u && get_le32_test(shm + 24) == 18u,
+		    "WR_SHMEM PARAM_ID_MEDIA_FORMAT param_size=30 payload_size=18");
+	}
+
+	/* Verify WRITE_V2 layout (timestamps 0, flags 0) and disjoint 0x40000000 token namespace */
 	unsigned write_idx = gpr_asked;
 	CHECK(period_write(0), "data write V2 sent");
 	CHECK((gpr_heard[write_idx % 32].token & GPR_WRITE_TOKEN_MASK) == GPR_WRITE_TOKEN_BASE,
@@ -1055,8 +1105,8 @@ gpr_graph_and_stream(void)
 	const uint8_t *wp = gpr_heard[write_idx % 32].payload;
 	CHECK(gpr_heard[write_idx % 32].length == 44u &&
 	    get_le32_test(wp + 16) == 0u && get_le32_test(wp + 20) == 0u &&
-	    get_le32_test(wp + 24) == AR_WR_SHMEM_FLAGS_NO_TIMESTAMP,
-	    "WRITE_V2 timestamp=0 flags=0xff00 (%#x %#x %#x)",
+	    get_le32_test(wp + 24) == AR_WR_SHMEM_FLAGS_NONE,
+	    "WRITE_V2 timestamp=0 flags=0 (%#x %#x %#x)",
 	    get_le32_test(wp + 16), get_le32_test(wp + 20), get_le32_test(wp + 24));
 
 	/* Full 32-byte V2 DONE validation: reject wrong src_port, accept genuine once, ignore duplicate */
@@ -1153,6 +1203,62 @@ gpr_fallback_teardown_and_smmu(void)
 	    "hakios_sound_quiesce_dsp_off restored SMR/context without writing Stage-2 CBAR");
 }
 
+/*
+ * TFA9865/66 startup and live volume attenuation safety: guard.monitor must already carry the
+ * residual digital attenuation before speaker_start() runs (so queued Darwin periods never enter
+ * the DSP unattenuated), must update on volume changes while stopped, and must tighten before
+ * speaker_volume() when turning volume down while playing.
+ */
+static void
+tfa_startup_and_volume_guard(void)
+{
+	static int16_t periods[4096 * 2 / 2] __attribute__((aligned(4096)));
+	const int16_t frames[] = { 1000, -1000, 2000, -2000 };
+	pthread_t thread;
+
+	override_board = *hakios_board();
+	override_board.features &= ~HAKIOS_HAS_SPEAKER_AW88261;
+	override_board.features |= HAKIOS_HAS_SPEAKER_TFA9865;
+	found = &override_board;
+
+	buffer = (vm_offset_t)periods;
+	below = 240u;                           /* -30 dB -> 212 eighths digital residual */
+	speakers_play = true;
+	tfa_stub_digital_below = 116u;          /* armed by prepare() before start() */
+	pthread_create(&thread, NULL, watcher, NULL);
+
+	/* Before any audio plays, watcher must arm guard_monitor to digital_for(240) = 212 */
+	WAIT_FOR(guard_monitor == 212u, 2000);
+	CHECK(guard_monitor == 212u, "initial guard_monitor armed before audio: %u", guard_monitor);
+
+	/* Darwin changes volume while amps are still stopped: guard_monitor must follow immediately */
+	darwin_below = 40u;                     /* 240 + 40 = 280 -> 252 eighths digital residual */
+	__atomic_store_n(&darwin_generation, 1u, __ATOMIC_RELEASE);
+	WAIT_FOR(guard_monitor == 252u, 2000);
+	CHECK(guard_monitor == 252u && guard_attenuation == 280u,
+	    "stopped volume change updated guard_monitor=%u att=%u", guard_monitor, guard_attenuation);
+
+	/* Darwin plays: speaker_start() must observe guard_monitor already armed at 252 */
+	CHECK(darwin_sink(frames, 2) == 2 && last_sound_us != 0, "Darwin plays");
+	WAIT_FOR(logged("the amplifiers are up"), 2000);
+	CHECK(guard_monitor_at_start == 252u, "guard_monitor already 252 at speaker_start(): %u", guard_monitor_at_start);
+
+	/* Turning volume DOWN while playing: guard_monitor must tighten BEFORE speaker_volume() */
+	darwin_below = 80u;                     /* 240 + 80 = 320 -> 292 eighths digital residual */
+	__atomic_store_n(&darwin_generation, 2u, __ATOMIC_RELEASE);
+	WAIT_FOR(guard_monitor == 292u && tfa_stub_digital_below == 292u, 2000);
+	CHECK(guard_monitor_at_vol == 292u, "turning down raised guard_monitor BEFORE speaker_volume(): %u", guard_monitor_at_vol);
+
+	/* Turning volume UP while playing: speaker_volume() runs BEFORE guard_monitor decreases */
+	darwin_below = 0u;                      /* 240 + 0 = 240 -> 212 eighths digital residual */
+	__atomic_store_n(&darwin_generation, 3u, __ATOMIC_RELEASE);
+	WAIT_FOR(guard_monitor == 212u && tfa_stub_digital_below == 212u, 2000);
+	CHECK(guard_monitor_at_vol == 292u, "turning up kept tighter guard_monitor during speaker_volume(): %u", guard_monitor_at_vol);
+
+	stopping = true;
+	pthread_join(thread, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1175,6 +1281,7 @@ main(int argc, char **argv)
 		{ "smmu_dual_stream", smmu_dual_stream, 1 },
 		{ "gpr_graph_and_stream", gpr_graph_and_stream, 1 },
 		{ "gpr_fallback_teardown_and_smmu", gpr_fallback_teardown_and_smmu, 1 },
+		{ "tfa_startup_and_volume_guard", tfa_startup_and_volume_guard, 1 },
 	};
 	char name[64];
 	const char *colon;

@@ -325,6 +325,12 @@ speaker_digital_below(void)
 	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_digital_below() : 0u;
 }
 
+static uint32_t
+speaker_digital_for(uint32_t level_below)
+{
+	return speaker_is_tfa9865() ? hakios_speaker_tfa9865_digital_for(level_below) : 0u;
+}
+
 static bool
 use_gpr(void)
 {
@@ -1160,7 +1166,8 @@ stream_off(void)
 #define AR_DATA_FMT_FIXED_POINT                 1u
 #define AR_MEDIA_FMT_PCM                        0x09001000u
 #define AR_CONTAINER_TYPE_GENERIC               0x0b001001u
-#define AR_WR_SHMEM_FLAGS_NO_TIMESTAMP          0xff00u
+#define AR_WR_SHMEM_FLAGS_NONE                  0u
+#define AR_PCM_DEINTERLEAVED_UNPACKED           3u
 
 /*
  * Async GPR write tokens use a disjoint namespace (0x40000000..) from synchronous GPR auto-tokens
@@ -1470,6 +1477,11 @@ gpr_graph_open_send(void)
 	return gpr_graph_open_try(1u, 3u);
 }
 
+/*
+ * AudioReach APM_CMD_SET_CFG packs apm_module_param_data_t blocks on 8-byte aligned offsets with
+ * trailing zero padding, while param_size carries each parameter struct's exact unpadded byte size
+ * (per Qualcomm SPF/AGM apm_api.h: 12B, 12B, 4B, 30B, 30B inside 32B/32B/24B/48B/48B slots).
+ */
 static bool
 gpr_configure_modules(void)
 {
@@ -1479,35 +1491,37 @@ gpr_configure_modules(void)
 	uint8_t pcm_pkt[16 + 48];
 	/* 3. WR_SHARED_MEM_EP: PARAM_ID_MEDIA_FORMAT (48B) + 16B hdr, sent to AR_MOD_WR_SHMEM_IID */
 	uint8_t shm_pkt[16 + 48];
+	uint16_t sd_line = hakios_board()->speaker.i2s_sd_line != 0 ? hakios_board()->speaker.i2s_sd_line : 1u;
 	uint8_t *p;
 
 	bzero(i2s_pkt, sizeof(i2s_pkt));
 	put_le32(i2s_pkt + 12, 88u);
-	/* PARAM_ID_I2S_INTF_CFG (32B, param_size=16) */
+	/* PARAM_ID_I2S_INTF_CFG (32B aligned block, param_size=12) */
 	p = i2s_pkt + 16;
 	put_le32(p + 0, AR_MOD_I2S_SINK_IID);
 	put_le32(p + 4, APM_PARAM_ID_I2S_INTF_CFG);
-	put_le32(p + 8, 16u);
+	put_le32(p + 8, 12u);
 	put_le32(p + 16, 0u);                           /* LPAIF = 0 */
 	put_le32(p + 20, TDM);                          /* I2S_INTF_TYPE_* */
-	put_le16(p + 24, 1u);                           /* I2S_SD0 */
+	put_le16(p + 24, sd_line);                      /* I2S_SD0=1 .. I2S_SD3=4 */
 	put_le16(p + 26, 1u);                           /* CONFIG_I2S_WS_SRC_INTERNAL */
-	/* PARAM_ID_HW_EP_MF_CFG (32B, param_size=16) */
+	/* PARAM_ID_HW_EP_MF_CFG (32B aligned block, param_size=12; 24-bit in 32-bit I2S slots per SPF/ACDB) */
 	p = i2s_pkt + 16 + 32;
 	put_le32(p + 0, AR_MOD_I2S_SINK_IID);
 	put_le32(p + 4, APM_PARAM_ID_HW_EP_MF_CFG);
-	put_le32(p + 8, 16u);
+	put_le32(p + 8, 12u);
 	put_le32(p + 16, RATE);
-	put_le16(p + 20, PORT_BITS);
+	put_le16(p + 20, 24u);
 	put_le16(p + 22, 2u);
 	put_le32(p + 24, AR_DATA_FMT_FIXED_POINT);
-	/* PARAM_ID_HW_EP_FRAME_SIZE_FACTOR (24B, param_size=8) */
+	/* PARAM_ID_HW_EP_FRAME_SIZE_FACTOR (24B aligned block, param_size=4) */
 	p = i2s_pkt + 16 + 64;
 	put_le32(p + 0, AR_MOD_I2S_SINK_IID);
 	put_le32(p + 4, APM_PARAM_ID_HW_EP_FRAME_SIZE_FACTOR);
-	put_le32(p + 8, 8u);
+	put_le32(p + 8, 4u);
 	put_le32(p + 16, 1u);
-	if (!gpr_command("I2S_SINK configured (48 kHz, 32-bit stereo, SD0, internal WS)", GPR_HOST_APM_PORT,
+	say("sound: configuring I2S_SINK (48 kHz, 24-bit stereo, SD%u, internal WS)\n", sd_line - 1u);
+	if (!gpr_command("I2S_SINK configured", GPR_HOST_APM_PORT,
 	    GPR_APM_MODULE_IID, APM_CMD_SET_CFG, i2s_pkt, sizeof(i2s_pkt), 0, 0, NULL)) {
 		return false;
 	}
@@ -1517,22 +1531,22 @@ gpr_configure_modules(void)
 	p = pcm_pkt + 16;
 	put_le32(p + 0, AR_MOD_PCM_CNV_IID);
 	put_le32(p + 4, APM_PARAM_ID_PCM_OUTPUT_FORMAT_CFG);
-	put_le32(p + 8, 32u);
+	put_le32(p + 8, 30u);                           /* 0x1c + num_channels (8-byte padded to 32B) */
 	put_le32(p + 16, AR_DATA_FMT_FIXED_POINT);
 	put_le32(p + 20, AR_MEDIA_FMT_PCM);
-	put_le32(p + 24, 20u);                          /* ALIGN(16 + 2, 4) */
-	put_le16(p + 28, PORT_BITS);                    /* bit_width */
+	put_le32(p + 24, 18u);                          /* 0x10 + num_channels */
+	put_le16(p + 28, 24u);                          /* bit_width */
 	put_le16(p + 30, 1u);                           /* PCM_LSB_ALIGNED */
-	put_le16(p + 32, PORT_BITS);                    /* bits_per_sample */
-	put_le16(p + 34, PORT_BITS - 1u);               /* q_factor */
+	put_le16(p + 32, 32u);                          /* bits_per_sample (Q27 unpacked in 32-bit words) */
+	put_le16(p + 34, 27u);                          /* q_factor (SPF internal 24-bit Q27 format) */
 	put_le16(p + 36, 1u);                           /* PCM_LITTLE_ENDIAN */
-	put_le16(p + 38, 1u);                           /* PCM_INTERLEAVED */
+	put_le16(p + 38, AR_PCM_DEINTERLEAVED_UNPACKED); /* internal SPF graph format */
 	put_le16(p + 40, 0u);                           /* reserved */
 	put_le16(p + 42, 2u);                           /* num_channels */
 	p[44] = PCM_CHANNEL_FL;
 	p[45] = PCM_CHANNEL_FR;
-	if (!gpr_command("PCM_CNV output format (32-bit stereo LE)", GPR_HOST_APM_PORT, GPR_APM_MODULE_IID,
-	    APM_CMD_SET_CFG, pcm_pkt, sizeof(pcm_pkt), 0, 0, NULL)) {
+	if (!gpr_command("PCM_CNV output format (24-bit Q27 deinterleaved stereo LE)", GPR_HOST_APM_PORT,
+	    GPR_APM_MODULE_IID, APM_CMD_SET_CFG, pcm_pkt, sizeof(pcm_pkt), 0, 0, NULL)) {
 		return false;
 	}
 
@@ -1541,7 +1555,7 @@ gpr_configure_modules(void)
 	p = shm_pkt + 16;
 	put_le32(p + 0, AR_MOD_WR_SHMEM_IID);
 	put_le32(p + 4, APM_PARAM_ID_MEDIA_FORMAT);
-	put_le32(p + 8, 32u);
+	put_le32(p + 8, 30u);                           /* 0x1c + num_channels (8-byte padded to 32B) */
 	put_le32(p + 16, AR_DATA_FMT_FIXED_POINT);
 	put_le32(p + 20, AR_MEDIA_FMT_PCM);
 	put_le32(p + 24, 18u);                          /* sizeof(payload_media_fmt_pcm) + 2 */
@@ -1731,7 +1745,7 @@ period_write(unsigned period)
 		uint32_t write[11] = {
 			(uint32_t)addr, (uint32_t)(addr >> 32),
 			map_handle, PERIOD_BYTES,
-			0u, 0u, AR_WR_SHMEM_FLAGS_NO_TIMESTAMP,
+			0u, 0u, AR_WR_SHMEM_FLAGS_NONE,
 			0u, 0u, 0u, 0u,
 		};
 		bool ok;
@@ -1770,9 +1784,12 @@ play(uint32_t ms, bool amplifiers)
 	__atomic_store_n(&outstanding_periods, 0u, __ATOMIC_RELEASE);
 	tone_at = 0;
 	if (amplifiers) {
+		int16_t prime[2] = { 0, 0 };
+
 		hakios_guard_configure(true, 0);
 		hakios_guard_attenuation(below < guard_as ? below : guard_as);
 		hakios_guard_monitor(speaker_digital_below());
+		hakios_guard_process(prime, 1); /* latch guard.level before period 0 */
 	}
 	for (unsigned p = 0; p < PERIODS; p++) {
 		period_fill(p, false, amplifiers);
@@ -2094,6 +2111,7 @@ watch(void)
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
 
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
+	hakios_guard_monitor(speaker_digital_for(below));
 
 	while (!stopping) {
 		/*
@@ -2128,19 +2146,30 @@ watch(void)
 						given_up = true;
 					}
 				}
-			} else if (on && !speaker_volume(below + extra, 1)) {
-				give_up();
-				on = false;
-				given_up = true;
 			} else if (!given_up) {
-				guard_level(below + extra);
-				hakios_guard_monitor(monitor + speaker_digital_below());
+				uint32_t target = below + extra;
+				uint32_t next_dig = speaker_digital_for(target);
+				uint32_t prev_dig = speaker_digital_below();
+
+				if (next_dig > prev_dig) {
+					hakios_guard_monitor(monitor + next_dig);
+				}
+				if (on && !speaker_volume(target, 1)) {
+					give_up();
+					on = false;
+					given_up = true;
+				} else {
+					guard_level(target);
+					hakios_guard_monitor(monitor + (on ? speaker_digital_below() : next_dig));
+				}
 			}
 		}
 		if (!on && !given_up && !muted && sounded != 0 && now - sounded < 100000) {
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
+			guard_level(below + extra);
+			hakios_guard_monitor(monitor + speaker_digital_for(below + extra));
 			if (!speaker_start() || !speaker_volume(below + extra, 1)) {
 				say("sound: THE AMPLIFIERS DID NOT START\n");
 				give_up();
@@ -2354,6 +2383,14 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			/* (the run ended while this was being set up: take_down() waits for the lock, and puts it all back) */
 			say("sound: the run has ended: Darwin's sound is not started\n");
 			goto out;
+		}
+		/* Arm guard attenuation and residual digital attenuation before the feeder processes any period. */
+		{
+			int16_t prime[2] = { 0, 0 };
+
+			guard_level(below);
+			hakios_guard_monitor(speaker_digital_for(below));
+			hakios_guard_process(prime, 1);
 		}
 		feeder_runs = true;
 		if (kernel_thread_start(feeder_thread, NULL, &feeder) != KERN_SUCCESS) {

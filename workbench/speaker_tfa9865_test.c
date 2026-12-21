@@ -247,7 +247,7 @@ put32(uint8_t *p, uint32_t v)
 }
 
 static size_t
-build_container(uint8_t *buf, size_t cap, bool include_second_dev)
+build_container_att(uint8_t *buf, size_t cap, bool include_second_dev, uint16_t att0, uint16_t att1)
 {
 	memset(buf, 0, cap);
 	/* Header: 46 bytes */
@@ -274,16 +274,16 @@ build_container(uint8_t *buf, size_t cap, bool include_second_dev)
 	uint32_t str_prof1 = off;
 	memcpy(buf + off, "speakerR", 9); off += 9;
 
-	/* Profile 0 ("speaker"): 4B header + name + 2 enter bfs (incl. 0x5f54=5) + marker + 1 exit bf */
+	/* Profile 0 ("speaker"): 4B header + name + 2 enter bfs (incl. 0x5f54=att0) + marker + 1 exit bf */
 	uint32_t bf_area = off + 280u;
 	uint32_t bf_cur = bf_area;
 	uint32_t bf_dev0 = bf_cur; put16(buf + bf_cur, 0x000au); put16(buf + bf_cur + 2, 0x2203u); bf_cur += 4;
 	uint32_t bf_dev1 = bf_cur; put16(buf + bf_cur, 0x000bu); put16(buf + bf_cur + 2, 0x2203u); bf_cur += 4;
 	uint32_t bf_ent0 = bf_cur; put16(buf + bf_cur, 0x0005u); put16(buf + bf_cur + 2, 0x2303u); bf_cur += 4;
-	uint32_t bf_att0 = bf_cur; put16(buf + bf_cur, 0x0005u); put16(buf + bf_cur + 2, 0x5f54u); bf_cur += 4;
+	uint32_t bf_att0 = bf_cur; put16(buf + bf_cur, att0); put16(buf + bf_cur + 2, 0x5f54u); bf_cur += 4;
 	uint32_t bf_ext0 = bf_cur; put16(buf + bf_cur, 0x0001u); put16(buf + bf_cur + 2, 0x2303u); bf_cur += 4;
 	uint32_t bf_ent1 = bf_cur; put16(buf + bf_cur, 0x0006u); put16(buf + bf_cur + 2, 0x2303u); bf_cur += 4;
-	uint32_t bf_att1 = bf_cur; put16(buf + bf_cur, 0x0005u); put16(buf + bf_cur + 2, 0x5f54u); bf_cur += 4;
+	uint32_t bf_att1 = bf_cur; put16(buf + bf_cur, att1); put16(buf + bf_cur + 2, 0x5f54u); bf_cur += 4;
 	uint32_t bf_ext1 = bf_cur; put16(buf + bf_cur, 0x0002u); put16(buf + bf_cur + 2, 0x2303u); bf_cur += 4;
 
 	uint32_t prof0_off = off;
@@ -335,6 +335,12 @@ build_container(uint8_t *buf, size_t cap, bool include_second_dev)
 	return total;
 }
 
+static size_t
+build_container(uint8_t *buf, size_t cap, bool include_second_dev)
+{
+	return build_container_att(buf, cap, include_second_dev, 5u, 5u);
+}
+
 /* ---- scenarios ------------------------------------------------------------------------------------- */
 
 static void
@@ -383,6 +389,10 @@ bad_containers_rejected(void)
 	CHECK(!hakios_speaker_tfa9865_prepare(cnt, sz), "bad CRC rejected");
 	sz = build_container(cnt, sizeof(cnt), false);
 	CHECK(!hakios_speaker_tfa9865_prepare(cnt, sz), "missing second amplifier rejected");
+	sz = build_container_att(cnt, sizeof(cnt), true, TFA_ATT_PLAY_MAX + 1u, 5u);
+	CHECK(!hakios_speaker_tfa9865_prepare(cnt, sz), "profile base_att > TFA_ATT_PLAY_MAX (13) rejected");
+	sz = build_container_att(cnt, sizeof(cnt), true, 5u, TFA_ATT_MAX);
+	CHECK(!hakios_speaker_tfa9865_prepare(cnt, sz), "profile base_att=31 (mute) rejected");
 	CHECK(writes_into[0] == 0 && writes_into[1] == 0 && reset_low_seen[0] == 0, "hardware untouched on bad container");
 }
 
@@ -415,6 +425,12 @@ prepare_start_volume_stop(void)
 		CHECK(((tfa_rd16(bank, 0x5f) >> 5) & 0x1fu) == 31u, "amp %u at max analog attenuation after prepare", i);
 		CHECK(!reg_written[i][0x51], "amp %u never wrote non-existent 0x51 DSP volume register", i);
 	}
+	/* Immediately after prepare(), digital_for() and digital_below() must already enforce the -18 dB floor */
+	CHECK(hakios_speaker_tfa9865_digital_for(240u) == 212u && hakios_speaker_tfa9865_digital_for(0u) == 116u,
+	    "digital_for() ready before start(): %u, %u",
+	    hakios_speaker_tfa9865_digital_for(240u), hakios_speaker_tfa9865_digital_for(0u));
+	CHECK(hakios_speaker_tfa9865_digital_below() == 116u,
+	    "digital_below armed at -18 dB floor after prepare(): %u", hakios_speaker_tfa9865_digital_below());
 
 	/* Start with CLKS=1 + PLLS=1 + PDN_STATE=1 and 0x5b[15]=1 to also exercise the stop PDN quirk */
 	tfa_wr16(device.reg, 0x11, 0x0089u);
@@ -423,6 +439,8 @@ prepare_start_volume_stop(void)
 	tfa_wr16(device.reg_b, 0x5b, 0x8000u);
 
 	CHECK(hakios_speaker_tfa9865_start(), "start succeeded: %s", log_text);
+	CHECK(hakios_speaker_tfa9865_digital_below() == 116u,
+	    "start() preserves digital_below (no zeroing window): %u", hakios_speaker_tfa9865_digital_below());
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t *bank = i == 0 ? device.reg : device.reg_b;
 
@@ -433,24 +451,28 @@ prepare_start_volume_stop(void)
 	CHECK(hakios_speaker_tfa9865_healthy(), "both amplifiers healthy");
 
 	/*
-	 * Volume: profile base_att=5 allows 26 analog steps (13 dB = 104 eighths) up to 31.
-	 *   - below=240 (-30 dB) -> analog att=31 (13 dB) + digital_below=136 (17 dB)
-	 *   - below=0 clamped to -18 dB (144) -> analog att=31 (13 dB) + digital_below=40 (5 dB)
+	 * Volume: profile base_att=5 allows 7 active analog steps (3.5 dB = 28 eighths) up to
+	 * TFA_ATT_PLAY_MAX (12, MMI_Test_HighGain; never 31/mute during active playback).
+	 *   - below=240 (-30 dB) -> analog att=12 (3.5 dB) + digital_below=212 (26.5 dB)
+	 *   - below=0 clamped to -18 dB (144) -> analog att=12 (3.5 dB) + digital_below=116 (14.5 dB)
 	 */
 	max_att_step = 0;
 	CHECK(hakios_speaker_tfa9865_volume(240u, 1u), "volume ramped to -30 dB");
-	CHECK(((tfa_rd16(device.reg, 0x5f) >> 5) & 0x1fu) == 31u &&
-	    ((tfa_rd16(device.reg_b, 0x5f) >> 5) & 0x1fu) == 31u, "analog att saturated at 31 for -30 dB");
-	CHECK(hakios_speaker_tfa9865_digital_below() == 136u, "digital residual 136 eighths (-17 dB): %u",
+	CHECK(((tfa_rd16(device.reg, 0x5f) >> 5) & 0x1fu) == TFA_ATT_PLAY_MAX &&
+	    ((tfa_rd16(device.reg_b, 0x5f) >> 5) & 0x1fu) == TFA_ATT_PLAY_MAX,
+	    "analog att capped at TFA_ATT_PLAY_MAX (12, never 31/mute) for -30 dB");
+	CHECK(hakios_speaker_tfa9865_digital_below() == 212u, "digital residual 212 eighths (-26.5 dB): %u",
 	    hakios_speaker_tfa9865_digital_below());
 	CHECK(hakios_speaker_tfa9865_volume(0u, 1u), "volume clamped safely");
-	CHECK(hakios_speaker_tfa9865_digital_below() == 40u, "clamped to -18 dB (40 eighths digital residual): %u",
+	CHECK(hakios_speaker_tfa9865_digital_below() == 116u, "clamped to -18 dB (116 eighths digital residual): %u",
 	    hakios_speaker_tfa9865_digital_below());
 	CHECK(max_att_step <= 12, "max analog attenuation step <= 6 dB (12): %d", max_att_step);
 	CHECK(!reg_written[0][0x51] && !reg_written[1][0x51], "0x51 never written during playback");
 
-	/* Stop (standby): quirk triggered, exit bitfields applied, reset pins kept high for restart */
+	/* Stop (standby): quirk triggered, exit bitfields applied, reset pins and digital_below kept armed */
 	hakios_speaker_tfa9865_stop();
+	CHECK(hakios_speaker_tfa9865_digital_below() == 116u,
+	    "stop() preserves digital_below across standby: %u", hakios_speaker_tfa9865_digital_below());
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t *bank = i == 0 ? device.reg : device.reg_b;
 
@@ -471,6 +493,8 @@ prepare_start_volume_stop(void)
 	}
 	hakios_speaker_tfa9865_stop();
 	hakios_speaker_tfa9865_release();
+	CHECK(hakios_speaker_tfa9865_digital_below() == 0u && hakios_speaker_tfa9865_digital_for(240u) == 0u,
+	    "release() clears digital_below and unprepared digital_for");
 	CHECK(model.cfg[RESET_PIN_0] == RESET_AS_FOUND_CFG && model.io[RESET_PIN_0] == RESET_AS_FOUND_IO &&
 	    model.cfg[RESET_PIN_1] == RESET_AS_FOUND_CFG && model.io[RESET_PIN_1] == RESET_AS_FOUND_IO,
 	    "reset pins restored cleanly on release");

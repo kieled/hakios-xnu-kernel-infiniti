@@ -166,7 +166,8 @@ BOARD_SCHEMA = {
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], False),
-                'resets': ([int], False), 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
+                'resets': ([int], False), 'sound_pins': ([int], True), 'sound_function': (int, True),
+                'tdm': (int, False), 'i2s_sd_line': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
@@ -916,6 +917,8 @@ def load(problems=None):
             if not 0 <= amps.get('tdm', 0) <= 4:
                 problems.add(f'{rel} [speaker]', 'tdm is the TDM interface: 0 the primary, 1 the secondary, 2 the tertiary, 3 the quaternary, '
                              '4 the quinary')
+            if not 1 <= amps.get('i2s_sd_line', 1) <= 4:
+                problems.add(f'{rel} [speaker]', 'i2s_sd_line is the I2S data line: 1 (SD0) to 4 (SD3)')
             if not 1 <= amps['sound_function'] <= 15:
                 problems.add(f'{rel} [speaker]', 'sound_function is one of a pin\'s functions, 1 to 15 (0 is the plain pin)')
             if len(amps['addresses']) != 2 or len(set(amps['addresses'])) != 2 or any(not 0x08 <= a <= 0x77 for a in amps['addresses']):
@@ -1343,7 +1346,8 @@ def table_text(socs, boards):
                        f'.address = {{ {amps["addresses"][0]:#04x}, {amps["addresses"][1]:#04x} }}, '
                        f'.interrupt = {{ {ints[0]}, {ints[1]} }}, .reset = {{ {rsts[0]}, {rsts[1]} }},\n\t\t\t'
                        f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
-                       f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
+                       f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)}, '
+                       f'.i2s_sd_line = {amps.get("i2s_sd_line", 1)} }},')
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')

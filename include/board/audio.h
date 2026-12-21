@@ -92,6 +92,7 @@ void hakios_speaker_tfa9865_release(void);
 void hakios_speaker_tfa9865_quiesce(void);
 uint32_t hakios_speaker_tfa9865_monitor(bool tell);
 uint32_t hakios_speaker_tfa9865_digital_below(void);
+uint32_t hakios_speaker_tfa9865_digital_for(uint32_t below);
 
 /*
  * The speakers' guard (bsd/dev/board/guard.c): what the samples go through in the feeder on their

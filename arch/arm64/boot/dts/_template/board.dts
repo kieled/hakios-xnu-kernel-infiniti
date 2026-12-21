@@ -149,6 +149,7 @@
 		// tdm = <0>;                   // optional: which TDM interface of the audio DSP that port is: 0 the primary (the
 		//                              // default), 1 the secondary, 2 the tertiary, 3 the quaternary, 4 the quinary
 		//                              // (the sound card's dai-tdm node: qcom,msm-dai-tdm-pri-rx is 0, ...-tert-rx 2)
+		// i2s-sd-line = <1>;           // optional: AudioReach I2S playback data line: 1 SD0 (default), 2 SD1, 3 SD2, 4 SD3
 	// };
 
 	// The cameras, for the feature "camera-sm7325": the sensors on an SM7325's camera blocks, their

@@ -348,6 +348,7 @@ struct hakios_board {
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
+		uint8_t i2s_sd_line;            /* AudioReach I2S data line: 1 SD0 (default), 2 SD1, 3 SD2, 4 SD3; 0 -> 1 */
 	} speaker;
 
 	/*

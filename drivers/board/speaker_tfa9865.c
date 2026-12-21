@@ -21,8 +21,9 @@
  *              (0x01[2]), PWDN=0 (0x00[0]), polls clock+PLL lock (0x11[0]&[7]), enables AMPE=1
  *              (0x00[3]), checks health
  *     volume   stepwise at most 6 dB (12 steps of 0.5 dB on 0x5f[9:5], from the profile's base
- *              attenuation up to 31) per hop; any attenuation past the analog range is returned
- *              via hakios_speaker_tfa9865_digital_below() for smooth PCM scaling in board/guard.c
+ *              attenuation up to TFA_ATT_PLAY_MAX = 12 so active playback never hits 0x1f mute)
+ *              per hop; any attenuation past the analog range is returned via
+ *              hakios_speaker_tfa9865_digital_below() for smooth PCM scaling in board/guard.c
  *     healthy  reads 0x10, 0x11 and 0x13: over-temperature, under/over-voltage, high-current,
  *              OCP, BODNOK, TDM errors or clock/PLL loss triggers immediate bilateral power-down
  *     stop     ramps 0x5f[9:5] to max attenuation, disables AMPE (hardware mute), applies the
@@ -228,7 +229,8 @@ register_write(uint8_t address, uint8_t reg, uint16_t value)
 #define TFA_STATUS3_BODNOK      (1u << 0)       /* 1 = brown-out detect failure */
 
 #define TFA_ATT_DEFAULT         5u              /* default speaker profile attenuation (0x5f = 0x00a0) */
-#define TFA_ATT_MAX             31u             /* maximum 5-bit analog attenuation (0x1f) */
+#define TFA_ATT_PLAY_MAX        12u             /* max active playback 0x5f[9:5] (MMI_Test_HighGain); 0x1f mutes */
+#define TFA_ATT_MAX             31u             /* maximum 5-bit analog attenuation / standby mute (0x1f) */
 #define TFA_ATT_STEP            12u             /* 6 dB (12 x 0.5 dB) per fade hop */
 #define TFA_POLL_TRIES          50u             /* 50 x 1 ms */
 /*
@@ -407,7 +409,12 @@ cnt_parse_profile(const uint8_t *cnt, uint32_t size, uint32_t poff, struct tfa_a
 			a->enter_bfs[a->enter_bf_count].field = field;
 			a->enter_bf_count++;
 			if (field == TFA_BF_GAIN_ATT) {
-				a->base_att = val <= TFA_ATT_MAX ? val : TFA_ATT_MAX;
+				if (val > TFA_ATT_PLAY_MAX) {
+					say("speaker: profile \"%s\" has unsupported active analog attenuation %u (max %u)\n",
+					    pname, val, TFA_ATT_PLAY_MAX);
+					return false;
+				}
+				a->base_att = val;
 			}
 		} else {
 			if (a->exit_bf_count >= MAX_PROF_BFS) {
@@ -704,7 +711,6 @@ power_down_one(struct tfa_amp *a)
 		say("speaker: THE AMPLIFIER %s IS POWERED DOWN, at try %u\n", a->where, a->down_tries);
 	}
 	a->att = TFA_ATT_MAX;
-	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
 	a->down_pending = false;
 	a->down_tries = 0;
 	a->started = false;
@@ -1062,6 +1068,38 @@ healthy_locked(void)
 	return true;
 }
 
+static void
+tfa_split_attenuation(uint32_t below, uint32_t *eff_below_out, uint32_t *hw_steps_out, uint32_t *rem_below_out)
+{
+	uint32_t max_hw0, max_hw1, max_hw_steps, req_steps, hw_steps, hw_below, rem_below;
+
+	if (below < TFA_MIN_BELOW_NO_DSP) {
+		below = TFA_MIN_BELOW_NO_DSP;
+	}
+	/*
+	 * Preserve L/R container calibration by applying identical analog steps relative to each amp's
+	 * base_att, never exceeding TFA_ATT_PLAY_MAX during active playback (0x1f is standby/mute on
+	 * TFA986x and never appears in active container profiles). Residual attenuation goes through
+	 * digital_below in board/guard.c.
+	 */
+	max_hw0 = amps[0].base_att < TFA_ATT_PLAY_MAX ? TFA_ATT_PLAY_MAX - amps[0].base_att : 0u;
+	max_hw1 = amps[1].base_att < TFA_ATT_PLAY_MAX ? TFA_ATT_PLAY_MAX - amps[1].base_att : 0u;
+	max_hw_steps = max_hw0 < max_hw1 ? max_hw0 : max_hw1;
+	req_steps = below <= UINT32_MAX - 2u ? (below + 2u) / 4u : UINT32_MAX / 4u; /* eighths of a dB -> 0.5 dB steps */
+	hw_steps = req_steps > max_hw_steps ? max_hw_steps : req_steps;
+	hw_below = hw_steps * 4u;
+	rem_below = below > hw_below ? below - hw_below : 0u;
+	if (eff_below_out != NULL) {
+		*eff_below_out = below;
+	}
+	if (hw_steps_out != NULL) {
+		*hw_steps_out = hw_steps;
+	}
+	if (rem_below_out != NULL) {
+		*rem_below_out = rem_below;
+	}
+}
+
 bool
 hakios_speaker_tfa9865_prepare(const uint8_t *cnt, uint64_t size)
 {
@@ -1148,6 +1186,12 @@ hakios_speaker_tfa9865_prepare(const uint8_t *cnt, uint64_t size)
 		}
 		a->prepared = true;
 	}
+	{
+		uint32_t init_rem = 0;
+
+		tfa_split_attenuation(TFA_MIN_BELOW_NO_DSP, NULL, NULL, &init_rem);
+		__atomic_store_n(&digital_below, init_rem, __ATOMIC_RELEASE);
+	}
 	say("speaker: BOTH TFA9865 AMPLIFIERS ARE CONFIGURED from tfa98xx.cnt: powered down, muted\n");
 	ok = true;
 out:
@@ -1164,7 +1208,6 @@ hakios_speaker_tfa9865_start(void)
 	if (broken || !amps[0].prepared || !amps[1].prepared) {
 		goto out;
 	}
-	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
 	for (unsigned i = 0; i < 2; i++) {
 		struct tfa_amp *a = &amps[i];
 		uint16_t r10 = 0, r11 = 0, r13 = 0;
@@ -1215,7 +1258,7 @@ out:
 bool
 hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 {
-	uint32_t max_hw0, max_hw1, max_hw_steps, req_steps, hw_steps, hw_below, rem_below;
+	uint32_t hw_steps = 0, rem_below = 0;
 	uint16_t target[2], r10, r11, r13;
 	bool ok = false;
 
@@ -1223,18 +1266,8 @@ hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 	if (below < TFA_MIN_BELOW_NO_DSP) {
 		say("speaker: clamping TFA986x volume floor to -%u dB (no TFADSP excursion protection)\n",
 		    TFA_MIN_BELOW_NO_DSP / 8u);
-		below = TFA_MIN_BELOW_NO_DSP;
 	}
-	/* Preserve L/R container calibration by applying identical analog steps relative to each amp's base_att. */
-	max_hw0 = amps[0].base_att < TFA_ATT_MAX ? TFA_ATT_MAX - amps[0].base_att : 0u;
-	max_hw1 = amps[1].base_att < TFA_ATT_MAX ? TFA_ATT_MAX - amps[1].base_att : 0u;
-	max_hw_steps = max_hw0 < max_hw1 ? max_hw0 : max_hw1;
-	req_steps = (below + 2u) / 4u;          /* eighths of a dB -> 0.5 dB analog steps */
-	hw_steps = req_steps > max_hw_steps ? max_hw_steps : req_steps;
-	hw_below = hw_steps * 4u;
-	rem_below = below > hw_below ? below - hw_below : 0u;
-	__atomic_store_n(&digital_below, rem_below, __ATOMIC_RELEASE);
-
+	tfa_split_attenuation(below, &below, &hw_steps, &rem_below);
 	for (unsigned i = 0; i < 2; i++) {
 		if (broken || !amps[i].started) {
 			goto out;
@@ -1244,6 +1277,7 @@ hakios_speaker_tfa9865_volume(uint32_t below, uint32_t step_ms)
 		    amps[i].where, below / 8u, (below % 8u) * 125u, target[i], hw_steps / 2u, (hw_steps & 1u) * 5u,
 		    amps[i].base_att, rem_below / 8u, (rem_below % 8u) * 125u, step_ms);
 	}
+	__atomic_store_n(&digital_below, rem_below, __ATOMIC_RELEASE);
 	for (;;) {
 		bool moved = false;
 
@@ -1287,6 +1321,19 @@ uint32_t
 hakios_speaker_tfa9865_digital_below(void)
 {
 	return __atomic_load_n(&digital_below, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+hakios_speaker_tfa9865_digital_for(uint32_t below)
+{
+	uint32_t rem_below = 0;
+
+	lck_mtx_lock(&speaker_lock);
+	if (!broken && amps[0].prepared && amps[1].prepared) {
+		tfa_split_attenuation(below, NULL, NULL, &rem_below);
+	}
+	lck_mtx_unlock(&speaker_lock);
+	return rem_below;
 }
 
 bool
@@ -1427,8 +1474,7 @@ hakios_speaker_tfa9865_stop(void)
 		a->profile_entered = false;
 		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
 	}
-	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
-	/* Keep reset pins asserted high through standby so a subsequent start() can resume without resetting the chips. */
+	/* Keep digital_below and reset pins armed through standby so restart never drops guard attenuation. */
 	lck_mtx_unlock(&speaker_lock);
 }
 
@@ -1436,6 +1482,7 @@ void
 hakios_speaker_tfa9865_release(void)
 {
 	lck_mtx_lock(&speaker_lock);
+	__atomic_store_n(&digital_below, 0u, __ATOMIC_RELEASE);
 	for (unsigned i = 0; i < 2; i++) {
 		amps[i].prepared = false;
 		amps[i].started = false;
