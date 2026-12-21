@@ -24,6 +24,8 @@
  *   haptic_ms=N       Override DIRECT_PLAY duration in ms for haptic_mode=1 (10..250 ms, default 60).
  *   haptic_effect=N   For haptic=2/4 FIFO mode: 1=4 samples (~31 ms, effect_0), 2=2 samples (~15 ms, effect_2),
  *                     3=3 samples (~23 ms, effect_3), 4=6 samples (~46 ms, effect_1).
+ *   haptic_pattern=1  For haptic=2/4: play a distinct multi-pulse on/off rhythm
+ *                     (3 FIFO knocks, 2 DIRECT_PLAY buzzes, 3 FIFO knocks; ~2 s total).
  *   haptic_tap_gain=N Fixed tap scale 1..128 for haptic=5 (0 = follow Darwin loudness).
  *   haptic_settle=N   Frames at 48 kHz to inspect before a tap starts in haptic=5 (default 256).
  *
@@ -1293,14 +1295,57 @@ haptic_hv_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 
 	if (level == 2 || level == 4) {
-		uint32_t mode = 0, vmax = 0, ms = 60, eff = 1;
+		uint32_t mode = 0, vmax = 0, ms = 60, eff = 1, pattern = 0;
 
 		(void)PE_parse_boot_argn("haptic_mode", &mode, sizeof(mode));
 		(void)PE_parse_boot_argn("haptic_vmax", &vmax, sizeof(vmax));
 		(void)PE_parse_boot_argn("haptic_ms", &ms, sizeof(ms));
 		(void)PE_parse_boot_argn("haptic_effect", &eff, sizeof(eff));
+		(void)PE_parse_boot_argn("haptic_pattern", &pattern, sizeof(pattern));
 
-		if (mode == 1) {
+		if (pattern != 0) {
+			static const uint8_t knock[6] = { 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f };
+			uint32_t tap_mv = vmax ? vmax : max_vmax_mv;
+			uint32_t buzz_mv = 2400u;
+
+			if (tap_mv > max_vmax_mv) {
+				tap_mv = max_vmax_mv;
+			}
+			if (buzz_mv > max_vmax_mv) {
+				buzz_mv = max_vmax_mv;
+			}
+			say("haptic: playing verification rhythm (3 knocks - 2 buzzes - 3 knocks)\n");
+			for (unsigned i = 0; i < 3 && !broken && !leaving; i++) {
+				if (!play_fifo_samples(knock, sizeof(knock), tap_mv, true)) {
+					break;
+				}
+				if (i < 2) {
+					wait_ms(160);
+				}
+			}
+			if (!broken && !leaving) {
+				wait_ms(300);
+			}
+			for (unsigned i = 0; i < 2 && !broken && !leaving; i++) {
+				if (!play_direct_pulse(buzz_mv, 0xff, 180)) {
+					break;
+				}
+				if (i < 1) {
+					wait_ms(180);
+				}
+			}
+			if (!broken && !leaving) {
+				wait_ms(300);
+			}
+			for (unsigned i = 0; i < 3 && !broken && !leaving; i++) {
+				if (!play_fifo_samples(knock, sizeof(knock), tap_mv, true)) {
+					break;
+				}
+				if (i < 2) {
+					wait_ms(160);
+				}
+			}
+		} else if (mode == 1) {
 			uint32_t mv = vmax ? vmax : b->haptic_hv.vmax_mv;
 			if (mv > max_vmax_mv) {
 				mv = max_vmax_mv;
