@@ -42,6 +42,7 @@ static unsigned scmi_domains;                   /* domains with their level, lim
 static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
 static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
 static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
+static uint32_t scmi_sustained[SCMI_DOMAINS_MAX]; /* sustained level from PERFORMANCE_DOMAIN_ATTRIBUTES (0 if unknown) */
 static LCK_GRP_DECLARE(scmi_lock_group, "hakios-scmi-perf");
 static LCK_MTX_DECLARE(scmi_lock, &scmi_lock_group);   /* one message on the channel at a time */
 
@@ -151,13 +152,15 @@ hakios_scmi_perf_init(void)
 	    version >> 16, version & 0xffff, domains);
 	for (uint32_t domain = 0; domain < domains; domain++) {
 		uint32_t level = 0, limits[2] = { 0, 0 }, attr[4];
+		uint32_t sustained = 0;
 		bool have_level, have_limits, indexed = false;
 
 		/* what this agent may do with the domain, as the firmware says (PERFORMANCE_DOMAIN_ATTRIBUTES) */
 		if (scmi_query(SCMI_PERF_DOMAIN_ATTRIBUTES, &domain, 1, attr, 4, &words) == 0 && words >= 1) {
+			sustained = words >= 4 ? attr[3] : 0;
 			hakios_say("scmi-perf: domain %u attributes %#x: set limits %u, set level %u, fast channels %u, "
 			    "level indexing %u, sustained %u kHz at level %u\n", domain, attr[0], attr[0] >> 31, (attr[0] >> 30) & 1,
-			    (attr[0] >> 27) & 1, (attr[0] >> 25) & 1, words >= 4 ? attr[2] : 0, words >= 4 ? attr[3] : 0);
+			    (attr[0] >> 27) & 1, (attr[0] >> 25) & 1, words >= 4 ? attr[2] : 0, sustained);
 			indexed = (attr[0] >> 25) & 1;
 		}
 
@@ -186,6 +189,7 @@ hakios_scmi_perf_init(void)
 		scmi_found[domain] = scmi_now[domain] = level;
 		scmi_top[domain] = limits[0];
 		scmi_floor[domain] = MAX(level, limits[1]);
+		scmi_sustained[domain] = sustained;
 		scmi_domains++;
 	}
 	if (enabled >= 2) {
@@ -200,6 +204,29 @@ hakios_scmi_perf_init(void)
 			lck_mtx_unlock(&scmi_lock);
 			hakios_say("scmi-perf: domain %u asked for level %u: status %d, now %d\n", domain,
 			    scmi_top[domain], status, (int)level);
+			/*
+			 * Some Qualcomm PDP firmwares (e.g. SM8850 prime cluster) report a boost ceiling in LIMITS_GET above
+			 * the sustained level, accept that level with status 0, yet silently ignore it and stay at the boot level.
+			 * When the readback is unchanged, retry at the domain's sustained level and clamp scmi_top to what the
+			 * firmware actually applied so thermal=2 steps down from the real ceiling.
+			 */
+			if (status == 0 && level == scmi_found[domain] &&
+			    scmi_sustained[domain] > scmi_found[domain] && scmi_sustained[domain] < scmi_top[domain]) {
+				status = scmi_set(domain, scmi_sustained[domain]);
+				level = 0;
+				lck_mtx_lock(&scmi_lock);
+				if (scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &level, 1, &words) != 0 || words < 1) {
+					level = UINT32_MAX;
+				}
+				lck_mtx_unlock(&scmi_lock);
+				hakios_say("scmi-perf: domain %u sustained fallback level %u: status %d, now %d\n", domain,
+				    scmi_sustained[domain], status, (int)level);
+				if (status == 0 && level != UINT32_MAX && level > scmi_found[domain] && level <= scmi_top[domain]) {
+					scmi_top[domain] = level;
+				}
+			} else if (status == 0 && level != UINT32_MAX && level > scmi_found[domain] && level < scmi_top[domain]) {
+				scmi_top[domain] = level;
+			}
 			/*
 			 * Not raised (or not known to be): thermal=2 starts from the top, and its first step down would ask for
 			 * the top less one -- above where the domain is, while the phone is hot. Its top is the level found, so

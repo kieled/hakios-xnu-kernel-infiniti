@@ -271,12 +271,12 @@ uint32_t
 rwd_surface_id(void *iosurface)
 {
 	static uint32_t (*get_id)(void *);
-	static int looked;
+	static dispatch_once_t looked;
 
 	if (iosurface == NULL) {
 		return 0;
 	}
-	if (!looked) {
+	dispatch_once(&looked, ^{
 		/*
 		 * RTLD_DEFAULT and not a link: this driver is loaded as a bundle into whatever
 		 * process asks Metal, and a hard dependency on IOSurface.framework would fail
@@ -285,12 +285,11 @@ rwd_surface_id(void *iosurface)
 		 * holds an `__IOSurface *` -- so the symbol is there exactly when it is wanted.
 		 */
 		*(void **)&get_id = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
-		looked = 1;
 		if (get_id == NULL) {
 			printf("hakiosdrawable: this process has no IOSurfaceGetID, so a "
 			       "surface cannot be named to the kernel\n");
 		}
-	}
+	});
 	return get_id != NULL ? get_id(iosurface) : 0;
 }
 
@@ -333,12 +332,24 @@ rwd_surface_fits_adreno(const struct rwd_surface *surface, unsigned bytes_per_pi
 		    surface->surface, surface->rowBytes, align, align);
 		return -1;
 	}
-	if (surface->size < (uint64_t)surface->rowBytes * surface->height + surface->offset) {
+	if (surface->rowBytes > (0xffffffu / 8u)) {
+		rwd_say(why, why_size, "surface %u has %u bytes a row, past A8xx 24-bit bit-pitch limit",
+		    surface->surface, surface->rowBytes);
+		return -1;
+	}
+	if (surface->offset % align != 0) {
+		rwd_say(why, why_size, "surface %u has offset %u, which is not a multiple of %u "
+		    "(A8xx texture descriptors truncate the low 6 address bits)",
+		    surface->surface, surface->offset, align);
+		return -1;
+	}
+	uint64_t total_rows = (uint64_t)surface->rowBytes * surface->height;
+	if (total_rows > UINT64_MAX - surface->offset ||
+	    surface->size < total_rows + surface->offset) {
 		rwd_say(why, why_size, "surface %u is %llu bytes, and %u rows of %u bytes from "
 		    "offset %u need %llu", surface->surface, (unsigned long long)surface->size,
 		    surface->height, surface->rowBytes, surface->offset,
-		    (unsigned long long)((uint64_t)surface->rowBytes * surface->height +
-		    surface->offset));
+		    (unsigned long long)(total_rows + surface->offset));
 		return -1;
 	}
 	return 0;
@@ -389,7 +400,7 @@ static const struct rwd_format rwd_formats[] = {
 	{  80, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm" },
 	{  81, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB" },
 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
-	{  94, 'l10r', 4, 1, "a ten-bit RGB format" },
+	{  94, 'BGRA', 4, 0, "MTLPixelFormatBGR10A2Unorm (kernel BGRA)" },
 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
 	/* Integer views, FourCC 0: laid over ANY one-plane surface whose pixels are that many bytes.
 	 * VideoToolbox's transfer kernel (VTMTSComputeFunction1x1) reads and writes a surface's
@@ -596,7 +607,8 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
 		return NULL;
 	}
-	if (surface.width != want->width || surface.height != want->height) {
+	if (want->width == 0 || want->height == 0 ||
+	    want->width > surface.width || want->height > surface.height) {
 		rwd_say(why, why_size, "surface %u is %ux%u and the descriptor asks for %ux%u",
 		    id, surface.width, surface.height, want->width, want->height);
 		return NULL;

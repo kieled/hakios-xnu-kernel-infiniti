@@ -153,15 +153,20 @@ supply_off(const char *name, uint32_t *asked)
 static bool
 pmic_read(vm_offset_t ch, uint8_t reg, uint8_t *val)
 {
-	const char *problem;
+	const char *problem = NULL;
 	bool locking = !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST);
 
-	if (locking) {
-		hakios_spmi_lock();
-	}
-	problem = hakios_spmi_read(ch, reg, val, 1);
-	if (locking) {
-		hakios_spmi_unlock();
+	for (int tries = 0; tries < 5; tries++) {
+		if (locking) {
+			hakios_spmi_lock();
+		}
+		problem = hakios_spmi_read(ch, reg, val, 1);
+		if (locking) {
+			hakios_spmi_unlock();
+		}
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
 	}
 	if (problem != NULL) {
 		printf("synaptics: SPMI read %#x: %s\n", reg, problem);
@@ -172,15 +177,20 @@ pmic_read(vm_offset_t ch, uint8_t reg, uint8_t *val)
 static bool
 pmic_write(vm_offset_t ch, uint8_t reg, uint8_t val)
 {
-	const char *problem;
+	const char *problem = NULL;
 	bool locking = !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST);
 
-	if (locking) {
-		hakios_spmi_lock();
-	}
-	problem = hakios_spmi_write(ch, reg, val);
-	if (locking) {
-		hakios_spmi_unlock();
+	for (int tries = 0; tries < 5; tries++) {
+		if (locking) {
+			hakios_spmi_lock();
+		}
+		problem = hakios_spmi_write(ch, reg, val);
+		if (locking) {
+			hakios_spmi_unlock();
+		}
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
 	}
 	if (problem != NULL) {
 		printf("synaptics: SPMI write %#x=%#x: %s\n", reg, val, problem);

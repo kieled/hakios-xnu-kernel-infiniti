@@ -100,14 +100,19 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 static bool
 pmic_write(uint8_t reg, uint8_t value)
 {
-	const char *problem;
+	const char *problem = NULL;
 
-	if (!returning) {
-		hakios_spmi_lock();
-	}
-	problem = hakios_spmi_write(enable_write, reg, value);
-	if (!returning) {
-		hakios_spmi_unlock();
+	for (int tries = 0; tries < 5; tries++) {
+		if (!returning) {
+			hakios_spmi_lock();
+		}
+		problem = hakios_spmi_write(enable_write, reg, value);
+		if (!returning) {
+			hakios_spmi_unlock();
+		}
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
 	}
 	if (problem) {
 		hakios_say("bt-uart: enable GPIO write %#x: %s\n", reg, problem);
@@ -216,11 +221,16 @@ inspect(void)
 	}
 	for (unsigned i = 0; i < sizeof(regs); i++) {
 		uint8_t value = 0;
-		const char *problem;
+		const char *problem = NULL;
 
-		hakios_spmi_lock();
-		problem = hakios_spmi_read(enable_read, regs[i], &value, 1);
-		hakios_spmi_unlock();
+		for (int tries = 0; tries < 5; tries++) {
+			hakios_spmi_lock();
+			problem = hakios_spmi_read(enable_read, regs[i], &value, 1);
+			hakios_spmi_unlock();
+			if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+				break;
+			}
+		}
 		if (problem) {
 			hakios_say("bt-uart: enable GPIO read: %s\n", problem);
 			return false;

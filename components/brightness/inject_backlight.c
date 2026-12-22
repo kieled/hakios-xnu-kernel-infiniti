@@ -281,6 +281,8 @@ backlight_init(void)
 	mode_is_32 = types[3] == 'i' || types[3] == 'I';
 	original_transition = (transition_fn)method_getImplementation(m);
 	method_setImplementation(m, (IMP)transition);
+	/* Ensure the panel is lit when SpringBoard starts (e.g. after a respring while locked). */
+	set_power(1);
 	snprintf(line, sizeof(line), "hakios: SpringBoard: display mode changes complete after their ramp (%s)\n", types);
 	say(line);
 }

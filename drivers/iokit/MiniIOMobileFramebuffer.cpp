@@ -3328,6 +3328,13 @@ publishDisplayNode(void)
  * resolve via /hakios/lib/HakiosMetal.bundle -> ArcturusEngine.bundle and instantiate ArcturusDevice. */
 #define kAcceleratorPluginName         "HakiosMetal"
 #define kAcceleratorPluginClassName    "ArcturusDevice"
+#define kAcceleratorGen8ClassName      "HakiosMetalDevice"
+
+static const char *
+acceleratorPluginClassName(void)
+{
+	return hakios_board_has(HAKIOS_HAS_GPU_GEN8) ? kAcceleratorGen8ClassName : kAcceleratorPluginClassName;
+}
 
 static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
 
@@ -3418,10 +3425,11 @@ IOAcceleratorES::setProperties(OSObject * properties)
 			keys->release();
 			return kIOReturnBadArgument;
 		}
+		const char * expectedClass = acceleratorPluginClassName();
 		if (value->getLength() != 0 && !value->isEqualTo(key->isEqualTo(kAcceleratorPluginNameKey) ?
-		    kAcceleratorPluginName : kAcceleratorPluginClassName)) {
+		    kAcceleratorPluginName : expectedClass)) {
 			IOLog("IOAcceleratorES: refusing %s from %s: it is \"%s\" or nothing\n", key->getCStringNoCopy(), who,
-			    key->isEqualTo(kAcceleratorPluginNameKey) ? kAcceleratorPluginName : kAcceleratorPluginClassName);
+			    key->isEqualTo(kAcceleratorPluginNameKey) ? kAcceleratorPluginName : expectedClass);
 			keys->release();
 			return kIOReturnBadArgument;
 		}
@@ -3457,17 +3465,27 @@ publishAccelerator(IOService * provider)
 
 	gAcceleratorTakesProperties = hasMetal || hasArcturus;
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
+		const bool isGen8 = hakios_board_has(HAKIOS_HAS_GPU_GEN8);
+		const char * pluginClass = acceleratorPluginClassName();
 		accelerator->setName("sgx");
-		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
-		accelerator->setProperty("ArcturusRenderer", "Adreno 642L Tile-First");
+		if (!isGen8) {
+			accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
+			accelerator->setProperty("ArcturusRenderer", "Adreno 642L Tile-First");
+		}
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
-			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
+			accelerator->setProperty(kAcceleratorPluginClassNameKey, pluginClass);
 			/* the first line to look for in the log of such a boot */
-			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
-			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
-			    hasArcturus ? "arcturus" : "metal", metal);
+			if (isGen8) {
+				IOLog("IOAcceleratorES: %s=%u: Metal's plug-in is %s (%s, Adreno Gen8); "
+				    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
+				    hasArcturus ? "arcturus" : "metal", metal, kAcceleratorPluginName, pluginClass);
+			} else {
+				IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
+				    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
+				    hasArcturus ? "arcturus" : "metal", metal);
+			}
 		}
 		accelerator->registerService();
 	}

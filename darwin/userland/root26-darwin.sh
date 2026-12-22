@@ -252,20 +252,21 @@ CONF
 # the phone's own firmware, where it was taken from that phone (firmware/BOARD/fw/: the GPU's, the Wi-Fi
 # DSP's, the network to join), uncompressed in the image: the drivers read it where it lies in memory
 PLAIN=()
-if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
-	cp -r "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
+FW_SRC=${FW_DIR:-${BOARD:+$IOS_REPO/firmware/$BOARD/fw}}
+if [ -n "$FW_SRC" ] && [ -d "$FW_SRC" ]; then
+	cp -r "$FW_SRC" "$T/fw"
 	# the network the radio is to join (its name, then its passphrase) is a secret, as userland/userland/build.sh
 	# treats it: left out with SHARE=1, and otherwise readable by its owner alone
 	rm -f "$T/fw/network"
-	if [ -f "$IOS_REPO/firmware/$BOARD/fw/network" ]; then
+	if [ -f "$FW_SRC/network" ]; then
 		if [ -z "${SHARE:-}" ]; then
-			install -m 0600 "$IOS_REPO/firmware/$BOARD/fw/network" "$T/fw/network"
+			install -m 0600 "$FW_SRC/network" "$T/fw/network"
 		else
 			echo "  SHARE=1: fw/network left out"
 		fi
 	fi
 	PLAIN=(--plain fw)
-	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
+	echo "  firmware from $FW_SRC: $(find "$T/fw" -type f | wc -l) files"
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
 fi
@@ -286,7 +287,11 @@ if [ -f "$OBJ/ArcturusEngine" ]; then
 elif [ -f "$OBJ/HakiosMetal" ]; then
 	mkdir -p "$T/lib/HakiosMetal.bundle"
 	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
-	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	if [ -f "$OBJ/HakiosMetal.plist" ]; then
+		cp "$OBJ/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	else
+		cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	fi
 	echo "  the Metal plug-in: lib/HakiosMetal.bundle"
 fi
 

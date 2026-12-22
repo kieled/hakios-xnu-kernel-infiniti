@@ -56,6 +56,8 @@ static unsigned extra_words;            /* words more than asked for, after each
 static bool level_fails_after_a_set;    /* a level asked for once one has been set: an error, with a word all the same */
 static int refuse_first_set_of = -1;    /* a domain whose first level set is refused (and the level left) */
 static int not_indexed = -1;            /* a domain whose attributes say no level indexing */
+static int ignore_above_sustained = -1; /* a domain whose firmware ignores requests above sustained (returns status 0) */
+static uint32_t sustained_override[4];  /* non-zero: custom sustained level returned in attr[3] */
 
 static void
 answer(uint32_t status, const uint32_t *words, unsigned n)
@@ -117,12 +119,18 @@ firmware(void *unused __unused)
 			refuse_first_set_of = -1;
 			answer((uint32_t)-6, NULL, 0);          /* SCMI_BUSY */
 		} else if (message == 0x7) {
-			levels[in] = shmem[0x20 / 4];
+			uint32_t want = shmem[0x20 / 4];
+			uint32_t sust = sustained_override[in] ? sustained_override[in] : (20 + in);
+
+			if ((int)in != ignore_above_sustained || want <= sust) {
+				levels[in] = want;
+			}
 			sets++;
 			answer(0, NULL, 0);
 		} else if (message == 0x3) {
 			/* set limits, set level, fast channels, level indexing; rate limit; sustained kHz and level */
-			uint32_t attributes[4] = { (int)in == not_indexed ? 0xe8000000u : 0xea000000u, 0, 2000000 + in, 20 + in };
+			uint32_t sust = sustained_override[in] ? sustained_override[in] : (20 + in);
+			uint32_t attributes[4] = { (int)in == not_indexed ? 0xe8000000u : 0xea000000u, 0, 2000000 + in, sust };
 
 			answer(0, attributes, attribute_words);
 		} else if (message == 0x6) {
@@ -585,6 +593,28 @@ quiesce_with_the_channel_left_busy(void)
 	    log_text);
 }
 
+/* SM8850 prime-cluster case: firmware accepts boost top with status 0 yet leaves level at boot level;
+ * driver falls back to sustained level and exposes sustained as thermal's top */
+static void
+sustained_fallback_when_boost_ignored(void)
+{
+	uint32_t found = 0, top = 0;
+
+	channel();
+	ignore_above_sustained = 1;
+	sustained_override[1] = 2500;
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+	CHECK(levels[0] == 3000 && levels[1] == 2500 && levels[2] == 3002,
+	    "domain 1 fell back to sustained: %u %u %u", levels[0], levels[1], levels[2]);
+	CHECK(hakios_scmi_perf_domain(1, &found, &top) && found == 1001 && top == 2500,
+	    "domain 1 top clamped to sustained: %u..%u", found, top);
+	CHECK(logged("scmi-perf: domain 1 sustained fallback level 2500: status 0, now 2500"),
+	    "fallback logged: %s", log_text);
+	hakios_scmi_perf_quiesce();
+	CHECK(levels[1] == 1001, "quiesce returns domain 1 to found level: %u", levels[1]);
+}
+
 /* (the board is looked up once a process: another board is another scenario) */
 static void
 board_without_it(void)
@@ -617,6 +647,7 @@ main(int argc, char **argv)
 		{ "set_below_the_floor_clamped", set_below_the_floor_clamped, 1 },
 		{ "not_indexed_not_handed_on", not_indexed_not_handed_on, 1 },
 		{ "quiesce_with_the_channel_left_busy", quiesce_with_the_channel_left_busy, 1 },
+		{ "sustained_fallback_when_boost_ignored", sustained_fallback_when_boost_ignored, 1 },
 	};
 
 	if (argc < 2) {

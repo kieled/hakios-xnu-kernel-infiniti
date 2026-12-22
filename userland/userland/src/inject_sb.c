@@ -482,8 +482,9 @@ battery_post_notifications(void)
 /* ---- the lock screen's clock without a GPU ------------------------------------------------------- */
 
 #define HAKIOS_GL "/hakios/lib/libhakios-gl.dylib"
+#define HAKIOS_METAL "/hakios/lib/HakiosMetal.bundle"
 
-/* Does the window server draw with OpenGL ES? The same question, asked the same way, as opengl_es() in inject.c. */
+/* Does the window server draw with the GPU (Metal or OpenGL ES)? */
 static bool
 gpu_draws(void)
 {
@@ -492,10 +493,22 @@ gpu_draws(void)
 	const char *argument;
 	io_service_t gpu;
 
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		for (argument = arguments; (argument = strstr(argument, "metal=")) != NULL; argument += 6) {
+			if ((argument == arguments || argument[-1] == ' ') && argument[6] != '0' &&
+			    access(HAKIOS_METAL, R_OK) == 0) {
+				gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+				if (gpu != 0) {
+					IOObjectRelease(gpu);
+					return true;
+				}
+			}
+		}
+	}
 	if (access(HAKIOS_GL, R_OK) != 0) {
 		return false;
 	}
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	if (arguments[0] != '\0') {
 		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
 			if (argument == arguments || argument[-1] == ' ') {
 				return argument[3] != '0';

@@ -5764,12 +5764,14 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 	if (gpu_profile == NULL) { return false; }
 	switch (which) {
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
-	case 0x06:                              /* GMEM_BASE */
 	case 0x08:                              /* PP_PGTABLE */
 	case 0x09:                              /* FAULTS */
 	case 0x0a:                              /* SUSPENDS */
 	case 0x11:                              /* RAYTRACING */
 		*value = 0;
+		return true;
+	case 0x06:                              /* GMEM_BASE */
+		*value = is_gen8() ? 0x04000000ull : 0;
 		return true;
 	case 0x02:                              /* GMEM_SIZE */
 		*value = (is_gen8() && gen8_gmem_bytes != 0) ? gen8_gmem_bytes : gpu_profile->gmem_bytes;
