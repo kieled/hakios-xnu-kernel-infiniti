@@ -58,6 +58,13 @@ void *hakios_drm_map(int fd, uint32_t handle, uint64_t size);
 void hakios_drm_unmap(int fd, uint32_t handle, void *address);
 
 /*
+ * Not libdrm's: caller-owned pages mapped directly for the GPU (kHakiosHost, with kHakiosUserMemory
+ * fallback for read-only 16KB-aligned pages). Returns 0 on success with *handle and *flags updated,
+ * or -1 with errno.
+ */
+int hakios_drm_host(int fd, void *address, uint64_t bytes, uint32_t *flags, uint32_t *handle);
+
+/*
  * Not libdrm's either: what the memory of an IOSurface would be like as a buffer (the kernel's
  * request and its answer: struct hakios_surface in iokit/Kernel/BoardGPU.cpp); 0, or -1 with
  * errno. The buffer itself is made by drmPrimeFDToHandle(), which freedreno calls with its

@@ -2969,9 +2969,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
       if (!coord)
          return false;
-      nir_def *value = air_get_ssa(c, in->operands[arg++]);
+      const struct air_value *val_op = in->operands[arg++];
+      nir_def *value = air_get_ssa(c, val_op);
       if (!value)
          return false;
+      /* The write intrinsic returns void, so derive .src_type from the
+       * written value operand rather than in->base.type (which fell back
+       * to nir_type_uint and emitted integer stib for float/half writes). */
+      nir_alu_type src_type = tex_dest_type(c, val_op->type, n);
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
@@ -2997,7 +3002,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
                       .image_dim = t.dim, .image_array = t.is_array,
-                      .src_type = dest_type);
+                      .src_type = src_type);
       return true;
    }
 

@@ -480,6 +480,7 @@ ret_array_of_numbers(const struct air_type *t)
    if (e->kind == AIR_TYPE_INT && e->bits == 8)
       return false;
    return e->kind == AIR_TYPE_STRUCT || e->kind == AIR_TYPE_ARRAY ||
+          e->kind == AIR_TYPE_POINTER ||
           (e->kind == AIR_TYPE_VECTOR || e->kind == AIR_TYPE_INT || air_type_is_float(e));
 }
 
@@ -500,12 +501,28 @@ ret_leaves(const struct air_type *t, const struct air_type **out, unsigned n)
    return n;
 }
 
+static unsigned
+ret_ptr_leaves(const struct air_type *t, unsigned n)
+{
+   if (t->kind == AIR_TYPE_POINTER)
+      return n + 1;
+   if (t->kind == AIR_TYPE_STRUCT)
+      for (unsigned i = 0; i < t->num_members; i++)
+         n = ret_ptr_leaves(t->members[i], n);
+   if (ret_array_of_numbers(t))
+      for (unsigned i = 0; i < t->count; i++)
+         n = ret_ptr_leaves(t->elem, n);
+   return n;
+}
+
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
 
-/* the callee's side: each number of the returned value into its out-parameter (a member the
+/* the callee's side: each number of the returned value into its out-parameter, and each pointer
+ * leaf's binding into c->ret_ptrs[] with its byte offset in c->ret_ptr_offs[] (a member the
  * callee never inserted is undef, and its parameter is left alone) */
 static bool
-store_ret_leaves(struct air_ctx *c, const struct air_type *t, const struct air_val *v, unsigned *at)
+store_ret_leaves(struct air_ctx *c, const struct air_type *t, const struct air_val *v,
+                 unsigned *at, unsigned *pat)
 {
    if (ret_member_is_number(t)) {
       nir_deref_instr *d = c->ret_fields[(*at)++];
@@ -517,6 +534,60 @@ store_ret_leaves(struct air_ctx *c, const struct air_type *t, const struct air_v
       nir_store_deref(&c->b, d, v->def, nir_component_mask(v->def->num_components));
       return true;
    }
+   if (t->kind == AIR_TYPE_POINTER) {
+      unsigned k = (*pat)++;
+      if (!v)
+         return true;
+      if (v->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a pointer member of a returned struct is not a "
+                             "resolvable pointer, from a function called in the module");
+      if (v->ptr.index && !nir_src_is_const(nir_src_for_ssa(v->ptr.index)))
+         return air_error(c, "instruction: a pointer member of a returned struct has a "
+                             "dynamic handle index, from a function called in the module");
+      struct air_ret_ptr *rp = &c->ret_ptrs[k];
+      if (rp->set) {
+         if (rp->fn != v->fn || rp->ptr.class != v->ptr.class ||
+             rp->ptr.binding != v->ptr.binding || rp->ptr.is_image != v->ptr.is_image ||
+             rp->ptr.var != v->ptr.var)
+            return air_error(c, "instruction: a returned struct's pointer member differs "
+                                "across return paths, from a function called in the module");
+         if (rp->has_const_offset && v->ptr.offset &&
+             nir_src_is_const(nir_src_for_ssa(v->ptr.offset)) &&
+             nir_src_as_uint(nir_src_for_ssa(v->ptr.offset)) == rp->const_offset) {
+            /* same constant offset */
+         } else if (rp->has_const_offset && !v->ptr.offset && rp->const_offset == 0) {
+            /* both zero */
+         } else {
+            rp->has_const_offset = false;
+            rp->uses_dyn_offset = true;
+         }
+      } else {
+         rp->set = true;
+         rp->ptr = v->ptr;
+         rp->ptr.offset = NULL;
+         rp->ptr.index = NULL;
+         rp->fn = v->fn;
+         if (v->ptr.index) {
+            rp->has_const_index = true;
+            rp->const_index = nir_src_as_uint(nir_src_for_ssa(v->ptr.index));
+         }
+         if (!v->ptr.offset) {
+            rp->has_const_offset = true;
+            rp->const_offset = 0;
+            rp->offset_bits = 0;
+         } else if (nir_src_is_const(nir_src_for_ssa(v->ptr.offset))) {
+            rp->has_const_offset = true;
+            rp->const_offset = nir_src_as_uint(nir_src_for_ssa(v->ptr.offset));
+            rp->offset_bits = v->ptr.offset->bit_size;
+         } else {
+            rp->has_const_offset = false;
+            rp->uses_dyn_offset = true;
+         }
+      }
+      nir_def *off_u32 = v->ptr.offset ? nir_u2u32(&c->b, v->ptr.offset) : nir_imm_int(&c->b, 0);
+      nir_store_deref(&c->b, c->ret_ptr_offs[k], off_u32, 0x1);
+      return true;
+   }
    bool array = ret_array_of_numbers(t);
    if (t->kind != AIR_TYPE_STRUCT && !array)
       return true;
@@ -525,18 +596,36 @@ store_ret_leaves(struct air_ctx *c, const struct air_type *t, const struct air_v
       return air_error(c, "instruction: a returned struct that was never built, "
                           "from a function called in the module");
    for (unsigned i = 0; i < members; i++)
-      if (!store_ret_leaves(c, array ? t->elem : t->members[i], v ? v->elems[i] : NULL, at))
+      if (!store_ret_leaves(c, array ? t->elem : t->members[i], v ? v->elems[i] : NULL, at, pat))
          return false;
    return true;
 }
 
-/* and the caller's: the value rebuilt from the out-parameters, as the tree of the struct's type
- * (what is not a number -- padding arrays, pointers -- is an undef element, as before) */
+/* and the caller's: the value rebuilt from the out-parameters and returned pointer bindings,
+ * as the tree of the struct's type (padding arrays stay undefined bytes) */
 static struct air_val *
-load_ret_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **fields, unsigned *at)
+load_ret_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **fields, unsigned *at,
+                nir_variable **ptr_offs, const struct air_ret_ptr *ret_ptrs, unsigned num_ret_ptrs,
+                unsigned *pat)
 {
    if (ret_member_is_number(t))
       return air_val_ssa(c, nir_load_var(&c->b, fields[(*at)++]));
+   if (t->kind == AIR_TYPE_POINTER) {
+      unsigned k = (*pat)++;
+      const struct air_ret_ptr *rp = ret_ptrs && k < num_ret_ptrs ? &ret_ptrs[k] : NULL;
+      if (!rp || !rp->set)
+         return NULL;
+      struct air_ptr p = rp->ptr;
+      if (rp->has_const_index)
+         p.index = nir_imm_int(&c->b, (uint32_t)rp->const_index);
+      if (rp->uses_dyn_offset)
+         p.offset = nir_load_var(&c->b, ptr_offs[k]);
+      else if (rp->offset_bits)
+         p.offset = nir_imm_intN_t(&c->b, rp->const_offset, rp->offset_bits);
+      struct air_val *r = air_val_ptr(c, p);
+      r->fn = rp->fn;
+      return r;
+   }
    bool array = ret_array_of_numbers(t);
    /* padding, an array of bytes, is not passed back -- but a caller may still take it apart
     * (VFX's SDF tree copies each of a struct's twelve padding bytes): undefined bytes */
@@ -552,7 +641,8 @@ load_ret_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **fiel
    unsigned members = array ? (unsigned)t->count : t->num_members;
    struct air_val *agg = air_val_agg(c, members);
    for (unsigned i = 0; i < members; i++)
-      agg->elems[i] = load_ret_leaves(c, array ? t->elem : t->members[i], fields, at);
+      agg->elems[i] = load_ret_leaves(c, array ? t->elem : t->members[i], fields, at,
+                                      ptr_offs, ret_ptrs, num_ret_ptrs, pat);
    return agg;
 }
 
@@ -3593,13 +3683,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          md_int(node, tli + 1, &index);
          md_int(node, tli + 2, &span);
       }
-      if (span < 1 || span > 128)
-         return air_error(c, "interface: a texture array of %u", (unsigned)span);
       bool sample = md_key(node, "air.sample") >= 0;
       /* a read_write texture is read too: an image view without READ access reads zeros
        * (softpipe), which is what every texture<..., access::read_write> read() returned */
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      unsigned limit = write
+         ? (unsigned)(ARRAY_SIZE(c->nir->info.images_used) * BITSET_WORDBITS)
+         : (unsigned)(ARRAY_SIZE(c->nir->info.textures_used) * BITSET_WORDBITS);
+      if (span < 1 || span > limit || index > limit - span)
+         return air_error(c, "interface: a %s array of %u at %u (limit %u)",
+                          write ? "image" : "texture", (unsigned)span, (unsigned)index, limit);
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
        */
@@ -3617,10 +3711,19 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    }
 
    if (md_key(node, "air.sampler") >= 0) {
-      uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      uint64_t index = 0, span = 1;
+      int sli = md_key(node, "air.location_index");
+      if (sli >= 0) {
+         md_int(node, sli + 1, &index);
+         md_int(node, sli + 2, &span);
+      }
+      unsigned limit = (unsigned)(ARRAY_SIZE(c->nir->info.samplers_used) * BITSET_WORDBITS);
+      if (span < 1 || span > limit || index > limit - span)
+         return air_error(c, "interface: a sampler array of %u at %u (limit %u)",
+                          (unsigned)span, (unsigned)index, limit);
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
-      add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+      for (unsigned k = 0; k < span; k++)
+         add_resource(c, AIR_RESOURCE_SAMPLER, index + k, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -5388,20 +5491,18 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
     * caller passed, because a NIR call has no destination. The entry point
     * has no such parameter and its return is its render targets, below.
     */
-   if (c->num_ret_fields) {
-      /* A callee returning a struct: one out-parameter per member, because a
-       * NIR parameter carries a number and a struct here is a tree of values.
-       * The members with no parameter are the ones nothing can read (see
-       * ret_fields in air_private.h), and a member the callee left out of its
-       * insertvalue chain is undef -- Metal's own vertex-output structs leave
-       * their padding field exactly that way, so this is the normal case and
-       * not a defect.
+   if (c->ret_type) {
+      /* A callee returning a struct: one out-parameter per numeric member, plus
+       * resolved pointer bindings + offset out-parameters for pointer members.
+       * A member the callee left out of its insertvalue chain is undef -- Metal's
+       * own vertex-output structs leave their padding field exactly that way, so
+       * this is the normal case and not a defect.
        */
       if (v->kind != AIR_VAL_AGG)
          return air_error(c, "instruction: a returned struct that was never built, "
                              "from a function called in the module");
-      unsigned at = 0;
-      return store_ret_leaves(c, c->ret_type, v, &at);
+      unsigned at = 0, pat = 0;
+      return store_ret_leaves(c, c->ret_type, v, &at, &pat);
    }
    if (c->ret_deref && in->operands[0]->type->kind == AIR_TYPE_POINTER) {
       /* a pointer: its two words (ptr_encode), which the caller turns back into the choice
@@ -5830,6 +5931,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param, bool *off_param)
 {
    c->last_num_imports = 0;   /* (a cached callee takes nothing: see the end) */
+   c->last_ret_ptrs = NULL;
+   c->last_num_ret_ptrs = 0;
    /* A texture, sampler or buffer argument is not a value in this frontend: it
     * is resolved at translation time into a binding, and tex_handle wants an
     * AIR_VAL_PTR rather than an SSA def. Such an argument is bound from the
@@ -5892,10 +5995,25 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    for (unsigned i = 0; i < f->num_args; i++)
       off_param[i] = !is_param[i] && ptr_offset_is_param(c, argv[i]);
 
-   struct hash_entry *e = specialised ? NULL : _mesa_hash_table_search(c->fns, f);
+   const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
+   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
+   /* A struct return takes one out-parameter per member rather than one for the
+    * whole value. Four of QuartzCore's vertex shaders are nothing but a wrapper
+    * around such a function -- `tail call fastcc`, then extractvalue of each
+    * field -- and before this they stopped at the call with "an aggregate where
+    * a number belongs", which was emit_return inside the callee asking for the
+    * returned struct as a register. An array of numbers is returned the same way, an element
+    * a parameter: MPS's matrix products hand back their `[4 x float]` accumulators so.
+    */
+   bool ret_struct = has_ret && (rt->kind == AIR_TYPE_STRUCT || ret_array_of_numbers(rt));
+   unsigned nret_ptrs = ret_struct ? ret_ptr_leaves(rt, 0) : 0;
+
+   /* A callee returning a struct with pointer leaves carries its resolved pointers back through
+    * c->last_ret_ptrs for this call site, so it is translated per call rather than cached. */
+   struct hash_entry *e = (specialised || nret_ptrs) ? NULL : _mesa_hash_table_search(c->fns, f);
    if (e)
       return e->data;
-   char *skey = specialised ? spec_key(c, f, argv, is_param) : NULL;
+   char *skey = (specialised && !nret_ptrs) ? spec_key(c, f, argv, is_param) : NULL;
    if (specialised && getenv("AIR_SPEC_DEBUG"))
       fprintf(stderr, "air spec %s: %s\n", f->base.name ? f->base.name : "?", skey ? skey : "(none)");
    if (skey) {
@@ -5923,17 +6041,6 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       return NULL;
    }
 
-   const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
-   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   /* A struct return takes one out-parameter per member rather than one for the
-    * whole value. Four of QuartzCore's vertex shaders are nothing but a wrapper
-    * around such a function -- `tail call fastcc`, then extractvalue of each
-    * field -- and before this they stopped at the call with "an aggregate where
-    * a number belongs", which was emit_return inside the callee asking for the
-    * returned struct as a register. An array of numbers is returned the same way, an element
-    * a parameter: MPS's matrix products hand back their `[4 x float]` accumulators so.
-    */
-   bool ret_struct = has_ret && (rt->kind == AIR_TYPE_STRUCT || ret_array_of_numbers(rt));
    unsigned nret = 0;
    const struct air_type **leaf_types = NULL;
    if (ret_struct) {
@@ -5943,7 +6050,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    } else if (has_ret) {
       nret = 1;
    }
-   unsigned nparams = 2 * f->num_args + nret;     /* (at most: a value or an offset each, see below) */
+   unsigned nret_total = nret + nret_ptrs;
+   unsigned nparams = 2 * f->num_args + nret_total; /* (at most: a value or an offset each, see below) */
    for (unsigned i = 0; i < f->num_args; i++) {
       if (type_is_value_aggregate(f->args[i].type)) {
          unsigned leaves = 0;
@@ -5965,6 +6073,14 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
             .is_return = true,
             .mode = nir_var_function_temp,
             .type = param_glsl_type(c, leaf_types[i]),
+         };
+      }
+      for (unsigned i = 0; i < nret_ptrs; i++) {
+         fn->params[idx++] = (nir_parameter){
+            .num_components = 1, .bit_size = 32,
+            .is_return = true,
+            .mode = nir_var_function_temp,
+            .type = glsl_uint_type(),
          };
       }
    } else if (has_ret) {
@@ -5999,7 +6115,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 
    /* cached before the body is translated, so that a callee which calls itself
     * meets its own declaration rather than being translated for ever */
-   if (!specialised)
+   if (!specialised && !nret_ptrs)
       _mesa_hash_table_insert(c->fns, f, fn);
    else
       _mesa_hash_table_insert(c->fns, fn, fn);
@@ -6014,6 +6130,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    unsigned saved_num_ret_fields = c->num_ret_fields;
    const struct air_type *saved_ret_type = c->ret_type;
+   struct air_ret_ptr *saved_ret_ptrs = c->ret_ptrs;
+   nir_deref_instr **saved_ret_ptr_offs = c->ret_ptr_offs;
+   unsigned saved_num_ret_ptrs = c->num_ret_ptrs;
    /* a constant of the caller is a def of the caller's impl, so the place
     * constants are built belongs to the function being translated, like the
     * values table above */
@@ -6037,10 +6156,14 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * is what the corpus's reader count caught, 456 falling to 454. */
    c->b.impl->structured = false;
    c->const_cursor = nir_before_impl(c->b.impl);
-   c->imp = specialised ? &imp : NULL;
+   c->imp = (specialised || nret_ptrs) ? &imp : NULL;
    c->ret_deref = NULL;
    c->ret_fields = NULL;
    c->num_ret_fields = 0;
+   c->ret_type = NULL;
+   c->ret_ptrs = NULL;
+   c->ret_ptr_offs = NULL;
+   c->num_ret_ptrs = 0;
 
    /* this function's own globals, built in its own builder */
    materialise_globals(c);
@@ -6065,12 +6188,22 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                                  nir_var_function_temp,
                                  param_glsl_type(c, leaf_types[i]), 0);
       }
+      if (nret_ptrs) {
+         c->ret_ptrs = rzalloc_array(c->mem_ctx, struct air_ret_ptr, nret_ptrs);
+         c->ret_ptr_offs = rzalloc_array(c->mem_ctx, nir_deref_instr *, nret_ptrs);
+         c->num_ret_ptrs = nret_ptrs;
+         for (unsigned i = 0; i < nret_ptrs; i++) {
+            c->ret_ptr_offs[i] =
+               nir_build_deref_cast(&c->b, nir_load_param(&c->b, nret + i),
+                                    nir_var_function_temp, glsl_uint_type(), 0);
+         }
+      }
    } else if (has_ret) {
       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
                                           nir_var_function_temp, ret_glsl, 0);
    }
-   unsigned pidx = nret;
-   unsigned oidx = nret;
+   unsigned pidx = nret_total;
+   unsigned oidx = nret_total;
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!is_param[i])
          continue;
@@ -6125,6 +6258,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    if (ok)
       ok = translate_body(c);
 
+   struct air_ret_ptr *got_ret_ptrs = c->ret_ptrs;
+   unsigned got_num_ret_ptrs = c->num_ret_ptrs;
+
    c->b = saved_b;
    c->fn = saved_fn;
    c->values = sv;
@@ -6136,11 +6272,16 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->ret_fields = saved_ret_fields;
    c->num_ret_fields = saved_num_ret_fields;
    c->ret_type = saved_ret_type;
+   c->ret_ptrs = saved_ret_ptrs;
+   c->ret_ptr_offs = saved_ret_ptr_offs;
+   c->num_ret_ptrs = saved_num_ret_ptrs;
    c->imp = saved_imp;
    /* for the call being built; and a callee that took anything is this call site's alone,
     * so not one a later call with the same key may reuse */
    c->last_imports = imp.from;
    c->last_num_imports = imp.num;
+   c->last_ret_ptrs = got_ret_ptrs;
+   c->last_num_ret_ptrs = got_num_ret_ptrs;
    if (imp.num && skey)
       _mesa_hash_table_remove_key(c->spec_fns, skey);
    return ok ? fn : NULL;
@@ -6166,11 +6307,19 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
  */
 static bool
 emit_module_call(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
-                 const char *name, struct air_val **argv, nir_variable *tmp, nir_variable **fields)
+                 const char *name, struct air_val **argv, nir_variable *tmp, nir_variable **fields,
+                 nir_variable **ptr_offs)
 {
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!argv[i] || argv[i]->kind != AIR_VAL_PTR_SELECT)
          continue;
+      const struct air_type *srt = f->fn_type->elem;
+      if (srt && srt->kind != AIR_TYPE_VOID &&
+          (srt->kind == AIR_TYPE_STRUCT || ret_array_of_numbers(srt)) &&
+          ret_ptr_leaves(srt, 0) > 0) {
+         return air_error(c, "intrinsic: %s returns pointers inside a pointer-select split",
+                          name);
+      }
       struct air_val **a = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(f->num_args, 1));
       struct air_val **b = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(f->num_args, 1));
       memcpy(a, argv, f->num_args * sizeof(*a));
@@ -6179,10 +6328,10 @@ emit_module_call(struct air_ctx *c, const struct air_inst *in, const struct air_
       b[i] = argv[i]->elems[1];
       struct air_split sp;
       air_split_begin(c, argv[i]->def, &sp);
-      if (!emit_module_call(c, in, f, name, a, tmp, fields))
+      if (!emit_module_call(c, in, f, name, a, tmp, fields, ptr_offs))
          return false;
       air_split_else(c, &sp);
-      if (!emit_module_call(c, in, f, name, b, tmp, fields))
+      if (!emit_module_call(c, in, f, name, b, tmp, fields, ptr_offs))
          return false;
       air_split_end(c, &sp);
       return true;
@@ -6218,9 +6367,13 @@ emit_module_call(struct air_ctx *c, const struct air_inst *in, const struct air_
    unsigned idx = 0;
    if (ret_struct) {
       unsigned nleaves = ret_leaves(rt, NULL, 0);
+      unsigned nptrs = ret_ptr_leaves(rt, 0);
       for (unsigned i = 0; i < nleaves; i++)
          call->params[idx++] =
             nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
+      for (unsigned i = 0; i < nptrs; i++)
+         call->params[idx++] =
+            nir_src_for_ssa(&nir_build_deref_var(&c->b, ptr_offs[i])->def);
    } else if (has_ret) {
       call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
    }
@@ -6319,8 +6472,11 @@ air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air
     * same thing an extractvalue of an undef field already reads.
     */
    unsigned nleaves = ret_struct ? ret_leaves(rt, NULL, 0) : 0;
+   unsigned nptrs = ret_struct ? ret_ptr_leaves(rt, 0) : 0;
    nir_variable **fields = ret_struct ?
       rzalloc_array(c->mem_ctx, nir_variable *, MAX2(nleaves, 1)) : NULL;
+   nir_variable **ptr_offs = (ret_struct && nptrs) ?
+      rzalloc_array(c->mem_ctx, nir_variable *, nptrs) : NULL;
    if (ret_struct) {
       const struct air_type **leaf_types =
          rzalloc_array(c->mem_ctx, const struct air_type *, MAX2(nleaves, 1));
@@ -6328,18 +6484,21 @@ air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air
       for (unsigned i = 0; i < nleaves; i++)
          fields[i] = nir_local_variable_create(c->b.impl, param_glsl_type(c, leaf_types[i]),
                                                "callret");
+      for (unsigned i = 0; i < nptrs; i++)
+         ptr_offs[i] = nir_local_variable_create(c->b.impl, glsl_uint_type(), "callret_poff");
    } else if (has_ret) {
       tmp = nir_local_variable_create(c->b.impl, rt->kind == AIR_TYPE_POINTER
                                                     ? glsl_vector_type(GLSL_TYPE_UINT, 2)
                                                     : param_glsl_type(c, rt), "callret");
    }
 
-   if (!emit_module_call(c, in, f, name, argv, tmp, fields))
+   if (!emit_module_call(c, in, f, name, argv, tmp, fields, ptr_offs))
       return false;
 
    if (ret_struct) {
-      unsigned at = 0;
-      air_set(c, &in->base, load_ret_leaves(c, rt, fields, &at));
+      unsigned at = 0, pat = 0;
+      air_set(c, &in->base, load_ret_leaves(c, rt, fields, &at, ptr_offs,
+                                            c->last_ret_ptrs, c->last_num_ret_ptrs, &pat));
    } else if (has_ret) {
       air_set(c, &in->base, rt->kind == AIR_TYPE_POINTER
                                ? ptr_decode(c, nir_load_var(&c->b, tmp), rt)
@@ -8290,11 +8449,17 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
          break;
       case AIR_RESOURCE_TEXTURE:
          c.nir->info.num_textures = MAX2(c.nir->info.num_textures, r->index + 1);
-         BITSET_SET(c.nir->info.textures_used, r->index);
+         if (r->index < ARRAY_SIZE(c.nir->info.textures_used) * BITSET_WORDBITS)
+            BITSET_SET(c.nir->info.textures_used, r->index);
          break;
       case AIR_RESOURCE_IMAGE:
          c.nir->info.num_images = MAX2(c.nir->info.num_images, r->index + 1);
-         BITSET_SET(c.nir->info.images_used, r->index);
+         if (r->index < ARRAY_SIZE(c.nir->info.images_used) * BITSET_WORDBITS)
+            BITSET_SET(c.nir->info.images_used, r->index);
+         break;
+      case AIR_RESOURCE_SAMPLER:
+         if (r->index < ARRAY_SIZE(c.nir->info.samplers_used) * BITSET_WORDBITS)
+            BITSET_SET(c.nir->info.samplers_used, r->index);
          break;
       default:
          break;

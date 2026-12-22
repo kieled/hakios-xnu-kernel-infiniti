@@ -67,7 +67,7 @@ INI
 	--prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
 	-Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
 	-Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
-	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled -Dvalgrind=disabled \
+	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled -Dshader-cache-default=true -Dvalgrind=disabled \
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-va=disabled -Dlmsensors=disabled \
 	-Dbuild-tests=false > meson-setup.log
 ninja -C build src/gallium/drivers/freedreno/libhakios-air.dylib src/gallium/drivers/freedreno/air_run > ninja.log || { grep -A20 FAILED ninja.log | head -30; echo "mk-mesa26.sh: the build failed (ninja.log)"; exit 1; }

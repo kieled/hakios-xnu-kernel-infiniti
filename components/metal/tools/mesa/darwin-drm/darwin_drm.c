@@ -9,6 +9,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -20,6 +21,8 @@
 #include "xf86drm.h"
 
 #define HAKIOS_GPU_SERVICE     "HakiosGPU"
+#define HAKIOS_GPU_USER_MEMORY 0x7b            /* caller's 16KB pages (supports read-only fallback) */
+#define HAKIOS_GPU_HOST        0x7c            /* caller's 4KB-aligned pages as a GPU buffer */
 #define HAKIOS_GPU_SURFACE     0x7e            /* the request that is not Linux's */
 #define HAKIOS_GPU_DESCRIBE    0xffffffffu     /* ... asked only what the buffer would be like */
 
@@ -53,13 +56,13 @@ drmOpenWithType(const char *name, const char *busid, int type)
 }
 
 static int
-call(unsigned number, void *data, size_t size)
+call_status(unsigned number, void *data, size_t size, bool quiet)
 {
 	size_t returned = size;
 	kern_return_t result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
 
 	/* a refusal said on the console (the first 50): what the kernel's GPU service would not do */
-	if (result != 0) {
+	if (result != 0 && !quiet) {
 		static int said;
 
 		if (said < 50) {
@@ -93,6 +96,12 @@ call(unsigned number, void *data, size_t size)
 	default:
 		return EIO;
 	}
+}
+
+static int
+call(unsigned number, void *data, size_t size)
+{
+	return call_status(number, data, size, false);
 }
 
 int
@@ -188,6 +197,68 @@ hakios_drm_unmap(int fd, uint32_t handle, void *address)
 {
 	(void)fd;
 	IOConnectUnmapMemory64(connection, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)address);
+}
+
+struct hakios_drm_host_req {
+	uint64_t address;
+	uint64_t bytes;
+	uint32_t handle;
+	uint32_t flags;
+};
+
+struct hakios_drm_user_memory_req {
+	uint64_t address;
+	uint64_t size;
+	uint32_t handle;
+	uint32_t flags;
+};
+
+int
+hakios_drm_host(int fd, void *address, uint64_t bytes, uint32_t *flags, uint32_t *handle)
+{
+	(void)fd;
+	if (connection == 0 || address == NULL || bytes == 0 || handle == NULL ||
+	    ((uintptr_t)address & 4095u) != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	struct hakios_drm_host_req req = {
+		.address = (uint64_t)(uintptr_t)address,
+		.bytes = bytes,
+		.handle = 0,
+		.flags = flags ? *flags : 0,
+	};
+	int error = call_status(HAKIOS_GPU_HOST, &req, sizeof(req), true);
+	if (error == 0 && req.handle != 0) {
+		*handle = req.handle;
+		if (flags)
+			*flags = req.flags;
+		return 0;
+	}
+	/* kHakiosHost wires pages kIODirectionInOut and fails on VM_PROT_READ mappings.
+	 * Fall back to kHakiosUserMemory for 16KB-page-aligned ranges, which retries with
+	 * kIODirectionOut and sets MSM_BO_GPU_READONLY in flags. */
+	if (((uintptr_t)address & 16383u) == 0) {
+		uint64_t rounded = (bytes + 16383ull) & ~16383ull;
+		if (rounded >= bytes) {
+			struct hakios_drm_user_memory_req ureq = {
+				.address = (uint64_t)(uintptr_t)address,
+				.size = rounded,
+				.handle = 0,
+				.flags = flags ? *flags : 0,
+			};
+			int uerr = call_status(HAKIOS_GPU_USER_MEMORY, &ureq, sizeof(ureq), true);
+			if (uerr == 0 && ureq.handle != 0) {
+				*handle = ureq.handle;
+				if (flags)
+					*flags = ureq.flags;
+				return 0;
+			}
+			error = uerr;
+		}
+	}
+	errno = error ? error : EIO;
+	return -1;
 }
 
 int

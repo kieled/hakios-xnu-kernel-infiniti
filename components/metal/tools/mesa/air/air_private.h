@@ -245,6 +245,24 @@ struct air_ctx {
    unsigned num_ret_fields;
    const struct air_type *ret_type;   /* the struct the leaves above are the numbers of */
 
+   /* Pointer leaves inside a returned struct (e.g. CoreImage's airstitcher._ci_sampler_builder
+    * returning coreimage::Sampler_h { texture2d, sampler, constant matrix*, float2 }). Each
+    * pointer leaf keeps its resolved binding/resource here (with callee-local nir_defs stripped)
+    * and passes any runtime byte offset back through a uint32 out-parameter in ret_ptr_offs[]. */
+   struct air_ret_ptr {
+      bool set;
+      struct air_ptr ptr;
+      const struct air_function *fn;
+      bool has_const_offset;
+      bool uses_dyn_offset;
+      uint64_t const_offset;
+      unsigned offset_bits;
+      bool has_const_index;
+      uint64_t const_index;
+   } *ret_ptrs, *last_ret_ptrs;
+   nir_deref_instr **ret_ptr_offs;
+   unsigned num_ret_ptrs, last_num_ret_ptrs;
+
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).
     * The two are separate because the deciding half has side effects that must
