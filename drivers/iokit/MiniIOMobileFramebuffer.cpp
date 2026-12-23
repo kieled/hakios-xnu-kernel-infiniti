@@ -34,6 +34,7 @@
 extern "C" {
 #include <console/video_console.h>
 #include "../../bsd/dev/board/board.h"   /* (the board's table: flipping's pipe, control path and reservation) */
+#include "../../bsd/dev/board/dpu13_scanout.h"
 extern struct vc_info vinfo;            /* the boot framebuffer, as the text console knows it */
 }
 
@@ -274,17 +275,7 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 #define QSEED_SRC_SIZE_UV       (QSEED + 0x44)
 #define QSEED_DST_SIZE          (QSEED + 0x48)
 #define QSEED_PHASE_INIT_Y_H    (QSEED + 0x90)          /* ... Y_V, UV_H, UV_V after it */
-/* DPU 13.0 SSPP v13 (dpu_hw_sspp_v13.c, dpu_13_0_kaanapali.h): CMN at +0, REC0 at +0x1000, QSEED3lite v3.5 at +0x2000 */
-#define SSPP13_SRC_SIZE         0x1014
-#define SSPP13_SRC_XY           0x1018
-#define SSPP13_SW_PIX_EXT_LR    0x1024
-#define SSPP13_SW_PIX_EXT_TB    0x1028
-#define SSPP13_SW_PIX_EXT_LR_ODX 0x1040
-#define SSPP13_SW_PIX_EXT_TB_ODX 0x1044
-#define SSPP13_SRC0_ADDR        0x104c
-#define SSPP13_SRC_YSTRIDE0     0x105c
-#define SSPP13_CURRENT_SRC0_ADDR 0x1064
-#define QSEED13                 0x2000
+/* DPU 13.0 SSPP v13 & QSEED3lite v3.5 offsets live in drivers/board/dpu13_scanout.h */
 /*
  * Boot-arg fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole
  * display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface
@@ -648,6 +639,8 @@ public:
 	uint32_t        fPipeRightSaved[13];
 	bool            fPipeScaled, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
+	struct dpu13_pipe_cfg fDpu13CfgL;
+	struct dpu13_pipe_cfg fDpu13CfgR;
 	uint32_t        fStatScanned, fStatFlushLate;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
@@ -709,12 +702,13 @@ public:
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
 	void flushAddress(uint64_t address);
 	void pipeWriteReg(volatile uint32_t * regs, uint32_t phys, uint32_t offset, uint32_t value, const char * name);
-	void pipeScaledOne(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t srcH, uint32_t dstW,
+	bool pipeScaledOne(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t srcH, uint32_t dstW,
 	    uint32_t dstH, uint32_t stride);
 	void pipeUnscaledOne(volatile uint32_t * regs, uint32_t phys, const uint32_t * saved);
-	void pipeScaledGeom(uint32_t w, uint32_t h, uint32_t stride);
-	void pipeScaled(MiniIOSurface * s);
+	bool pipeScaledGeom(uint32_t w, uint32_t h, uint32_t stride);
+	bool pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
+	void pipeApplyDpu13Cfg(volatile uint32_t * regs, uint32_t phys, const struct dpu13_pipe_cfg * cfg, uint32_t stride);
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
 	void flipQuiesce(void);
@@ -1194,6 +1188,56 @@ IOMobileFramebuffer::flipStart(void)
 	fIntfRegs = board->display.intf != 0 ? (volatile uint32_t *) mapPhysical(board->display.intf, 0x1000, kIOMapInhibitCache) : NULL;
 	fFlipPhys[0] = vinfo.v_physaddr;
 	fFlipVirt[0] = fBase;
+	/* the pipe's registers scanout changes, as the firmware left them (the pipe's own, which answer while it fetches; of
+	 * its scaler only the switch, the one register of it that answers while it is off). Read before reserving scanout
+	 * slots so a firmware-active DPU 13 scaler skips MiniIOSurfaceSetScanout() and preserves scarce <4 GB memory for
+	 * fallback flip buffers. */
+	bool dpu13ScalerActive = false;
+	if (fDpu13) {
+		static const uint32_t at13[10] = { SSPP13_SRC_SIZE, SSPP13_SRC_XY, SSPP13_SRC_YSTRIDE0, SSPP13_SW_PIX_EXT_LR,
+						   SSPP13_SW_PIX_EXT_TB, SSPP13_SW_PIX_EXT_LR_ODX, SSPP13_SW_PIX_EXT_TB_ODX, QSEED13 + 0x04,
+						   SSPP13_SRC_OP_MODE, SSPP13_SRC_IMG_SIZE };
+
+		for (unsigned i = 0; i < 10; i++) {
+			hakios_mmio_watch("the scanout pipe (saved)", fPipePhys + at13[i]);
+			fPipeSaved[i] = fPipeRegs[at13[i] / 4];
+			if (fPipeRightRegs != NULL) {
+				hakios_mmio_watch("the right scanout pipe (saved)", fPipeRightPhys + at13[i]);
+				fPipeRightSaved[i] = fPipeRightRegs[at13[i] / 4];
+			}
+			hakios_mmio_watch(NULL, 0);
+		}
+		IOLog("MiniIOMobileFramebuffer: flipping: DPU 13 pipe0 as firmware left it: size %#x xy %#x stride %u, pe %#x %#x %#x %#x, "
+		    "scaler %#x op %#x img %#x\n",
+		    fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[6], fPipeSaved[7],
+		    fPipeSaved[8], fPipeSaved[9]);
+		if (fPipeRightRegs != NULL) {
+			IOLog("MiniIOMobileFramebuffer: flipping: DPU 13 pipe1 as firmware left it: size %#x xy %#x stride %u, pe %#x %#x %#x %#x, "
+			    "scaler %#x op %#x img %#x\n",
+			    fPipeRightSaved[0], fPipeRightSaved[1], fPipeRightSaved[2], fPipeRightSaved[3], fPipeRightSaved[4],
+			    fPipeRightSaved[5], fPipeRightSaved[6], fPipeRightSaved[7], fPipeRightSaved[8], fPipeRightSaved[9]);
+		}
+		if ((fPipeSaved[7] & 1u) != 0 || (fPipeRightRegs != NULL && (fPipeRightSaved[7] & 1u) != 0)) {
+			dpu13ScalerActive = true;
+			IOLog("MiniIOMobileFramebuffer: flipping: DPU 13 firmware left scaler active (%#x / %#x): direct scanout disabled\n",
+			    fPipeSaved[7], fPipeRightRegs != NULL ? fPipeRightSaved[7] : 0u);
+		}
+	} else {
+		static const uint32_t at[13] = { SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_SRC_YSTRIDE0, 0x100, 0x104, 0x108, 0x110, 0x114, 0x118,
+						 0x120, 0x124, 0x128, QSEED_OP_MODE };
+
+		for (unsigned i = 0; i < 13; i++) {
+			hakios_mmio_watch("the scanout pipe (saved)", fPipePhys + at[i]);
+			fPipeSaved[i] = fPipeRegs[at[i] / 4];
+			if (fPipeRightRegs != NULL) {
+				hakios_mmio_watch("the right scanout pipe (saved)", fPipeRightPhys + at[i]);
+				fPipeRightSaved[i] = fPipeRightRegs[at[i] / 4];
+			}
+			hakios_mmio_watch(NULL, 0);
+		}
+		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
+		    "%#x, scaler %#x\n", fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[12]);
+	}
 	/*
 	 * The window server's frames first (scanout): the kernel's memory below 4 GB in one piece is some 25 MB by now, at the top
 	 * of it -- the two buffers below took 21 MB of it, and then no piece of 5.8 MB was left for a frame of the window server's
@@ -1201,7 +1245,7 @@ IOMobileFramebuffer::flipStart(void)
 	 * frame drawn here goes into the firmware's buffer: while one of the window server's is on the panel, at once, or else
 	 * behind the panel's readout, as before flipping.
 	 */
-	unsigned scanSlots = gScanout ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
+	unsigned scanSlots = gScanout && !dpu13ScalerActive ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
 	/*
 	 * (The rest of the firmware's reservation is not this kernel's: the first write into its second frame was an SError,
 	 * 205354-run.log -- the hypervisor maps the framebuffer alone. The other buffers are this kernel's memory, in one piece
@@ -1254,45 +1298,7 @@ IOMobileFramebuffer::flipStart(void)
 	fFront = 0;
 	fPending = FLIP_NONE;
 	fPendingAddr = 0;
-	/* the pipe's registers scanout changes, as the firmware left them (the pipe's own, which answer while it fetches; of
-	 * its scaler only the switch, the one register of it that answers while it is off) */
-	if (fDpu13) {
-		static const uint32_t at13[8] = { SSPP13_SRC_SIZE, SSPP13_SRC_XY, SSPP13_SRC_YSTRIDE0, SSPP13_SW_PIX_EXT_LR,
-						  SSPP13_SW_PIX_EXT_TB, SSPP13_SW_PIX_EXT_LR_ODX, SSPP13_SW_PIX_EXT_TB_ODX, QSEED13 + 0x04 };
-
-		for (unsigned i = 0; i < 8; i++) {
-			hakios_mmio_watch("the scanout pipe (saved)", fPipePhys + at13[i]);
-			fPipeSaved[i] = fPipeRegs[at13[i] / 4];
-			if (fPipeRightRegs != NULL) {
-				hakios_mmio_watch("the right scanout pipe (saved)", fPipeRightPhys + at13[i]);
-				fPipeRightSaved[i] = fPipeRightRegs[at13[i] / 4];
-			}
-			hakios_mmio_watch(NULL, 0);
-		}
-		IOLog("MiniIOMobileFramebuffer: flipping: DPU 13 pipe0 as firmware left it: size %#x xy %#x stride %u, pe %#x %#x %#x %#x, scaler %#x\n",
-		    fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[6], fPipeSaved[7]);
-		if (fPipeRightRegs != NULL) {
-			IOLog("MiniIOMobileFramebuffer: flipping: DPU 13 pipe1 as firmware left it: size %#x xy %#x stride %u, pe %#x %#x %#x %#x, scaler %#x\n",
-			    fPipeRightSaved[0], fPipeRightSaved[1], fPipeRightSaved[2], fPipeRightSaved[3], fPipeRightSaved[4],
-			    fPipeRightSaved[5], fPipeRightSaved[6], fPipeRightSaved[7]);
-		}
-	} else {
-		static const uint32_t at[13] = { SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_SRC_YSTRIDE0, 0x100, 0x104, 0x108, 0x110, 0x114, 0x118,
-						 0x120, 0x124, 0x128, QSEED_OP_MODE };
-
-		for (unsigned i = 0; i < 13; i++) {
-			hakios_mmio_watch("the scanout pipe (saved)", fPipePhys + at[i]);
-			fPipeSaved[i] = fPipeRegs[at[i] / 4];
-			if (fPipeRightRegs != NULL) {
-				hakios_mmio_watch("the right scanout pipe (saved)", fPipeRightPhys + at[i]);
-				fPipeRightSaved[i] = fPipeRightRegs[at[i] / 4];
-			}
-			hakios_mmio_watch(NULL, 0);
-		}
-		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
-		    "%#x, scaler %#x\n", fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[12]);
-	}
-	fScanoutOK = scanSlots != 0;
+	fScanoutOK = scanSlots != 0 && !dpu13ScalerActive;
 	IOLog("MiniIOMobileFramebuffer: flipping: %u frames of %zu KB at %#llx %#llx %#llx, shown through pipe %#x%s%#x (flush mask %#x in ctl0 %#x, intf %u)\n",
 	    count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
 	    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0), board->display.scanout_pipe,
@@ -1313,53 +1319,75 @@ IOMobileFramebuffer::pipeWriteReg(volatile uint32_t * regs, uint32_t phys, uint3
 }
 
 void
+IOMobileFramebuffer::pipeApplyDpu13Cfg(volatile uint32_t * regs, uint32_t phys, const struct dpu13_pipe_cfg * cfg, uint32_t stride)
+{
+	if (!cfg->bypass) {
+		pipeWriteReg(regs, phys, QSEED13 + 0x90, cfg->qseed_phase_init_x, "qseed phase init y h");
+		pipeWriteReg(regs, phys, QSEED13 + 0x94, cfg->qseed_phase_init_y, "qseed phase init y v");
+		pipeWriteReg(regs, phys, QSEED13 + 0x98, cfg->qseed_phase_init_x, "qseed phase init uv h");
+		pipeWriteReg(regs, phys, QSEED13 + 0x9c, cfg->qseed_phase_init_y, "qseed phase init uv v");
+		pipeWriteReg(regs, phys, QSEED13 + 0x10, cfg->qseed_step_x, "qseed phase step y h");
+		pipeWriteReg(regs, phys, QSEED13 + 0x14, cfg->qseed_step_y, "qseed phase step y v");
+		pipeWriteReg(regs, phys, QSEED13 + 0x18, cfg->qseed_step_x, "qseed phase step uv h");
+		pipeWriteReg(regs, phys, QSEED13 + 0x1c, cfg->qseed_step_y, "qseed phase step uv v");
+		pipeWriteReg(regs, phys, QSEED13 + 0x20, cfg->qseed_preload, "qseed preload");
+		pipeWriteReg(regs, phys, QSEED13 + 0x40, cfg->qseed_src_size, "qseed source size");
+		pipeWriteReg(regs, phys, QSEED13 + 0x44, cfg->qseed_src_size, "qseed source size uv");
+		pipeWriteReg(regs, phys, QSEED13 + 0x48, cfg->qseed_dst_size, "qseed destination size");
+	}
+	pipeWriteReg(regs, phys, SSPP13_SRC_OP_MODE, cfg->src_op_mode, "source op mode");
+	pipeWriteReg(regs, phys, SSPP13_SRC_IMG_SIZE, cfg->src_img_size, "source img size");
+	pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_LR, cfg->sw_pix_ext_lr, "pixel extension lr");
+	pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_TB, cfg->sw_pix_ext_tb, "pixel extension tb");
+	pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_LR_ODX, cfg->sw_pix_ext_lr, "pixel extension lr odx");
+	pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_TB_ODX, cfg->sw_pix_ext_tb, "pixel extension tb odx");
+	pipeWriteReg(regs, phys, SSPP13_SRC_SIZE, cfg->src_size, "source size");
+	pipeWriteReg(regs, phys, SSPP13_SRC_XY, cfg->src_xy, "source xy");
+	pipeWriteReg(regs, phys, SSPP13_SRC_YSTRIDE0, stride, "source stride");
+	pipeWriteReg(regs, phys, QSEED13 + 0x04, cfg->qseed_op_mode, "qseed op mode");
+}
+
+bool
 IOMobileFramebuffer::pipeScaledOne(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t srcH, uint32_t dstW,
     uint32_t dstH, uint32_t stride)
 {
-	const uint32_t qseed = fDpu13 ? QSEED13 : QSEED;
+	if (srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) {
+		return false;
+	}
 	const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * srcW / dstW);
 	const uint32_t stepY = (uint32_t) (((uint64_t) 1 << 21) * srcH / dstH);
 	/* enable, Y/RGB filter bilinear (3 << 16), blend (bit 31), not a DX format (bit 14), alpha on (bit 10) filtered bilinear (1 << 29) */
 	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29;
-	/* dpu_plane.c (_dpu_plane_setup_scaler3): QSEED4 / QSEED3lite v3.x (>= 0x3000) uses vertical preload 2, earlier uses 3 */
-	const uint32_t preloadV = fDpu13 ? 2u : 3u;
 
 	for (uint32_t i = 0; i < 4; i++) {
-		pipeWriteReg(regs, phys, qseed + 0x90 + 4 * i, 0, "qseed phase init");
+		pipeWriteReg(regs, phys, QSEED + 0x90 + 4 * i, 0, "qseed phase init");
 	}
-	pipeWriteReg(regs, phys, qseed + 0x10, stepX, "qseed phase step y h");
-	pipeWriteReg(regs, phys, qseed + 0x14, stepY, "qseed phase step y v");
-	pipeWriteReg(regs, phys, qseed + 0x18, stepX, "qseed phase step uv h");
-	pipeWriteReg(regs, phys, qseed + 0x1c, stepY, "qseed phase step uv v");
-	pipeWriteReg(regs, phys, qseed + 0x20, 4u | preloadV << 8 | 4u << 16 | preloadV << 24, "qseed preload");
-	pipeWriteReg(regs, phys, qseed + 0x40, srcW | srcH << 16, "qseed source size");
-	pipeWriteReg(regs, phys, qseed + 0x44, srcW | srcH << 16, "qseed source size uv");
-	pipeWriteReg(regs, phys, qseed + 0x48, dstW | dstH << 16, "qseed destination size");
-	if (fDpu13) {
-		pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_LR, 0, "pixel extension lr");
-		pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_TB, 0, "pixel extension tb");
-		pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_LR_ODX, 0, "pixel extension lr odx");
-		pipeWriteReg(regs, phys, SSPP13_SW_PIX_EXT_TB_ODX, 0, "pixel extension tb odx");
-		pipeWriteReg(regs, phys, SSPP13_SRC_SIZE, srcH << 16 | srcW, "source size");
-		pipeWriteReg(regs, phys, SSPP13_SRC_XY, srcX, "source xy");
-		pipeWriteReg(regs, phys, SSPP13_SRC_YSTRIDE0, stride, "source stride");
-	} else {
-		for (uint32_t c = 0; c < 3; c++) {
-			pipeWriteReg(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
-			pipeWriteReg(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
-			pipeWriteReg(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 8, srcH << 16 | srcW, "pixel extension request");
-		}
-		pipeWriteReg(regs, phys, SSPP_SRC_SIZE, srcH << 16 | srcW, "source size");
-		pipeWriteReg(regs, phys, SSPP_SRC_XY, srcX, "source xy");
-		pipeWriteReg(regs, phys, SSPP_SRC_YSTRIDE0, stride, "source stride");
+	pipeWriteReg(regs, phys, QSEED + 0x10, stepX, "qseed phase step y h");
+	pipeWriteReg(regs, phys, QSEED + 0x14, stepY, "qseed phase step y v");
+	pipeWriteReg(regs, phys, QSEED + 0x18, stepX, "qseed phase step uv h");
+	pipeWriteReg(regs, phys, QSEED + 0x1c, stepY, "qseed phase step uv v");
+	pipeWriteReg(regs, phys, QSEED + 0x20, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
+	pipeWriteReg(regs, phys, QSEED + 0x40, srcW | srcH << 16, "qseed source size");
+	pipeWriteReg(regs, phys, QSEED + 0x44, srcW | srcH << 16, "qseed source size uv");
+	pipeWriteReg(regs, phys, QSEED + 0x48, dstW | dstH << 16, "qseed destination size");
+	for (uint32_t c = 0; c < 3; c++) {
+		pipeWriteReg(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
+		pipeWriteReg(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
+		pipeWriteReg(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 8, srcH << 16 | srcW, "pixel extension request");
 	}
-	pipeWriteReg(regs, phys, qseed + 0x04, op, "qseed op mode");
+	pipeWriteReg(regs, phys, SSPP_SRC_SIZE, srcH << 16 | srcW, "source size");
+	pipeWriteReg(regs, phys, SSPP_SRC_XY, srcX, "source xy");
+	pipeWriteReg(regs, phys, SSPP_SRC_YSTRIDE0, stride, "source stride");
+	pipeWriteReg(regs, phys, QSEED + 0x04, op, "qseed op mode");
+	return true;
 }
 
 void
 IOMobileFramebuffer::pipeUnscaledOne(volatile uint32_t * regs, uint32_t phys, const uint32_t * saved)
 {
 	if (fDpu13) {
+		pipeWriteReg(regs, phys, SSPP13_SRC_OP_MODE, saved[8], "source op mode");
+		pipeWriteReg(regs, phys, SSPP13_SRC_IMG_SIZE, saved[9], "source img size");
 		pipeWriteReg(regs, phys, SSPP13_SRC_SIZE, saved[0], "source size");
 		pipeWriteReg(regs, phys, SSPP13_SRC_XY, saved[1], "source xy");
 		pipeWriteReg(regs, phys, SSPP13_SRC_YSTRIDE0, saved[2], "source stride");
@@ -1387,40 +1415,97 @@ IOMobileFramebuffer::pipeUnscaledOne(volatile uint32_t * regs, uint32_t phys, co
  * the left pipe stretches [0, w/2) -> [0, panelW/2) and the right pipe stretches [w/2, w) -> [panelW/2, panelW).
  * The registers are double-buffered: they take with the address at the flush's refresh.
  */
-void
+bool
 IOMobileFramebuffer::pipeScaledGeom(uint32_t w, uint32_t h, uint32_t stride)
 {
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
-		return;
+		return true;
 	}
+	if (fDpu13) {
+		struct dpu13_pipe_cfg cfgL = {}, cfgR = {};
+
+		if (fPipeRightRegs != NULL) {
+			if (!dpu13_calc_dual_pipe_cfg(w, h, fPanelWidth, fPanelHeight, fPipeSaved[8], fPipeRightSaved[8], &cfgL, &cfgR)) {
+				return false;
+			}
+		} else {
+			if (!dpu13_calc_pipe_cfg(w, h, 0, w, h, fPanelWidth, fPanelHeight, fPipeSaved[8], false, &cfgL)) {
+				return false;
+			}
+		}
+		/* Mark hardware dirty before the first MMIO write so flipQuiesce()/pipeUnscaled() always restores saved registers */
+		fPipeScaled = true;
+		fScaledW = 0;
+		fScaledH = 0;
+		fScaledStride = 0;
+		fDpu13CfgL = cfgL;
+		fDpu13CfgR = cfgR;
+		pipeApplyDpu13Cfg(fPipeRegs, fPipePhys, &cfgL, stride);
+		if (fPipeRightRegs != NULL) {
+			pipeApplyDpu13Cfg(fPipeRightRegs, fPipeRightPhys, &cfgR, stride);
+		}
+		fScaledW = w;
+		fScaledH = h;
+		fScaledStride = stride;
+		return true;
+	}
+	if (w == 0 || h == 0 || fPanelWidth == 0 || fPanelHeight == 0 ||
+	    (fPipeRightRegs != NULL && (w < 2 || fPanelWidth < 2))) {
+		return false;
+	}
+	/* Mark hardware dirty before the first MMIO write so flipQuiesce()/pipeUnscaled() always restores saved registers */
+	fPipeScaled = true;
+	fScaledW = 0;
+	fScaledH = 0;
+	fScaledStride = 0;
 	if (fPipeRightRegs != NULL) {
 		const uint32_t srcWL = w / 2, srcWR = w - srcWL;
 		const uint32_t dstWL = fPanelWidth / 2, dstWR = fPanelWidth - dstWL;
 
-		pipeScaledOne(fPipeRegs, fPipePhys, 0, srcWL, h, dstWL, fPanelHeight, stride);
-		pipeScaledOne(fPipeRightRegs, fPipeRightPhys, srcWL, srcWR, h, dstWR, fPanelHeight, stride);
+		if (!pipeScaledOne(fPipeRegs, fPipePhys, 0, srcWL, h, dstWL, fPanelHeight, stride) ||
+		    !pipeScaledOne(fPipeRightRegs, fPipeRightPhys, srcWL, srcWR, h, dstWR, fPanelHeight, stride)) {
+			return false;
+		}
 	} else {
-		pipeScaledOne(fPipeRegs, fPipePhys, 0, w, h, fPanelWidth, fPanelHeight, stride);
+		if (!pipeScaledOne(fPipeRegs, fPipePhys, 0, w, h, fPanelWidth, fPanelHeight, stride)) {
+			return false;
+		}
 	}
-	fPipeScaled = true;
 	fScaledW = w;
 	fScaledH = h;
 	fScaledStride = stride;
+	return true;
 }
 
-void
+bool
 IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 {
 	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
 	const bool wasScaled = fPipeScaled;
 
-	pipeScaledGeom(w, h, stride);
+	if (!pipeScaledGeom(w, h, stride)) {
+		return false;
+	}
 	if (!wasScaled && fStatScanned == 0) {
 		const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * w / fPanelWidth);
 		const uint32_t stepY = (uint32_t) (((uint64_t) 1 << 21) * h / fPanelHeight);
 		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by the %s "
 		    "scaler, phase steps %#x %#x\n", w, h, stride, fPipeRightRegs != NULL ? "dual-pipe" : "pipe's", stepX, stepY);
+		if (fDpu13) {
+			const struct dpu13_pipe_cfg & l = fDpu13CfgL;
+			const struct dpu13_pipe_cfg & r = fDpu13CfgR;
+			const bool dual = fPipeRightRegs != NULL;
+
+			IOLog("MiniIOMobileFramebuffer: scanout: DPU 13 pipe0 op %#x img %#x pe_lr %#x qseed %#x src %#x pre %#x ph %#x/%#x | "
+			    "pipe1 op %#x img %#x pe_lr %#x qseed %#x src %#x pre %#x ph %#x/%#x\n",
+			    l.src_op_mode, l.src_img_size, l.sw_pix_ext_lr, l.qseed_op_mode, l.qseed_src_size, l.qseed_preload,
+			    l.qseed_phase_init_x, l.qseed_phase_init_y,
+			    dual ? r.src_op_mode : 0u, dual ? r.src_img_size : 0u, dual ? r.sw_pix_ext_lr : 0u,
+			    dual ? r.qseed_op_mode : 0u, dual ? r.qseed_src_size : 0u, dual ? r.qseed_preload : 0u,
+			    dual ? r.qseed_phase_init_x : 0u, dual ? r.qseed_phase_init_y : 0u);
+		}
 	}
+	return true;
 }
 
 /* ...and back as the firmware left it, for a frame of this driver's own buffers: the panel's size, unscaled */
@@ -1435,6 +1520,9 @@ IOMobileFramebuffer::pipeUnscaled(void)
 		pipeUnscaledOne(fPipeRightRegs, fPipeRightPhys, fPipeRightSaved);
 	}
 	fPipeScaled = false;
+	fScaledW = 0;
+	fScaledH = 0;
+	fScaledStride = 0;
 }
 
 /*
@@ -1662,7 +1750,11 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 		return;
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
-	pipeScaled(held);
+	if (!pipeScaled(held)) {
+		OSDecrementAtomic((volatile SInt32 *) &held->shownReading);
+		MiniIOSurfaceDrop(held);
+		return;
+	}
 	flushAddress(address);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
@@ -1698,13 +1790,34 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 			return NULL;
 		}
 	}
-	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
+	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
+	    s->info.elementWidth != 1 || s->info.elementHeight != 1 || s->info.offset != 0) {
+		return NULL;
+	}
+	if (s->info.width == 0 || s->info.height == 0 ||
+	    s->info.bytesPerRow < (uint64_t) s->info.width * 4 || (s->info.bytesPerRow & 3u) != 0 ||
+	    s->info.bytesPerRow > 0xffffu) {
+		return NULL;
+	}
+	if (!s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4)) {
 		return NULL;
 	}
 	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
 	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
 	if (!((src[2] <= 0 || src[3] <= 0) || (src[0] == 0 && src[1] == 0 && src[2] == (int32_t) s->info.width && src[3] == (int32_t) s->info.height)) ||
 	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
+		return NULL;
+	}
+	if (fDpu13) {
+		struct dpu13_pipe_cfg cfgL, cfgR;
+		const bool ok = fPipeRightRegs != NULL
+		    ? dpu13_calc_dual_pipe_cfg(s->info.width, s->info.height, fPanelWidth, fPanelHeight, fPipeSaved[8], fPipeRightSaved[8], &cfgL, &cfgR)
+		    : dpu13_calc_pipe_cfg(s->info.width, s->info.height, 0, s->info.width, s->info.height, fPanelWidth, fPanelHeight, fPipeSaved[8], false, &cfgL);
+		if (!ok) {
+			return NULL;
+		}
+	} else if (fPanelWidth == 0 || fPanelHeight == 0 ||
+	    (fPipeRightRegs != NULL && (s->info.width < 2 || fPanelWidth < 2))) {
 		return NULL;
 	}
 	*address = MiniIOSurfaceScanoutAddress(s);

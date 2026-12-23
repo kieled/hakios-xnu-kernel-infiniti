@@ -186,6 +186,22 @@ for test in camera_isp_test lx_wpa_test; do
 	fi
 done
 
+# pure C11 header math (drivers/board/dpu13_scanout.h), no fakekernel and no libm
+echo "== dpu13_scanout_test (host${SANITIZE[0]:+, sanitizers})"
+if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 "${SANITIZE[@]}" -I"$SRC" "$HERE/dpu13_scanout_test.c" -o "$WORK/dpu13_scanout_test"; then
+	scenarios "" "$WORK/dpu13_scanout_test"
+else
+	failed=1
+fi
+if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+	echo "== dpu13_scanout_test (aarch64, qemu-aarch64)"
+	if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -I"$SRC" "$HERE/dpu13_scanout_test.c" -o "$WORK/dpu13_scanout_test.a64"; then
+		scenarios qemu-aarch64 "$WORK/dpu13_scanout_test.a64"
+	else
+		failed=1
+	fi
+fi
+
 # the layer under the Wi-Fi driver (kernel/lx/src/lx_base.c): its work, timers, waits and memory on the host's threads, under
 # the sanitizers. The headers of FreeBSD's and LinuxKPI's it includes are empty files of the same names here, made from the
 # file's own #include lines (the test has the little of them the file uses)
