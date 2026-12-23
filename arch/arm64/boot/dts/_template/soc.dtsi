@@ -31,7 +31,10 @@
 		// framebuffer out through (an SSPP: the sde node's qcom,sde-sspp-off from the MDP's base), its bit in the control
 		// path's CTL_FLUSH, and that control path (qcom,sde-ctl-off); display_probe=1 says which pipe fetches the framebuffer
 		scanout-pipe = <0x0ae05000>;
+		scanout-pipe-right = <0>;       // optional: right-half SSPP for split-LM dual-pipe scanout (e.g. DPU 13.0 VIG1)
 		scanout-flush-bit = <0>;
+		scanout-flush-bit-right = <0>;  // optional: CTL_FLUSH bit for scanout-pipe-right
+		dpu-version = <7>;              // optional: DPU major version (7 default; 13 for SSPP v13 + QSEED3lite v3.5)
 		ctl0 = <0x0ae16000>;
 	};
 

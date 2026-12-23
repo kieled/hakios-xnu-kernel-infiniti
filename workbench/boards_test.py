@@ -600,6 +600,14 @@ class Check(Sandbox):
         self.soc('fastrpc-sid-pos = <56>;', 'fastrpc-sid-pos = <16>;')
         self.assertIn('fastrpc-sid-pos is a bit shift, 32 to 56', self.problems())
         self.soc('fastrpc-sid-pos = <16>;', 'fastrpc-sid-pos = <56>;')
+        # Display scanout flush bit bounds (0..31)
+        self.soc('dsi0 = <0xae94000>;', 'dsi0 = <0xae94000>;\n\t\tscanout-flush-bit = <32>;')
+        self.assertIn('scanout-flush-bit is a CTL_FLUSH bit index, 0 to 31', self.problems())
+        self.soc('scanout-flush-bit = <32>;', 'scanout-flush-bit = <0>;\n\t\tscanout-flush-bit-right = <64>;')
+        self.assertIn('scanout-flush-bit-right is a CTL_FLUSH bit index, 0 to 31', self.problems())
+        self.soc('scanout-flush-bit = <0>;\n\t\tscanout-flush-bit-right = <64>;', 'scanout-flush-bit = <0>;\n\t\tscanout-flush-bit-right = <1>;')
+        self.assertEqual(self.problems(), '')
+        self.soc('\t\tscanout-flush-bit = <0>;\n\t\tscanout-flush-bit-right = <1>;\n', '')
         # SPMI cnfg-bus1, v8 ee == 0, malformed type safety, and haptic-hv / haptic mutual exclusion
         self.soc('\tthermal {', '\tspmi {\n\t\tcore = <0xc400000>;\n\t\tcnfg = <0xc42a000>;\n'
                  '\t\tobserver = <0xc4c0000>;\n\t\tchannels = <0xc900000>;\n\t\tcnfg-bus1 = <0xc43b000>;\n\t};\n\tthermal {')

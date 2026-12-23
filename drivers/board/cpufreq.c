@@ -30,12 +30,17 @@
 #include "kernel.h"
 #include "board.h"
 #include "cpufreq_hw.h"
+#include "thermal_core.h"
 #include "kconfig.h"
 #include "log.h"
 #include "mmio.h"
 #include "time.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);   /* the kernel's log beside the console (input.c) */
+extern int hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uint32_t *found, uint32_t *top,
+    uint32_t *sustained_khz);
+extern int hakios_scmi_perf_gov_set(unsigned domain, uint32_t level);
+extern uint32_t hakios_thermal_step(uint32_t *of);
 
 /* (the loader's log as well: this runs early, and the kernel's own log of a run keeps only its end) */
 #define tell hakios_say
@@ -495,7 +500,12 @@ static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
 static struct gov_group {
-	vm_offset_t base;               /* 0: not governed */
+	vm_offset_t base;               /* 0: not EPSS-governed */
+	bool scmi;                      /* governed via SCMI performance domain instead of EPSS */
+	bool scmi_thermal_on;           /* cooperate with thermal=2 ceiling via hakios_thermal_step() */
+	bool scmi_unknown;              /* last SCMI set failed/timed out: force rewrite even if row == g->row */
+	uint32_t scmi_min;              /* lowest SCMI level (idle floor) */
+	uint32_t scmi_found;            /* boot SCMI level (thermal=2 floor) */
 	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
@@ -503,24 +513,42 @@ static struct gov_group {
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+static uint32_t gov_scmi_mask;
+
+bool
+hakios_cpufreq_scmi_gov_domain(unsigned domain)
+{
+	return domain < CPUFREQ_GROUPS && (gov_scmi_mask & (1u << domain)) != 0;
+}
 
 /* the lowest row of G at gov_hint_pct of its top speed or more */
 static void
 gov_hint_row(struct gov_group *g)
 {
 	const uint32_t pct = MIN(gov_hint_pct, 100u);
+	const uint32_t start = g->scmi ? g->scmi_min : 0u;
 
-	for (g->hint_row = 0; g->hint_row < g->top && g->khz[g->hint_row] < g->khz[g->top] / 100 * pct; g->hint_row++) {
+	for (g->hint_row = start; g->hint_row < g->top && g->khz[g->hint_row] < g->khz[g->top] / 100 * pct; g->hint_row++) {
 	}
 	g->hint_pct = pct;
 }
 
 static void
-gov_set(struct gov_group *g, uint32_t row)
+gov_set(uint32_t d, struct gov_group *g, uint32_t row)
 {
-	if (row != g->row) {
-		wr(g->base + layout->perf_state, row);
-		g->row = row;
+	if (row != g->row || (g->scmi && g->scmi_unknown)) {
+		if (g->scmi) {
+			if (hakios_scmi_perf_gov_set(d, row) == 0) {
+				g->row = row;
+				g->scmi_unknown = false;
+			} else {
+				/* Hardware may still have applied a timed-out vote: force retry on next look. */
+				g->scmi_unknown = true;
+			}
+		} else {
+			wr(g->base + layout->perf_state, row);
+			g->row = row;
+		}
 	}
 }
 
@@ -577,6 +605,70 @@ gov_start(void)
 	}
 }
 
+/*
+ * Dynamic load governor for SCMI-controlled SoCs (without EPSS, e.g. SM8850 with scmi_perf=2): scales each
+ * responsive SCMI cluster from its firmware min level (idle) up to its top level (active / UI hint), cooperating
+ * with thermal=2 by clamping its ceiling to th_row(top, found, hakios_thermal_step()). Disabled by cpu_gov=0.
+ */
+static void
+gov_start_scmi(void)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t on = 1, thermal = 1;
+
+	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
+	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
+	if (!on) {
+		tell("cpufreq: SCMI governor disabled (cpu_gov=0)\n");
+		return;
+	}
+	PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
+	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
+		uint32_t cluster = (topology->cpus[i].phys_id >> 16) & 0xffu;
+
+		if (cluster < CPUFREQ_GROUPS) {
+			gov[cluster].cores |= 1u << i;
+		}
+	}
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		struct gov_group *g = &gov[d];
+		uint32_t min_lvl = 0, found = 0, top = 0, sust_khz = 0;
+
+		if (g->cores == 0) {
+			continue;
+		}
+		if (!hakios_scmi_perf_gov_domain(d, &min_lvl, &found, &top, &sust_khz)) {
+			continue;
+		}
+		if (top <= min_lvl || top >= GOV_ROWS) {
+			continue;
+		}
+		uint32_t max_khz = sust_khz ? sust_khz : 3000000u;
+		uint32_t min_khz = max_khz / 6u;
+
+		g->scmi = true;
+		g->scmi_thermal_on = (thermal >= 2);
+		g->scmi_min = min_lvl;
+		g->scmi_found = found;
+		g->rows = top + 1;
+		g->top = top;
+		for (uint32_t r = 0; r <= top; r++) {
+			if (r <= min_lvl) {
+				g->khz[r] = min_khz;
+			} else {
+				g->khz[r] = min_khz + (uint32_t)((uint64_t)(max_khz - min_khz) * (r - min_lvl) / (top - min_lvl));
+			}
+		}
+		gov_hint_row(g);
+		g->row = top;
+		gov_on = true;
+		gov_scmi_mask |= 1u << d;
+		tell("cpufreq: SCMI domain %u (cores %#x) by its load: levels %u..%u (~%u to %u MHz; hint level %u%s)\n",
+		    d, g->cores, min_lvl, top, g->khz[min_lvl] / 1000, g->khz[top] / 1000, g->hint_row,
+		    g->scmi_thermal_on ? ", thermal-capped" : "");
+	}
+}
+
 /* The interface moves: a touch sample, a frame shown (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
 void
 hakios_cpufreq_hint(void)
@@ -594,10 +686,17 @@ gov_look(const uint32_t *busy)
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
-		uint32_t most = 0, want, need;
+		uint32_t most = 0, want, need, floor_lvl, cap;
 
-		if (g->base == 0) {
+		if (g->base == 0 && !g->scmi) {
 			continue;
+		}
+		floor_lvl = g->scmi ? g->scmi_min : 0u;
+		cap = g->top;
+		if (g->scmi && g->scmi_thermal_on) {
+			uint32_t th_floor = g->scmi_found < g->top ? g->scmi_found : g->scmi_min;
+
+			cap = th_row(g->top, th_floor, hakios_thermal_step(NULL));
 		}
 		for (unsigned int i = 0; i < 32; i++) {
 			if ((g->cores >> i) & 1) {
@@ -606,10 +705,10 @@ gov_look(const uint32_t *busy)
 		}
 		/* what the busiest core did, at the speed it had, with room to spare */
 		need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
-		for (want = 0; want < g->top && g->khz[want] < need; want++) {
+		for (want = floor_lvl; want < cap && g->khz[want] < need; want++) {
 		}
 		if (most >= GOV_UP_BUSY) {
-			want = g->top;
+			want = cap;
 		}
 		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
 			gov_hint_row(g);
@@ -617,14 +716,22 @@ gov_look(const uint32_t *busy)
 		if (moving && want < g->hint_row) {
 			want = g->hint_row;
 		}
-		if (want >= g->row) {
-			gov_set(g, want);
+		if (want > cap) {
+			want = cap;
+		}
+		if (g->row > cap) {
+			/* thermal ceiling lowered below current level: drop immediately */
+			gov_set(d, g, cap);
+			g->down_looks = 0;
+			g->down_most = 0;
+		} else if (want >= g->row) {
+			gov_set(d, g, want);
 			g->down_looks = 0;
 			g->down_most = 0;
 		} else {
 			g->down_most = MAX(g->down_most, want);
 			if (++g->down_looks >= GOV_DOWN_LOOKS) {
-				gov_set(g, g->down_most);
+				gov_set(d, g, g->down_most);
 				g->down_looks = 0;
 				g->down_most = 0;
 			}
@@ -643,6 +750,7 @@ gov_quiesce(void)
 		}
 	}
 	gov_on = false;
+	gov_scmi_mask = 0;
 }
 
 static void
@@ -717,7 +825,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 
 			/* (and how many looks each governed group spent at each row, its top last: "g1 0:12 7:30 ...") */
 			for (uint32_t d = 0; gov_on && d < CPUFREQ_GROUPS && at < sizeof(rows) - 16; d++) {
-				if (gov[d].base == 0) {
+				if (gov[d].base == 0 && !gov[d].scmi) {
 					continue;
 				}
 				at += (size_t)snprintf(rows + at, sizeof(rows) - at, " g%u", d);
@@ -754,8 +862,17 @@ park_start(void)
 
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
 	park_wanted = on != 0;
-	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
+	if (park_wanted || gov_on) {
+		if (kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		} else if (gov_on) {
+			tell("cpufreq: could not start governor thread; leaving frequency scaling to thermal/boot\n");
+			gov_on = false;
+			gov_scmi_mask = 0;
+			for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+				gov[d].scmi = false;
+			}
+		}
 	}
 }
 
@@ -780,13 +897,17 @@ hakios_cpufreq_init(void)
 	if (CONFIG_QCOM_DDR_VOTE) {
 		hakios_ddr_init(enabled != 0);  /* (the memory first, as before: bsd/dev/board/ddr.c) */
 	}
-	if (!enabled) {
-		park_start();           /* (the small cores parked all the same: no clocks are touched for that) */
+	if (!hakios_board_has(HAKIOS_HAS_CPUFREQ_EPSS)) {
+		if (hakios_board_has(HAKIOS_HAS_CPUFREQ_SCMI)) {
+			gov_start_scmi();
+		} else if (enabled) {
+			tell("cpufreq: disabled: this board's board.dts lists no \"cpufreq-epss\"\n");
+		}
+		park_start();
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_CPUFREQ_EPSS)) {
-		tell("cpufreq: disabled: this board's board.dts lists no \"cpufreq-epss\"\n");
-		park_start();
+	if (!enabled) {
+		park_start();           /* (the small cores parked all the same: no clocks are touched for that) */
 		return;
 	}
 	layout = cpufreq_hw_layout(hakios_board());

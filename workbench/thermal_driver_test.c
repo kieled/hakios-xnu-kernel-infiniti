@@ -147,8 +147,10 @@ hakios_tl(const char *format, ...)
  * next sets are refused.
  */
 static unsigned scmi_asked, scmi_domains, scmi_refusals;
-static uint32_t scmi_found[3], scmi_top[3];
+static uint32_t scmi_found[3], scmi_top[3], scmi_min[3];
+static bool scmi_can_scale[3];
 static volatile uint32_t scmi_level[3];
+static uint32_t fake_scmi_gov_mask;
 int
 hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top)
 {
@@ -157,6 +159,19 @@ hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top)
 	}
 	*found = scmi_found[domain];
 	*top = scmi_top[domain];
+	return 1;
+}
+int
+hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uint32_t *found, uint32_t *top,
+    uint32_t *sustained_khz)
+{
+	if (domain >= scmi_domains || !scmi_can_scale[domain]) {
+		return 0;
+	}
+	if (min_level) *min_level = scmi_min[domain];
+	if (found) *found = scmi_found[domain];
+	if (top) *top = scmi_top[domain];
+	if (sustained_khz) *sustained_khz = 3000000;
 	return 1;
 }
 int
@@ -169,6 +184,16 @@ hakios_scmi_perf_set(unsigned domain, uint32_t level)
 	}
 	scmi_level[domain] = level;
 	return 0;
+}
+uint32_t
+hakios_scmi_perf_now(unsigned domain)
+{
+	return domain < scmi_domains ? scmi_level[domain] : UINT32_MAX;
+}
+bool
+hakios_cpufreq_scmi_gov_domain(unsigned domain)
+{
+	return domain < 32 && (fake_scmi_gov_mask & (1u << domain)) != 0;
 }
 
 #include "board/board.c"
@@ -758,6 +783,46 @@ quiesce_when_cool(void)
 	CHECK(writes == 0 && !logged("at the run's end"), "%u writes: %s", writes, log_text);
 }
 
+/* when cpufreq's SCMI governor governs only domain 0, thermal=2 defers domain 0 to the governor
+ * while still throttling ungoverned domain 1 directly, advancing step, and dimming backlight */
+static void
+scmi_defers_to_governor(void)
+{
+	scmi_phone(720);
+	fake_scmi_gov_mask = 1u << 0;           /* only domain 0 governed by cpufreq */
+	scmi_level[0] = 0;                      /* governor put idle domain 0 at level 0 */
+	boot_args = "thermal=2 th_period_ms=100";
+	hakios_thermal_init();
+	WAIT_FOR(get("step") >= 3 && scmi_level[1] <= 9, 2000);
+	CHECK(get("step") >= 3, "thermal step advances: %u", get("step"));
+	CHECK(scmi_level[0] == 0, "governed domain 0 not overwritten by thermal: level %u", scmi_level[0]);
+	CHECK(scmi_asked > 0 && scmi_level[1] < 12, "ungoverned domain 1 still throttled directly: asked %u, level %u",
+	    scmi_asked, scmi_level[1]);
+	CHECK(cap < 1000, "backlight still dimmed when hot: %u", cap);
+}
+
+/* when every SCMI domain booted at its top (found == top) yet verified downward scaling down to min_lvl,
+ * thermal=2 uses min_lvl as its floor so most > 0, step advances, GPU sees of > 0, and backlight dims */
+static void
+scmi_boot_at_top_still_throttles(void)
+{
+	uint32_t of = 0;
+
+	phone(720);
+	board = "phone-scmi";
+	scmi_domains = 2;
+	scmi_min[0] = 0; scmi_found[0] = 27; scmi_top[0] = 27; scmi_can_scale[0] = true;  scmi_level[0] = 27;
+	scmi_min[1] = 0; scmi_found[1] = 8;  scmi_top[1] = 8;  scmi_can_scale[1] = false; scmi_level[1] = 8;
+	fake_scmi_gov_mask = 1u << 0;
+	boot_args = "thermal=2 th_period_ms=100";
+	hakios_thermal_init();
+	CHECK(get("most") == 27, "downward-scalable domain gives most=27, got %u", get("most"));
+	WAIT_FOR(get("step") >= 2, 2000);
+	CHECK(hakios_thermal_step(&of) >= 2 && of == 27, "GPU thermal step sees %u of %u",
+	    hakios_thermal_step(NULL), of);
+	CHECK(cap < 1000, "backlight dims when hot even if all domains booted at ceiling: %u", cap);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -769,6 +834,8 @@ main(int argc, char **argv)
 		{ "tuned_while_running", tuned_while_running }, { "thresholds_held_to_sense", thresholds_held_to_sense }, { "unknown_board", unknown_board }, { "board_without_thermal", board_without_thermal },
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
+		{ "scmi_defers_to_governor", scmi_defers_to_governor },
+		{ "scmi_boot_at_top_still_throttles", scmi_boot_at_top_still_throttles },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
 	};

@@ -94,6 +94,8 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -272,8 +274,8 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	need(b);
-	watch(b->name, b->phys + offset);
 	if (quiet) {
+		watch(b->name, b->phys + offset);
 		value = rd(b->base + offset);
 		watch(NULL, 0);
 		return value;
@@ -282,6 +284,7 @@ get(struct block *b, const char *name, uint32_t offset)
 		printf("adreno: %u: about to read %s %s at %#x\n", step, b->name, name, b->phys + offset);
 		hold(true);
 	}
+	watch(b->name, b->phys + offset);
 	value = rd(b->base + offset);
 	watch(NULL, 0);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
@@ -3257,6 +3260,56 @@ gmu_post_mortem(void)
 	get(&gmu, "ahb_fence_status", GMU_AHB_FENCE_STATUS);
 }
 
+extern uint32_t hakios_thermal_step(uint32_t *of);
+static LCK_GRP_DECLARE(adreno_hfi_lock_group, "hakios-adreno-hfi");
+static LCK_MTX_DECLARE(adreno_hfi_lock, &adreno_hfi_lock_group);
+/*
+ * Boot-arg gpu_gov=1 (default on Gen8): dynamically scale the Gen8 3D core between its idle floor (default_speed,
+ * e.g. 222 MHz) and its active ceiling (adreno_speed or 1000 MHz), capped by thermal=2. gpu_gov=0 keeps the fixed
+ * boot speed from adreno_speed.
+ */
+static uint32_t gpu_gov = 1;
+static uint32_t gpu_gov_max_idx;
+static volatile uint32_t gpu_gov_stop, gpu_gov_running;
+static int gpu_gov_wake;
+static uint64_t gpu_total_ticks;
+static uint64_t gpu_last_submit_at;
+static uint32_t gpu_submit_seq;
+
+/* Quiet runtime HFI send (used by Gen8 GPU DVFS governor after boot, serialized with adreno_hfi_lock). */
+static bool
+hfi_send_quiet(uint32_t id, uint32_t *message, uint32_t words)
+{
+	volatile struct hfi_queue *queue = &hfi->queue[0];
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	uint32_t at = queue->write % HFI_QUEUE_WORDS, number = ++hfi_number & 0xfff, verdict = 0, waiting = 0;
+	bool answered = false;
+
+	message[0] = id | words << 8 | number << 20;
+	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
+		data[at] = i < words ? message[i] : 0xfafafafa;
+		at = (at + 1) % HFI_QUEUE_WORDS;
+	}
+	queue->write = at;
+	hakios_barrier();
+	g8_gmu_wr(G8_GMU_HOST2GMU_INTR_SET_W, 1);
+	for (int i = 0; i < 2000 && !answered; i++) {
+		sleep_us(50);
+		waiting = g8_gmu_rd(G8_GMU_GMU2HOST_INTR_INFO_W);
+		if (waiting & 1) {
+			g8_gmu_wr(G8_GMU_GMU2HOST_INTR_CLR_W, 1);
+		}
+		if ((waiting & 1) || hfi->queue[1].read != hfi->queue[1].write) {
+			hakios_barrier();
+			answered = hfi_receive_match(1, number, message[0], true, &verdict);
+		}
+		if (g8_gmu_rd(G8_GMU_CM3_FW_INIT_RESULT_W) & GMU_FAILED) {
+			break;
+		}
+	}
+	return answered && verdict == 0;
+}
+
 /* Send a message whose first word is yet to be made and wait for the GMU's verdict on it. */
 static bool
 hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
@@ -3574,16 +3627,31 @@ step_core_power(void)
 		    !gen8_build_bw_table(&bw)) {
 			return false;
 		}
+		uint32_t gov_arg = 1;
+		bool explicit_speed = false;
+
+		PE_parse_boot_argn("gpu_gov", &gov_arg, sizeof(gov_arg));
+		gpu_gov = gov_arg;
 		vote[2] = gpu_profile->default_speed;
 		if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < gpu_profile->speed_count) {
 			vote[2] = speed;
+			explicit_speed = true;
+		}
+		if (gpu_gov != 0) {
+			gpu_gov_max_idx = explicit_speed ? vote[2] :
+			    MIN(15u, (uint32_t)(gpu_profile->speed_count - 1));
+			if (gpu_gov_max_idx < gpu_profile->default_speed) {
+				gpu_gov_max_idx = gpu_profile->default_speed;
+			}
+		} else {
+			gpu_gov_max_idx = vote[2];
 		}
 		core_khz = speeds[vote[2]].khz;
 		vote[3] = 0xffff0000u | gen8_bw_idx_for_khz(core_khz);  /* AB disabled (0xffff << 16) | OPP DDR bus idx */
 		gen8_active_perf_idx = vote[2];
 		gen8_active_bw_vote = vote[3];
-		printf("adreno: %u: Gen8 speed wanted: %u MHz (perf_idx %u, bw_vote %#x)\n", step, core_khz / 1000, vote[2],
-		    vote[3]);
+		printf("adreno: %u: Gen8 speed wanted: %u MHz (perf_idx %u, bw_vote %#x%s)\n", step, core_khz / 1000, vote[2],
+		    vote[3], gpu_gov ? ", gpu_gov=1" : "");
 		announce("send Gen8 HFI PERF_TABLE v1, 640-byte BW_TABLE, CORE_FW_START, and GX_BW_PERF_VOTE");
 		if (!hfi_send("Gen8 perf table v1", HFI_PERF_TABLE_GEN8, perf_v1, perf_words) ||
 		    !hfi_send("Gen8 bw table", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
@@ -5210,6 +5278,7 @@ gen8_gmu_power_off(void)
 		}
 		core_is_on = false;
 	}
+	lck_mtx_lock(&adreno_hfi_lock);
 	if (gmu_talks) {
 		if (!hfi_send("\"Gen8 slumber\"", HFI_PREPARE_SLUMBER, slumber, 3)) {
 			printf("adreno: Gen8 HFI_PREPARE_SLUMBER was not acknowledged\n");
@@ -5223,6 +5292,7 @@ gen8_gmu_power_off(void)
 		}
 		gmu_talks = false;
 	}
+	lck_mtx_unlock(&adreno_hfi_lock);
 	if (gmu_runs) {
 		if (gmu.base != 0) {
 			g8_gmu_put("cm3_sysreset", G8_GMU_CM3_SYSRESET_W, 1);
@@ -5600,6 +5670,7 @@ gpu_va_size(void)
 
 static bool gpu_kept;
 static uint32_t gpu_fence;              /* the number of the last submission */
+static uint32_t gpu_committed_fence;    /* last committed submission fence (published atomically after ring_send) */
 static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
 static uint32_t gpu_timed_count;
@@ -5697,6 +5768,8 @@ static void gpu_block_stop(void);
  * next kernel's step 4 takes it down (stale_stop()). Boot-arg adreno_dirty=1 makes every ending
  * a panic's in this respect, to see that work.
  */
+static bool gpu_gov_quiesce(void);
+
 void
 hakios_gpu_stop(void)
 {
@@ -5704,6 +5777,11 @@ hakios_gpu_stop(void)
 		uint32_t waited = 0;
 
 		gpu_kept = false;                       /* (nothing more is taken) */
+		os_atomic_store(&gpu_committed_fence, 0u, release);
+		if (!gpu_gov_quiesce()) {               /* stop Gen8 DVFS thread before HFI_PREPARE_SLUMBER */
+			printf("adreno: gpu_gov thread did not stop before shutdown; leaving GPU powered for stale_stop\n");
+			return;
+		}
 		quiet = false;
 		/*
 		 * What the core has been given, it finishes first: told to slumber in the middle of a
@@ -6082,6 +6160,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			os_atomic_add(&gpu_total_ticks, ticks, relaxed);
 			gpu_timed_count++;
 		}
 	}
@@ -6239,7 +6318,177 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		gpu_fence = saved_fence;
 		return 0;
 	}
+	os_atomic_store(&gpu_committed_fence, gpu_fence, release);
+	os_atomic_store(&gpu_last_submit_at, mach_absolute_time(), relaxed);
+	os_atomic_inc(&gpu_submit_seq, relaxed);
 	return gpu_fence;
+}
+
+/* Change Gen8 GX OPP + DDR bus vote at runtime over HFI; returns true on GMU ACK. */
+static bool
+gen8_set_perf_level(uint32_t perf_idx)
+{
+	uint32_t khz, bw_vote, vote[4];
+	bool ok;
+
+	if (gpu_profile == NULL || perf_idx < 1 || perf_idx >= gpu_profile->speed_count) {
+		return false;
+	}
+	lck_mtx_lock(&adreno_hfi_lock);
+	if (!gpu_kept || gpu_gx_lost || !gmu_talks || !core_is_on || os_atomic_load(&gpu_gov_stop, acquire) != 0) {
+		lck_mtx_unlock(&adreno_hfi_lock);
+		return false;
+	}
+	if (perf_idx == gen8_active_perf_idx) {
+		lck_mtx_unlock(&adreno_hfi_lock);
+		return true;
+	}
+	khz = gpu_profile->speeds[perf_idx].khz;
+	bw_vote = 0xffff0000u | gen8_bw_idx_for_khz(khz);
+	vote[0] = 0;
+	vote[1] = 1;
+	vote[2] = perf_idx;
+	vote[3] = bw_vote;
+	ok = hfi_send_quiet(HFI_GX_BW_PERF_VOTE, vote, 4);
+	if (ok) {
+		gen8_active_perf_idx = perf_idx;
+		gen8_active_bw_vote = bw_vote;
+		core_khz = khz;
+	}
+	lck_mtx_unlock(&adreno_hfi_lock);
+	return ok;
+}
+
+#define GPU_GOV_MS      50u
+#define GPU_GOV_IDLE_MS 250u
+
+static void
+gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	const uint32_t min_idx = gpu_profile->default_speed;
+	const uint32_t max_idx = MAX(min_idx, gpu_gov_max_idx);
+	uint64_t prev_ticks = os_atomic_load(&gpu_total_ticks, relaxed);
+	uint32_t prev_seq = os_atomic_load(&gpu_submit_seq, relaxed);
+	uint32_t down_ticks = 0, failures = 0;
+
+	while (os_atomic_load(&gpu_gov_stop, acquire) == 0 && gpu_kept && !gpu_gx_lost) {
+		assert_wait_timeout(&gpu_gov_wake, THREAD_UNINT, GPU_GOV_MS, NSEC_PER_MSEC);
+		if (os_atomic_load(&gpu_gov_stop, acquire) != 0 || !gpu_kept || gpu_gx_lost) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			break;
+		}
+		thread_block(THREAD_CONTINUE_NULL);
+		if (os_atomic_load(&gpu_gov_stop, acquire) != 0 || !gpu_kept || gpu_gx_lost) {
+			break;
+		}
+		uint64_t ticks = os_atomic_load(&gpu_total_ticks, relaxed);
+		uint32_t seq = os_atomic_load(&gpu_submit_seq, relaxed);
+		uint64_t last_sub = os_atomic_load(&gpu_last_submit_at, relaxed);
+		uint32_t fence = os_atomic_load(&gpu_committed_fence, acquire);
+		uint64_t dticks = ticks - prev_ticks;
+		uint32_t dsub = seq - prev_seq;
+		bool active_now = fence != 0 && !hakios_gpu_done(fence);
+		uint64_t idle_ns = 0;
+		uint32_t busy_pct, cur = gen8_active_perf_idx, cap = max_idx, target = cur;
+		uint32_t th_of = 0, th_s = hakios_thermal_step(&th_of);
+
+		prev_ticks = ticks;
+		prev_seq = seq;
+		if (th_of != 0 && th_s != 0) {
+			uint32_t drop = (max_idx - min_idx) * MIN(th_s, th_of) / th_of;
+
+			cap = max_idx > min_idx + drop ? max_idx - drop : min_idx;
+		}
+		if (!active_now && last_sub != 0) {
+			uint64_t now = mach_absolute_time();
+
+			if (now > last_sub) {
+				absolutetime_to_nanoseconds(now - last_sub, &idle_ns);
+			}
+		}
+		busy_pct = (uint32_t)MIN(100ull, (dticks * 10ull / 192ull) * 100ull / (GPU_GOV_MS * 1000ull));
+		if (active_now && busy_pct < 60u) {
+			busy_pct = 60u;
+		}
+		if (!active_now && dsub == 0 && (last_sub == 0 || idle_ns >= (uint64_t)GPU_GOV_IDLE_MS * NSEC_PER_MSEC)) {
+			target = min_idx;
+			down_ticks = 0;
+		} else if (busy_pct >= 75u) {
+			target = cap;
+			down_ticks = 0;
+		} else if (busy_pct >= 45u || (dsub >= 10u && busy_pct >= 15u)) {
+			target = MIN(cap, cur + 3u);
+			down_ticks = 0;
+		} else if (busy_pct >= 25u) {
+			target = MIN(cap, cur + 2u);
+			down_ticks = 0;
+		} else if (busy_pct < 15u) {
+			if (++down_ticks >= 4u) {
+				target = cur > min_idx + 2u ? cur - 2u : min_idx;
+				down_ticks = 0;
+			}
+		} else {
+			down_ticks = 0;
+		}
+		if (target > cap) {
+			target = cap;
+		}
+		if (target < min_idx) {
+			target = min_idx;
+		}
+		if (target != cur) {
+			if (!gen8_set_perf_level(target)) {
+				if (++failures >= 3u) {
+					printf("adreno: gpu_gov: HFI vote failed %u times; stopping GPU DVFS at %u MHz\n",
+					    failures, core_khz / 1000);
+					break;
+				}
+			} else {
+				failures = 0;
+			}
+		}
+	}
+	os_atomic_store(&gpu_gov_running, 0, release);
+}
+
+static void
+gpu_gov_start(void)
+{
+	thread_t thread;
+
+	if (!is_gen8() || gpu_gov == 0 || gpu_profile == NULL || gpu_gov_max_idx <= gpu_profile->default_speed) {
+		return;
+	}
+	os_atomic_store(&gpu_gov_stop, 0, release);
+	os_atomic_store(&gpu_gov_running, 1, release);
+	if (kernel_thread_start(gpu_gov_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		printf("adreno: gpu_gov: Gen8 DVFS active (%u..%u MHz, idx %u..%u)\n",
+		    gpu_profile->speeds[gpu_profile->default_speed].khz / 1000,
+		    gpu_profile->speeds[gpu_gov_max_idx].khz / 1000,
+		    gpu_profile->default_speed, gpu_gov_max_idx);
+	} else {
+		os_atomic_store(&gpu_gov_running, 0, release);
+	}
+}
+
+static bool
+gpu_gov_quiesce(void)
+{
+	lck_mtx_lock(&adreno_hfi_lock);
+	os_atomic_store(&gpu_gov_stop, 1, release);
+	lck_mtx_unlock(&adreno_hfi_lock);
+	if (os_atomic_load(&gpu_gov_running, acquire) == 0) {
+		return true;
+	}
+	thread_wakeup(&gpu_gov_wake);
+	for (unsigned i = 0; i < 500 && os_atomic_load(&gpu_gov_running, acquire) != 0; i++) {
+		if (i > 0 && (i % 50u) == 0) {
+			thread_wakeup(&gpu_gov_wake);
+		}
+		sleep_ms(1);
+	}
+	return os_atomic_load(&gpu_gov_running, acquire) == 0;
 }
 
 /* where the command processor is in its two levels of command buffers (the GPU's addresses; 0: in none) */
@@ -6574,10 +6823,10 @@ display_probe(void)
 {
 	uint32_t saved_fine = fine, line, frame, shown, counting, frames[2], lines[2], bus;
 	uint64_t times[2];
+	struct block probe_intf = { "intf1", display->intf_page, 0x1000 };
 
 	step = newest_step = 0;
 	fine = 1;
-	disp_intf = (struct block){ "intf1", display->intf_page, 0x1000 };
 	announce("the display: has its clock controller its bus clock (gcc 0x127004; GCC answers always)");
 	if (get(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR) & CBCR_OFF) {
 		announce("turn the bus clock of the display's clock controller on (gcc 0x127004 bit 0: THE ONE WRITE)");
@@ -6616,22 +6865,22 @@ display_probe(void)
 		goto out;
 	}
 	announce("the timing of the interface the panel hangs on (NOT READ BEFORE)");
-	get(&disp_intf, "timing_engine_en", INTF_TIMING_ENGINE_EN);
-	line = get(&disp_intf, "hsync_ctl", INTF_HSYNC_CTL) >> 16;
-	frame = get(&disp_intf, "vsync_period", INTF_VSYNC_PERIOD);
-	shown = get(&disp_intf, "display_v_end", INTF_DISPLAY_V_END) - get(&disp_intf, "display_v_start", INTF_DISPLAY_V_START);
-	get(&disp_intf, "display_hctl", INTF_DISPLAY_HCTL);
-	counting = get(&disp_intf, "frame_line_count_en", INTF_FRAME_LINE_COUNT_EN);
-	frames[0] = get(&disp_intf, "frame_count", INTF_FRAME_COUNT);
-	lines[0] = get(&disp_intf, "line_count", INTF_LINE_COUNT);
+	get(&probe_intf, "timing_engine_en", INTF_TIMING_ENGINE_EN);
+	line = get(&probe_intf, "hsync_ctl", INTF_HSYNC_CTL) >> 16;
+	frame = get(&probe_intf, "vsync_period", INTF_VSYNC_PERIOD);
+	shown = get(&probe_intf, "display_v_end", INTF_DISPLAY_V_END) - get(&probe_intf, "display_v_start", INTF_DISPLAY_V_START);
+	get(&probe_intf, "display_hctl", INTF_DISPLAY_HCTL);
+	counting = get(&probe_intf, "frame_line_count_en", INTF_FRAME_LINE_COUNT_EN);
+	frames[0] = get(&probe_intf, "frame_count", INTF_FRAME_COUNT);
+	lines[0] = get(&probe_intf, "line_count", INTF_LINE_COUNT);
 	/* the two counters together, twice, a second apart by our own clock */
 	quiet = true;
 	for (int i = 0, again = 0; i < 2; i++) {
-		frames[i] = rd(disp_intf.base + INTF_FRAME_COUNT);
-		lines[i] = rd(disp_intf.base + INTF_LINE_COUNT);
+		frames[i] = rd(probe_intf.base + INTF_FRAME_COUNT);
+		lines[i] = rd(probe_intf.base + INTF_LINE_COUNT);
 		absolutetime_to_nanoseconds(mach_absolute_time(), &times[i]);
 		/* (a frame began between the two reads: once more; but not for ever, for a counter that never holds still) */
-		if (rd(disp_intf.base + INTF_FRAME_COUNT) != frames[i] && again++ < 16) {
+		if (rd(probe_intf.base + INTF_FRAME_COUNT) != frames[i] && again++ < 16) {
 			i--;
 			continue;
 		}
@@ -6660,18 +6909,16 @@ display_probe(void)
 		uint64_t nanos;
 
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nanos);
-		printf("adreno: 0: the scan: at %llu us line %u of frame %u\n", nanos / 1000 % 1000000, rd(disp_intf.base + INTF_LINE_COUNT),
-		    rd(disp_intf.base + INTF_FRAME_COUNT));
+		printf("adreno: 0: the scan: at %llu us line %u of frame %u\n", nanos / 1000 % 1000000, rd(probe_intf.base + INTF_LINE_COUNT),
+		    rd(probe_intf.base + INTF_FRAME_COUNT));
 		sleep_us(1300);
 	}
 	/*
 	 * Who reads the framebuffer: the source pipes' fetch (their address, sizes, format, stride), the control path's
-	 * layer and flush registers and the first mixer's stages -- for showing a frame by its address (flipping) rather
-	 * than by writing it into the one buffer the firmware set going. The blocks as the device tree's sde node gives
-	 * them, from the display block at 0xae00000: sspp vig0 0x5000, dma0-2 0x25000 0x27000 0x29000; ctl0 0x16000;
-	 * mixer0 0x45000. Reads only.
+	 * layer and flush registers and the mixers' stages -- for showing a frame by its address (flipping) rather
+	 * than by writing it into the one buffer the firmware set going. Reads only (except DPU 7 clk force-on/restore).
 	 */
-	{
+	if ((display->intf_page & 0xff000000u) == 0x0a000000u) {
 		/* (a pipe that is not fetching has its clock gated by the hardware, and a read of it hangs the bus -- dma1 in
 		 * 202436-run.log, dma0 in 204350-run.log, which had answered once: the gating follows the pipe's idling. So each
 		 * pipe's clock is forced on first, as Linux's dpu_hw_top setup_clk_force_ctrl does it -- the device tree's
@@ -6725,6 +6972,96 @@ display_probe(void)
 			get(&lm0, "stage_op", 0x20 + 0x18 * stage);
 			get(&lm0, "stage_fg_alpha", 0x24 + 0x18 * stage);
 			get(&lm0, "stage_bg_alpha", 0x28 + 0x18 * stage);
+		}
+	} else if (display->intf_page == 0x0998f000u) {
+		/*
+		 * SM8850 (kaanapali) DPU 13.0 read-only topology probe (verified against phone.dts and upstream Linux
+		 * dpu_13_0_kaanapali.h, dpu_hw_ctl.c, dpu_hw_lm.c, dpu_hw_sspp_v13.c, dpu_hw_intf.c, dpu_hw_interrupts.c).
+		 * Reads ctl0 first and only touches layer mixers and SSPP pipes already reported active by ctl0 so
+		 * idle/clock-gated pipes are never read. Zero writes.
+		 */
+		static struct block ctl0 = { "ctl0", 0x09820000, 0x1000 };
+		static struct block lms[2] = { { "lm0", 0x09904000, 0x1000 }, { "lm1", 0x0990c000, 0x1000 } };
+		static struct { struct block blk; uint32_t bit; bool has_scaler; } sspps[10] = {
+			{ { "sspp_vig0", 0x0982c000, 0x4000 }, 16, true },
+			{ { "sspp_vig1", 0x09835000, 0x4000 }, 17, true },
+			{ { "sspp_vig2", 0x0983e000, 0x4000 }, 18, true },
+			{ { "sspp_vig3", 0x09847000, 0x4000 }, 19, true },
+			{ { "sspp_dma0", 0x09898000, 0x4000 }, 0, false },
+			{ { "sspp_dma1", 0x098a1000, 0x4000 }, 1, false },
+			{ { "sspp_dma2", 0x098aa000, 0x4000 }, 2, false },
+			{ { "sspp_dma3", 0x098b3000, 0x4000 }, 3, false },
+			{ { "sspp_dma4", 0x098bc000, 0x4000 }, 4, false },
+			{ { "sspp_dma5", 0x098c5000, 0x4000 }, 5, false },
+		};
+		static const struct { const char *name; uint32_t at; } ctl_regs[] = {
+			{ "top", 0x014 }, { "flush", 0x018 }, { "start", 0x01c }, { "prepare", 0x0d0 },
+			{ "merge_3d_active", 0x0e4 }, { "dsc_active", 0x0e8 }, { "intf_active", 0x0f4 },
+			{ "fetch_pipe_active", 0x0fc }, { "intf_flush", 0x110 }, { "pipe_active", 0x12c },
+			{ "layer_active", 0x130 }, { "intf_master", 0x134 },
+		};
+		static const struct { const char *name; uint32_t at; } rec0_regs[] = {
+			{ "rec0_src_format", 0x1000 }, { "rec0_src_unpack", 0x1004 }, { "rec0_src_op_mode", 0x1008 },
+			{ "rec0_src_img_size", 0x1010 }, { "rec0_src_size", 0x1014 }, { "rec0_src_xy", 0x1018 },
+			{ "rec0_out_size", 0x101c }, { "rec0_out_xy", 0x1020 }, { "rec0_sw_pix_ext_lr", 0x1024 },
+			{ "rec0_sw_pix_ext_tb", 0x1028 }, { "rec0_src0_addr", 0x104c }, { "rec0_src_ystride0", 0x105c },
+			{ "rec0_current_src0_addr", 0x1064 }, { "rec0_fetch_pipe_active", 0x10c8 },
+		};
+		uint32_t fetch_active = 0, pipe_active = 0, layer_active = 0;
+
+		announce("SM8850 DPU 13.0 read-only probe: intf1 tear/intr, ctl0, active mixers and active SSPPs");
+		get(&probe_intf, "intr_status", 0x1c4);
+		get(&probe_intf, "tear_check_en", 0x284);
+		get(&probe_intf, "autorefresh_config", 0x2b4);
+		for (unsigned r = 0; r < sizeof(ctl_regs) / sizeof(ctl_regs[0]); r++) {
+			uint32_t val = get(&ctl0, ctl_regs[r].name, ctl_regs[r].at);
+
+			if (ctl_regs[r].at == 0x0fc) {
+				fetch_active = val;
+			} else if (ctl_regs[r].at == 0x12c) {
+				pipe_active = val;
+			} else if (ctl_regs[r].at == 0x130) {
+				layer_active = val;
+			}
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			if ((layer_active & (1u << i)) == 0) {
+				continue;
+			}
+			get(&lms[i], "op_mode", 0x00);
+			get(&lms[i], "out_size", 0x04);
+			get(&lms[i], "bg_src_sel_v12", 0x14);
+			get(&lms[i], "border_color_0_v12", 0x1c);
+			for (unsigned stage = 0; stage < 2; stage++) {
+				get(&lms[i], "stage_op", 0x40 + 0x30 * stage);
+				get(&lms[i], "stage_fg_src_sel_v12", 0x44 + 0x30 * stage);
+			}
+		}
+		const uint32_t active_pipes = fetch_active | pipe_active;
+		for (unsigned i = 0; i < sizeof(sspps) / sizeof(sspps[0]); i++) {
+			if ((active_pipes & (1u << sspps[i].bit)) == 0) {
+				continue;
+			}
+			get(&sspps[i].blk, "cmn_clk_ctrl", 0x0000);
+			get(&sspps[i].blk, "cmn_clk_status", 0x0004);
+			uint32_t multi = get(&sspps[i].blk, "cmn_multi_rec_op_mode", 0x0010);
+			get(&sspps[i].blk, "cmn_status", 0x0044);
+			for (unsigned r = 0; r < sizeof(rec0_regs) / sizeof(rec0_regs[0]); r++) {
+				get(&sspps[i].blk, rec0_regs[r].name, rec0_regs[r].at);
+			}
+			if (multi != 0) {
+				get(&sspps[i].blk, "rec1_src_size", 0x3014);
+				get(&sspps[i].blk, "rec1_src_xy", 0x3018);
+				get(&sspps[i].blk, "rec1_out_size", 0x301c);
+				get(&sspps[i].blk, "rec1_out_xy", 0x3020);
+				get(&sspps[i].blk, "rec1_src0_addr", 0x304c);
+				get(&sspps[i].blk, "rec1_src_ystride0", 0x305c);
+				get(&sspps[i].blk, "rec1_current_src0_addr", 0x3064);
+			}
+			if (sspps[i].has_scaler) {
+				get(&sspps[i].blk, "qseed_version", 0x2000);
+				get(&sspps[i].blk, "qseed_op_mode", 0x2004);
+			}
 		}
 	}
 out:
@@ -6802,7 +7139,7 @@ hakios_display_scan_start(void)
 bool
 hakios_display_scan(uint32_t *frame, uint32_t *line)
 {
-	if (!scan_ready) {
+	if (!scan_ready || disp_intf.base == 0) {
 		return false;
 	}
 	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
@@ -6953,6 +7290,7 @@ hakios_adreno_init(void)
 			} else printf("display-clocks: upstream clock disabled; not reading DISPCC\n");
 		}
 	}
+	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
 		if (display_layout_known()) {
 			display_probe();
@@ -7032,6 +7370,7 @@ hakios_adreno_init(void)
 				    gpu_va);
 			}
 			HakiosGPUStart();
+			gpu_gov_start();
 			return;
 		}
 		if (!by_itself) {

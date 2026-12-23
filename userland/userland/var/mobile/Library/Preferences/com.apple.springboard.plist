@@ -4,10 +4,16 @@
 <dict>
 	<key>BKNoWatchdogs</key>
 	<true/>
+	<key>CCUIUserInvocationCount</key>
+	<integer>10</integer>
 	<key>FBLaunchWatchdogScale</key>
 	<real>20</real>
 	<key>SBAutoLockTime</key>
 	<integer>-1</integer>
+	<key>SBCoverSheetGesturalDismissalCount</key>
+	<integer>10</integer>
+	<key>SBCoverSheetGrabberSuccessfulPullCount</key>
+	<integer>10</integer>
 	<key>SBShowBatteryPercentage</key>
 	<true/>
 </dict>

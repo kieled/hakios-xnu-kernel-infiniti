@@ -17,10 +17,12 @@ extern char log_text[];
 
 #define SHMEM_PA        0x80a40000ul            /* (workbench/devices/phone-keys/soc.dtsi) */
 #define MAILBOX_PA      0x1c900000ul
+#define FC_PA           0x1c910000ul            /* fake fastchannel page for host tests */
 #define DOORBELL        0x208
 
 static _Alignas(64) volatile uint32_t shmem[0x80 / 4];
 static _Alignas(64) volatile uint32_t mailbox[0x1000 / 4];
+static _Alignas(4096) volatile uint32_t fc_page[0x1000 / 4];
 static unsigned mapped_elsewhere;
 static volatile unsigned doorbell_at = DOORBELL;        /* where the firmware listens: the board's doorbell */
 static bool mailbox_unmapped;           /* the mailbox's mapping fails */
@@ -33,6 +35,9 @@ ml_io_map(vm_offset_t phys, vm_size_t size)
 	}
 	if (phys == MAILBOX_PA && size <= sizeof(mailbox) && !mailbox_unmapped) {
 		return (vm_offset_t)mailbox;
+	}
+	if (phys == FC_PA && size <= sizeof(fc_page)) {
+		return (vm_offset_t)fc_page;
 	}
 	mapped_elsewhere++;
 	fprintf(stderr, "MODEL: %#lx mapped, which is not the channel\n", (unsigned long)phys);
@@ -57,7 +62,11 @@ static bool level_fails_after_a_set;    /* a level asked for once one has been s
 static int refuse_first_set_of = -1;    /* a domain whose first level set is refused (and the level left) */
 static int not_indexed = -1;            /* a domain whose attributes say no level indexing */
 static int ignore_above_sustained = -1; /* a domain whose firmware ignores requests above sustained (returns status 0) */
+static int ignore_all_sets_of = -1;     /* a domain whose firmware silently ignores all level sets (returns status 0) */
 static uint32_t sustained_override[4];  /* non-zero: custom sustained level returned in attr[3] */
+static bool fc_enabled_model;           /* if true, firmware answers DESCRIBE_FASTCHANNEL (0xb) with fc_reply */
+static uint32_t fc_reply[11];
+static unsigned fc_reply_words;
 
 static void
 answer(uint32_t status, const uint32_t *words, unsigned n)
@@ -122,7 +131,7 @@ firmware(void *unused __unused)
 			uint32_t want = shmem[0x20 / 4];
 			uint32_t sust = sustained_override[in] ? sustained_override[in] : (20 + in);
 
-			if ((int)in != ignore_above_sustained || want <= sust) {
+			if ((int)in != ignore_all_sets_of && ((int)in != ignore_above_sustained || want <= sust)) {
 				levels[in] = want;
 			}
 			sets++;
@@ -141,6 +150,14 @@ firmware(void *unused __unused)
 			}
 
 			answer(0, limits, 2);
+		} else if (message == 0xb && fc_enabled_model) {
+			uint32_t msg_id = shmem[0x20 / 4];
+
+			if (in == 0 && msg_id == 0x7) {
+				answer(0, fc_reply, fc_reply_words);
+			} else {
+				answer((uint32_t)-1, NULL, 0);
+			}
 		} else {
 			answer((uint32_t)-1, NULL, 0);
 		}
@@ -615,6 +632,124 @@ sustained_fallback_when_boost_ignored(void)
 	CHECK(levels[1] == 1001, "quiesce returns domain 1 to found level: %u", levels[1]);
 }
 
+/* SM8850 prime-cluster case when firmware silently ignores both boost and sustained sets (returns status 0):
+ * driver clamps scmi_top and scmi_now to found so thermal does not count phantom steps and quiesce skips it */
+static void
+ignores_all_sets_clamps_top(void)
+{
+	uint32_t found = 0, top = 0;
+
+	channel();
+	ignore_all_sets_of = 1;
+	sustained_override[1] = 2500;
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+	CHECK(levels[0] == 3000 && levels[1] == 1001 && levels[2] == 3002,
+	    "domain 1 stayed at boot level: %u %u %u", levels[0], levels[1], levels[2]);
+	CHECK(hakios_scmi_perf_domain(1, &found, &top) && found == 1001 && top == 1001,
+	    "domain 1 top clamped to found: %u..%u", found, top);
+	CHECK(scmi_now[1] == 1001, "domain 1 cached level reset to found: %u", scmi_now[1]);
+	/* thermal's first step down must not ask to raise domain 1 */
+	CHECK(th_row(top, found, 1) == 1001, "thermal step stays at found");
+	unsigned sets_before_quiesce = sets;
+	hakios_scmi_perf_quiesce();
+	CHECK(sets == sets_before_quiesce + 2 && levels[0] == 1000 && levels[1] == 1001 && levels[2] == 1002,
+	    "quiesce only resets raised domains 0 and 2: %u sets (%u before)", sets, sets_before_quiesce);
+}
+
+/* governor API scales below found down to firmware min, skips duplicate sets, and quiesce still restores found */
+static void
+gov_set_scales_below_found_and_quiesces(void)
+{
+	uint32_t min_lvl = 0, found = 0, top = 0, khz = 0;
+
+	channel();
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+	CHECK(hakios_scmi_perf_gov_domain(0, &min_lvl, &found, &top, &khz) &&
+	    min_lvl == 300 && found == 1000 && top == 3000 && khz == 2000000,
+	    "gov domain 0: %u %u %u %u", min_lvl, found, top, khz);
+	CHECK(hakios_scmi_perf_gov_set(0, 100) == 0 && levels[0] == 300 && hakios_scmi_perf_now(0) == 300,
+	    "clamped to firmware min 300: %u", levels[0]);
+	unsigned sets_after_min = sets;
+	CHECK(hakios_scmi_perf_gov_set(0, 300) == 0 && sets == sets_after_min,
+	    "duplicate gov_set is a no-op: %u vs %u", sets, sets_after_min);
+	hakios_scmi_perf_quiesce();
+	CHECK(levels[0] == 1000, "quiesce restores found level 1000 from below-found 300: %u", levels[0]);
+}
+
+/* domain booted at its top yet verified downward scaling: scmi_floor drops to scmi_min so thermal=2
+ * (even with cpu_gov=0) can throttle below boot level while quiesce still restores scmi_found */
+static void
+boot_at_top_scales_down_allows_thermal(void)
+{
+	uint32_t min_lvl = 0, found = 0, top = 0;
+
+	channel();
+	top_at_level = 0;                       /* domain 0 boots at its ceiling (1000), min=300 */
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+	CHECK(hakios_scmi_perf_domain(0, &found, &top) && found == 1000 && top == 1000, "found==top==1000: %u %u", found, top);
+	CHECK(hakios_scmi_perf_gov_domain(0, &min_lvl, NULL, NULL, NULL) && min_lvl == 300,
+	    "downward probe verified scalable down to 300: %u", min_lvl);
+	CHECK(hakios_scmi_perf_set(0, 700) == 0 && levels[0] == 700,
+	    "thermal set throttles below boot ceiling to 700: %u", levels[0]);
+	hakios_scmi_perf_quiesce();
+	CHECK(levels[0] == 1000, "quiesce still restores boot level 1000: %u", levels[0]);
+}
+
+/* fastchannel validation: unaligned addresses and incomplete doorbell replies are rejected; valid 32-bit FC works */
+static void
+fastchannel_validation(void)
+{
+	const char *which = getenv("SCMI_CASE");
+	unsigned i = which ? (unsigned)atoi(which) : 0;
+
+	channel();
+	fc_enabled_model = true;
+	memset(fc_reply, 0, sizeof(fc_reply));
+	fc_reply[1] = 2000;                     /* rate limit 2000 us */
+	fc_reply[4] = 4;                        /* size 4 bytes */
+	if (i == 0) {
+		/* Unaligned fastchannel register address must be rejected without mapping */
+		fc_reply[0] = 0;                /* no doorbell */
+		fc_reply[2] = (uint32_t)(FC_PA + 2);
+		fc_reply_words = 5;
+	} else if (i == 1) {
+		/* Doorbell advertised (bit 0) but reply truncated (< 11 words) -> rejected */
+		fc_reply[0] = 1 | (2u << 1);    /* has_db, 32-bit width */
+		fc_reply[2] = (uint32_t)(FC_PA + 0x10);
+		fc_reply[5] = (uint32_t)(FC_PA + 0x20);
+		fc_reply_words = 7;
+	} else if (i == 2) {
+		/* Doorbell advertised with upper 32 bits in set mask -> rejected */
+		fc_reply[0] = 1 | (2u << 1);
+		fc_reply[2] = (uint32_t)(FC_PA + 0x10);
+		fc_reply[5] = (uint32_t)(FC_PA + 0x20);
+		fc_reply[7] = 1;
+		fc_reply[8] = 1;                /* high 32 bits non-zero */
+		fc_reply_words = 11;
+	} else {
+		/* Valid aligned fastchannel with complete 32-bit doorbell */
+		fc_reply[0] = 1 | (2u << 1);
+		fc_reply[2] = (uint32_t)(FC_PA + 0x10);
+		fc_reply[5] = (uint32_t)(FC_PA + 0x20);
+		fc_reply[7] = 0x1;
+		fc_reply[9] = 0x0;
+		fc_reply_words = 11;
+	}
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+	if (i < 3) {
+		CHECK(scmi_fc_set[0] == 0, "case %u: malformed fastchannel rejected", i);
+		CHECK(mapped_elsewhere == 0, "case %u: nothing unexpected mapped", i);
+	} else {
+		CHECK(scmi_fc_set[0] != 0 && scmi_fc_db[0] != 0, "valid fastchannel mapped");
+		CHECK(fc_page[0x10 / 4] == 3000 && fc_page[0x20 / 4] == 1,
+		    "fastchannel wrote level %u and rang doorbell %#x", fc_page[0x10 / 4], fc_page[0x20 / 4]);
+	}
+}
+
 /* (the board is looked up once a process: another board is another scenario) */
 static void
 board_without_it(void)
@@ -648,6 +783,10 @@ main(int argc, char **argv)
 		{ "not_indexed_not_handed_on", not_indexed_not_handed_on, 1 },
 		{ "quiesce_with_the_channel_left_busy", quiesce_with_the_channel_left_busy, 1 },
 		{ "sustained_fallback_when_boost_ignored", sustained_fallback_when_boost_ignored, 1 },
+		{ "ignores_all_sets_clamps_top", ignores_all_sets_clamps_top, 1 },
+		{ "gov_set_scales_below_found_and_quiesces", gov_set_scales_below_found_and_quiesces, 1 },
+		{ "boot_at_top_scales_down_allows_thermal", boot_at_top_scales_down_allows_thermal, 1 },
+		{ "fastchannel_validation", fastchannel_validation, 4 },
 	};
 
 	if (argc < 2) {

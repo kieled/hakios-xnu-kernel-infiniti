@@ -51,6 +51,8 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+/* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
+#define IOLog(...) hakios_tl(__VA_ARGS__)
 
 extern "C" {
 /* bsd/dev/board/adreno.c ("the GPU kept on"; declared in bsd/sys/board/input.h, which is not seen from here) */
@@ -334,7 +336,6 @@ blameSay(const char * format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	loader_log_line(line);
 	IOLog("%s", line);
 }
 
@@ -2132,7 +2133,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
-			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			} else if (seed == b->seed && !b->seen && (s->scanoutPhys != 0 || began - b->pushed < again)) {
 				continue;
 			} else {
 				b->seed = seed;

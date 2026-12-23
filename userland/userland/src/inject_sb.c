@@ -1267,13 +1267,22 @@ typedef struct {
 } frame_rate_range;
 
 static id (*original_display_link_with)(id self, SEL selector, id target, SEL action);
+static id (*original_display_link_with_display)(id self, SEL selector, id display, id target, SEL action);
+static id (*original_screen_display_link_with)(id self, SEL selector, id target, SEL action);
 static void (*original_set_fps)(id self, SEL selector, long fps);
 static void (*original_set_range)(id self, SEL selector, frame_rate_range range);
-static bool dl_say, dl_max = true;
-static unsigned dl_said;
+static bool dl_say, dl_max = true, clock_1hz = true;
+static unsigned dl_said, clock_1hz_said;
 #define DL_SAY_MAX 300
 #define DL_FULL_FOR "UIViewInProcessAnimationManager"
 static char dl_full;                    /* the key of the mark a display link made for DL_FULL_FOR carries */
+static char dl_clock;                   /* mark on SpringBoard's Clock icon display link (throttled 10 Hz -> 1 Hz) */
+
+static bool
+is_clock_link(id link)
+{
+	return clock_1hz && link != NULL && objc_getAssociatedObject(link, &dl_clock) != NULL;
+}
 
 /* (a mark on the link itself: UIKit makes one of these for every animation, and a list of them filled up at once) */
 static bool
@@ -1297,19 +1306,55 @@ caller(const void *address, char *buffer, size_t size)
 	return buffer;
 }
 
-static id
-display_link_with(id self, SEL selector, id target, SEL action)
+static bool
+is_clock_target_class(const char *cls)
 {
-	id link = original_display_link_with(self, selector, target, action);
+	return cls != NULL && (strcmp(cls, "SBUIPreciseClockTimer") == 0 ||
+	    strcmp(cls, "SBHClockApplicationIconImageView") == 0 ||
+	    strcmp(cls, "SBClockApplicationIconImageView") == 0);
+}
+
+static void
+mark_display_link(id link, id target, SEL action, const void *caller_address)
+{
 	char who[256];
 
 	if (link != NULL && target != NULL && strcmp(object_getClassName(target), DL_FULL_FOR) == 0) {
 		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
 	}
+	if (clock_1hz && link != NULL && target != NULL && is_clock_target_class(object_getClassName(target))) {
+		objc_setAssociatedObject(link, &dl_clock, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+	}
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p made for -[%s %s] by %s\n", (void *)link, target ? object_getClassName(target) : "nil",
-		    action ? sel_getName(action) : "", caller(__builtin_return_address(0), who, sizeof(who)));
+		    action ? sel_getName(action) : "", caller(caller_address, who, sizeof(who)));
 	}
+}
+
+static id
+display_link_with(id self, SEL selector, id target, SEL action)
+{
+	id link = original_display_link_with(self, selector, target, action);
+
+	mark_display_link(link, target, action, __builtin_return_address(0));
+	return link;
+}
+
+static id
+display_link_with_display(id self, SEL selector, id display, id target, SEL action)
+{
+	id link = original_display_link_with_display(self, selector, display, target, action);
+
+	mark_display_link(link, target, action, __builtin_return_address(0));
+	return link;
+}
+
+static id
+screen_display_link_with(id self, SEL selector, id target, SEL action)
+{
+	id link = original_screen_display_link_with(self, selector, target, action);
+
+	mark_display_link(link, target, action, __builtin_return_address(0));
 	return link;
 }
 
@@ -1340,6 +1385,13 @@ set_fps(id self, SEL selector, long fps)
 
 	mark_animationkit_link(self, __builtin_return_address(0));
 
+	if (clock_1hz && !full_rate(self) && is_clock_link(self) && fps > 1 && fps <= 15) {
+		if (clock_1hz_said++ < 4) {
+			say("hakios: display link %p throttled %ld -> 1 Hz (clock_1hz=0: as it was) by %s\n", (void *)self, fps,
+			    caller(__builtin_return_address(0), who, sizeof(who)));
+		}
+		fps = 1;
+	}
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p asked for %ld a second%s by %s\n", (void *)self, fps, full_rate(self) ? " (dropped)" : "",
 		    caller(__builtin_return_address(0), who, sizeof(who)));
@@ -1351,12 +1403,22 @@ static void
 set_range(id self, SEL selector, frame_rate_range range)
 {
 	char who[256];
+	void *ret = __builtin_return_address(0);
 
-	mark_animationkit_link(self, __builtin_return_address(0));
+	mark_animationkit_link(self, ret);
 
+	if (clock_1hz && !full_rate(self) && is_clock_link(self) &&
+	    ((range.preferred > 1.0f && range.preferred <= 15.0f) ||
+	     (range.preferred == 0.0f && range.maximum > 1.0f && range.maximum <= 15.0f))) {
+		if (clock_1hz_said++ < 8) {
+			say("hakios: display link %p range %.0f..%.0f (%.0f) throttled -> 1 Hz (clock_1hz=0: as it was) by %s\n",
+			    (void *)self, range.minimum, range.maximum, range.preferred, caller(ret, who, sizeof(who)));
+		}
+		range = (frame_rate_range){ 1.0f, 1.0f, 1.0f };
+	}
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p asked for %.0f..%.0f, %.0f a second%s by %s\n", (void *)self, range.minimum,
-		    range.maximum, range.preferred, full_rate(self) ? " (dropped)" : "", caller(__builtin_return_address(0), who, sizeof(who)));
+		    range.maximum, range.preferred, full_rate(self) ? " (dropped)" : "", caller(ret, who, sizeof(who)));
 	}
 	if (full_rate(self)) {
 		range = (frame_rate_range){ 0, 0, 0 };
@@ -1389,13 +1451,31 @@ add_animation_full_rate(id self, SEL selector, id animation, id key)
 	SEL range_of = sel_registerName("preferredFrameRateRange"), set_range_of = sel_registerName("setPreferredFrameRateRange:");
 
 	if (animation != NULL && class_respondsToSelector(object_getClass(animation), set_range_of)) {
+		const char *cls = object_getClassName(animation);
+		double dur = ((double (*)(id, SEL))objc_msgSend)(animation, sel_registerName("duration"));
+		float rep = ((float (*)(id, SEL))objc_msgSend)(animation, sel_registerName("repeatCount"));
+		double rep_dur = ((double (*)(id, SEL))objc_msgSend)(animation, sel_registerName("repeatDuration"));
 		frame_rate_range asked = ((frame_rate_range (*)(id, SEL))objc_msgSend)(animation, range_of);
+		/*
+		 * Never boost match-move / match-property constraints (duration == inf), infinite/repeating
+		 * ambient animations, or CoverSheet's repeating Lock Screen teachable-moment coaching
+		 * animations (kCSHomeAffordanceNormalAnimation / kCSHomeAffordanceResetAnimation: 3 x 4 s
+		 * every 15 s) to 80..120 Hz: overriding their {0,0,0} range forces CoreAnimation to keep
+		 * compositing an idle Lock Screen or Home Screen at 120 FPS. Leave dur == 0.0 eligible
+		 * since CAAnimation.duration == 0 inherits CATransaction's default finite duration (0.25 s).
+		 */
+		const char *key_s = key != NULL ? text_of(key) : "";
+		bool continuous = strcmp(cls, "CAMatchMoveAnimation") == 0 || strcmp(cls, "CAMatchPropertyAnimation") == 0 ||
+		    strncmp(key_s, "kCSHomeAffordance", 17) == 0 ||
+		    !isfinite(dur) || dur < 0.0 || dur > 10.0 || rep > 1.0f || rep_dur > 0.0;
 
-		if (dl_say && anim_said++ < 40) {
-			say("hakios: animation %s (%s) asked for %.0f..%.0f, %.0f a second\n", object_getClassName(animation),
-			    key != NULL ? text_of(key) : "", asked.minimum, asked.maximum, asked.preferred);
+		if (dl_say && anim_said++ < 150) {
+			say("hakios: animation %s (%s) on %s dur=%.2f rep=%.1f repDur=%.1f asked for %.0f..%.0f, %.0f a second%s\n",
+			    cls, key_s,
+			    self != NULL ? object_getClassName(self) : "nil", dur, rep, rep_dur,
+			    asked.minimum, asked.maximum, asked.preferred, continuous ? " (left alone)" : "");
 		}
-		if (asked.maximum == 0 || asked.maximum < 120 || asked.minimum < 80) {
+		if (!continuous && (asked.maximum == 0 || asked.maximum < 120 || asked.minimum < 80)) {
 			id copy = SEND(id, animation, "copy");
 
 			((void (*)(id, SEL, frame_rate_range))objc_msgSend)(copy, set_range_of, (frame_rate_range){ 80, 120, 120 });
@@ -1446,21 +1526,32 @@ display_link_rates(void)
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
 	Class link = objc_getClass("CADisplayLink");
-	Method made, fps, range;
+	Class screen = objc_getClass("UIScreen");
+	Method made, made_disp, made_screen = NULL, fps, range;
 
 	if (link == NULL || sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
 		return;
 	}
 	dl_say = boot_arg(arguments, "touch_lat=1");
 	dl_max = !boot_arg(arguments, "dl_max=0");
+	clock_1hz = !boot_arg(arguments, "clock_1hz=0");
 	animation_rates(arguments);
-	if (!dl_say && !dl_max) {
+	if (!dl_say && !dl_max && !clock_1hz) {
 		return;
 	}
 	/* (in each, the original is kept before the replacement is set: another thread can call it at once) */
 	if ((made = class_getClassMethod(link, sel_registerName("displayLinkWithTarget:selector:"))) != NULL) {
 		original_display_link_with = (id (*)(id, SEL, id, SEL))method_getImplementation(made);
 		method_setImplementation(made, (IMP)display_link_with);
+	}
+	if ((made_disp = class_getClassMethod(link, sel_registerName("displayLinkWithDisplay:target:selector:"))) != NULL) {
+		original_display_link_with_display = (id (*)(id, SEL, id, id, SEL))method_getImplementation(made_disp);
+		method_setImplementation(made_disp, (IMP)display_link_with_display);
+	}
+	if (screen != NULL &&
+	    (made_screen = class_getInstanceMethod(screen, sel_registerName("displayLinkWithTarget:selector:"))) != NULL) {
+		original_screen_display_link_with = (id (*)(id, SEL, id, SEL))method_getImplementation(made_screen);
+		method_setImplementation(made_screen, (IMP)screen_display_link_with);
 	}
 	if ((fps = class_getInstanceMethod(link, sel_registerName("setPreferredFramesPerSecond:"))) != NULL) {
 		original_set_fps = (void (*)(id, SEL, long))method_getImplementation(fps);
@@ -1477,7 +1568,9 @@ display_link_rates(void)
 		original_set_range = (void (*)(id, SEL, frame_rate_range))method_getImplementation(range);
 		method_setImplementation(range, (IMP)set_range);
 	}
-	say("hakios: display links: made %s, fps %s, range %s%s\n", made ? "ok" : "NO", fps ? "ok" : "NO", range ? "ok" : "NO",
+	say("hakios: display links: made %s/%s/%s, fps %s, range %s%s\n",
+	    made ? "ok" : "NO", made_disp ? "ok" : "NO", made_screen ? "ok" : "NO",
+	    fps ? "ok" : "NO", range ? "ok" : "NO",
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 

@@ -240,6 +240,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
+/hakios/lib/libhakios-ids.dylib identityservicesd
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)

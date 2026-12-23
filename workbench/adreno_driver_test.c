@@ -215,6 +215,7 @@ void HakiosGPUStart(void) {}
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
+uint32_t hakios_thermal_step(uint32_t *of) { if (of != NULL) { *of = 0; } return 0; }
 void hakios_tl(const char *format __unused, ...) {}
 
 /* the small image's files: none, unless a scenario puts one there */

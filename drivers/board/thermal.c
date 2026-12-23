@@ -65,7 +65,11 @@ extern void hakios_backlight_set_cap(uint32_t level);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t hakios_adreno_core_mhz(void);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
+extern int hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uint32_t *found, uint32_t *top,
+    uint32_t *sustained_khz);
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+extern uint32_t hakios_scmi_perf_now(unsigned domain);
+extern bool hakios_cpufreq_scmi_gov_domain(unsigned domain);
 
 #define say hakios_say
 
@@ -189,6 +193,15 @@ tell_look(int32_t t, unsigned which)
 		al += (size_t)snprintf(limits + al, sizeof(limits) - al, "%s%u", d ? "," : "", CPUFREQ_HW_XO_KHZ * (rd(epss[d] + layout->limit) & layout->limit_mask) / 1000);
 		aa += (size_t)snprintf(asked + aa, sizeof(asked) - aa, "%s%u", d ? "," : "", row_mhz(d, rd(epss[d] + layout->perf_state)));
 	}
+	if (scmi && aa == 0) {
+		for (unsigned d = 0; d < groups; d++) {
+			uint32_t cur = hakios_scmi_perf_now(d);
+
+			if (cur != UINT32_MAX) {
+				aa += (size_t)snprintf(asked + aa, sizeof(asked) - aa, "%sL%u", d ? "," : "", cur);
+			}
+		}
+	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	hakios_tl("tl: h at %llu hottest %d sensor %u limit %s asked %s gpu %u\n", now_ns / 1000, t, which,
 	    limits[0] ? limits : "-", asked[0] ? asked : "-", hakios_adreno_core_mhz());
@@ -231,7 +244,9 @@ apply(uint32_t s)
 		uint32_t row = th_row(top_row[d], floor_row[d], s);
 
 		if (d < groups && scmi && row != row_now[d]) {
-			if (hakios_scmi_perf_set(d, row) == 0) {
+			if (hakios_cpufreq_scmi_gov_domain(d)) {
+				row_now[d] = row;       /* cpufreq's SCMI governor enforces this thermal cap while scaling idle below it */
+			} else if (hakios_scmi_perf_set(d, row) == 0) {
 				row_now[d] = row;
 			}
 		} else if (epss[d] != 0 && row != row_now[d]) {
@@ -376,10 +391,21 @@ hakios_thermal_init(void)
 	if (mode >= 2 && this_board->cpufreq.epss == 0) {
 		uint32_t found, top;
 
-		/* SCMI: the firmware's levels are the rows, its highest the top, where it was found the floor */
+		/* SCMI: the firmware's levels are the rows, its highest the top, where it was found the floor.
+		 * When a domain booted already at its top yet verified downward scaling down to min_lvl, use
+		 * min_lvl as the thermal floor so most > 0 and CPU, GPU, and backlight thermal throttling still engage. */
 		for (groups = 0; groups < TH_DOMAINS && hakios_scmi_perf_domain(groups, &found, &top); groups++) {
+			uint32_t floor = found;
+
+			if (top == found) {
+				uint32_t min_lvl = found;
+
+				if (hakios_scmi_perf_gov_domain(groups, &min_lvl, NULL, NULL, NULL) && min_lvl < top) {
+					floor = min_lvl;
+				}
+			}
 			top_row[groups] = row_now[groups] = top;
-			floor_row[groups] = found;
+			floor_row[groups] = floor;
 		}
 		scmi = groups > 0;
 		if (!scmi) {

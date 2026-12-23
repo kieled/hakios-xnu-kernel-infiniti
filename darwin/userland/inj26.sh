@@ -87,6 +87,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework 
 	${WALLPAPER_PNG:+-Wl,-sectcreate,__DATA,__hakios_wall,"$WALLPAPER_PNG"} -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 # Setup: its Wi-Fi pane left out while the phone has no Wi-Fi (src: darwin/userland/inject_setup.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-setup.dylib -lobjc -o "$O/libhakios-setup.dylib" "$RN/userland/inject_setup.c"
+# identityservicesd: IMLockdownManager activation state answered Activated without stalling on mobileactivationd
+# (src: darwin/userland/inject_ids.c; unblocks replicatord -> chronod -> Home Screen widgets)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-ids.dylib -lobjc -o "$O/libhakios-ids.dylib" "$RN/userland/inject_ids.c"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth
 # (darwin/userland/inject_bluetool.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"

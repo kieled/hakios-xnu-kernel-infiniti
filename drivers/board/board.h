@@ -117,11 +117,14 @@ struct hakios_board {
 	struct {
 		uint32_t intf;                  /* the interface the panel hangs on (INTF_*): its timing and counters */
 		/* the source pipe the firmware left scanning out its framebuffer (an SSPP: its SRC0_ADDR is where the frame
-		 * is fetched from), the control path whose flush makes a new address take at the next refresh (CTL_FLUSH, the
-		 * pipe's bit), and the length of the firmware's reservation the framebuffer begins (board: screen
-		 * flip-region): room for frames shown by address. 0: not known, frames are written into the one buffer */
-		uint32_t scanout_pipe, ctl0;
-		uint32_t scanout_flush_bit;
+		 * is fetched from; on dual-LM panels a second right-half pipe is given beside it), the control path whose
+		 * flush makes a new address take at the next refresh (CTL_FLUSH, the pipe's bit), the DPU major version
+		 * when its SSPP register layout differs from DPU 7 (13: SSPP v13 with REC0 at +0x1000 and QSEED at +0x2000),
+		 * and the length of the firmware's reservation the framebuffer begins (board: screen flip-region): room for
+		 * frames shown by address. 0: not known, frames are written into the one buffer */
+		uint32_t scanout_pipe, scanout_pipe_right, ctl0;
+		uint32_t scanout_flush_bit, scanout_flush_bit_right;
+		uint32_t dpu_version;
 		uint32_t flip_region;
 	} display;
 

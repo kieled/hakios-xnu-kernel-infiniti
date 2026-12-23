@@ -90,13 +90,57 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 
-/* the driver's neighbours, which its start calls (bsd/dev/board/ddr.c, board/bench.c) */
+/* the driver's neighbours, which its start calls (bsd/dev/board/ddr.c, board/bench.c, scmi_perf.c, thermal.c) */
 static unsigned load_meters, memory_votes, benchmarks;
 static bool vote_with_cpufreq;
 void hakios_cpuload_start(void) { load_meters++; }
 void hakios_ddr_init(bool with_cpufreq) { memory_votes++; vote_with_cpufreq = with_cpufreq; }
 void hakios_membench(void) { benchmarks++; }
 void hakios_cpufreq_init(void);
+
+static unsigned fake_scmi_domains;
+static uint32_t fake_scmi_min[4], fake_scmi_found[4], fake_scmi_top[4], fake_scmi_khz[4], fake_scmi_level[4];
+static unsigned fake_scmi_sets[4];
+static int fake_scmi_fail_next;
+static uint32_t fake_thermal_step;
+
+int
+hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uint32_t *found, uint32_t *top,
+    uint32_t *sustained_khz)
+{
+	if (domain >= fake_scmi_domains || fake_scmi_top[domain] <= fake_scmi_found[domain]) {
+		return 0;
+	}
+	if (min_level) *min_level = fake_scmi_min[domain];
+	if (found) *found = fake_scmi_found[domain];
+	if (top) *top = fake_scmi_top[domain];
+	if (sustained_khz) *sustained_khz = fake_scmi_khz[domain];
+	return 1;
+}
+
+int
+hakios_scmi_perf_gov_set(unsigned domain, uint32_t level)
+{
+	if (domain >= fake_scmi_domains) {
+		return -1;
+	}
+	if (fake_scmi_fail_next > 0) {
+		fake_scmi_fail_next--;
+		return -1;
+	}
+	fake_scmi_level[domain] = level;
+	fake_scmi_sets[domain]++;
+	return 0;
+}
+
+uint32_t
+hakios_thermal_step(uint32_t *of)
+{
+	if (of) {
+		*of = 16;
+	}
+	return fake_thermal_step;
+}
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -542,6 +586,53 @@ nothing_to_park(void)
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 }
 
+/* SCMI-only board (no EPSS): governor scales idle cluster down to min, boosts on load, and obeys thermal=2 cap */
+static void
+scmi_governor_scales_and_caps(void)
+{
+	uint32_t busy[32] = { 0 };
+
+	board = "phone-scmi";
+	fake_cores = 4;
+	fake_delay_divisor = 20;
+	fake_scmi_domains = 2;
+	fake_scmi_min[0] = 0; fake_scmi_found[0] = 11; fake_scmi_top[0] = 27; fake_scmi_khz[0] = 3628800; fake_scmi_level[0] = 27;
+	fake_scmi_min[1] = 0; fake_scmi_found[1] = 8;  fake_scmi_top[1] = 8;  fake_scmi_khz[1] = 4396800; fake_scmi_level[1] = 8;
+	boot_args = "thermal=2 cpu_gov=0 park_small=0";
+	hakios_cpufreq_init();
+	boot_args = "thermal=2";
+	gov_start_scmi();
+	CHECK(gov_on && hakios_cpufreq_scmi_gov_domain(0) && !hakios_cpufreq_scmi_gov_domain(1),
+	    "SCMI governor active per-domain (0 governed, 1 ungoverned) even with thermal=2");
+	CHECK(gov[0].scmi && !gov[1].scmi, "only responsive domain 0 governed");
+	/* Idle looks step down to firmware min level 0 (below boot found=11) */
+	for (int i = 0; i < 6; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_scmi_level[0] == 0, "idle drops to min level 0, got %u", fake_scmi_level[0]);
+	/* Heavy load jumps up to top level 27 */
+	busy[0] = 95;
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 27, "busy jumps to top 27, got %u", fake_scmi_level[0]);
+	/* Thermal step 5 caps ceiling to th_row(27, 11, 5) == 22 immediately */
+	fake_thermal_step = 5;
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 22, "thermal step 5 caps to 22, got %u", fake_scmi_level[0]);
+	/* Timed-out boost marks row unknown so subsequent corrective write to same row is NOT suppressed */
+	fake_thermal_step = 0;
+	fake_scmi_fail_next = 1;
+	unsigned sets_before = fake_scmi_sets[0];
+	gov_look(busy);                         /* fails to set 27; g->row remains 22, scmi_unknown becomes true */
+	CHECK(gov[0].row == 22 && gov[0].scmi_unknown, "failed boost keeps row 22 and marks scmi_unknown");
+	fake_thermal_step = 5;
+	gov_look(busy);                         /* cap == 22 == g->row, must still rewrite hardware because scmi_unknown */
+	CHECK(fake_scmi_sets[0] == sets_before + 1 && fake_scmi_level[0] == 22 && !gov[0].scmi_unknown,
+	    "corrective thermal write issued despite cached row match");
+	CHECK(all_writes() == 0 && epss.elsewhere == 0, "no EPSS writes on SCMI board");
+	hakios_cpufreq_quiesce();
+	CHECK(!hakios_cpufreq_scmi_gov_domain(0), "quiesce clears governed domain mask");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -551,7 +642,8 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
-		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
+		{ "governor_not_with_thermal", governor_not_with_thermal }, { "scmi_governor_scales_and_caps", scmi_governor_scales_and_caps },
+		{ "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },
 	};

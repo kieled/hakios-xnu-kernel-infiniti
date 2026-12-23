@@ -94,8 +94,9 @@ SOC_SCHEMA = {
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
                'dispcc_mdss_pclk0_cbcr': (int, False), 'dispcc_mdss_mdp_cbcr': (int, False)},
-    'display': {'dsi0': (int, True), 'intf1': (int, False), 'scanout_pipe': (int, False), 'scanout_flush_bit': (int, False),
-                'ctl0': (int, False)},
+    'display': {'dsi0': (int, True), 'intf1': (int, False), 'scanout_pipe': (int, False),
+                'scanout_pipe_right': (int, False), 'scanout_flush_bit': (int, False),
+                'scanout_flush_bit_right': (int, False), 'ctl0': (int, False), 'dpu_version': (int, False)},
     'thermal': {'tsens': ([int], True)},
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
              'ee': (int, False), 'channel_map': (int, False), 'cnfg_bus1': (int, False), 'bus': (int, False)},
@@ -740,6 +741,12 @@ def load_soc(path, problems):
         if 'fastrpc_sid_pos' in smmu and isinstance(smmu['fastrpc_sid_pos'], int) and not isinstance(smmu['fastrpc_sid_pos'], bool) and \
                 not 32 <= smmu['fastrpc_sid_pos'] <= 56:
             problems.add(f'{shown(path)} [smmu]', 'fastrpc_sid_pos is a bit shift, 32 to 56')
+    display = data.get('display')
+    if isinstance(display, dict):
+        for key in ('scanout_flush_bit', 'scanout_flush_bit_right'):
+            if key in display and isinstance(display[key], int) and not isinstance(display[key], bool) and \
+                    not 0 <= display[key] <= 31:
+                problems.add(f'{shown(path)} [display]', f'{key} is a CTL_FLUSH bit index, 0 to 31')
     return data
 
 
@@ -1186,7 +1193,10 @@ def table_text(socs, boards):
             d = soc['display']
             flip = board.get('screen', {}).get('flip_region', 0) if 'scanout_pipe' in d and 'ctl0' in d else 0
             out.append(f'\t\t.display = {{ .intf = {d["intf1"]:#010x}, .scanout_pipe = {d.get("scanout_pipe", 0):#010x}, '
-                       f'.ctl0 = {d.get("ctl0", 0):#010x}, .scanout_flush_bit = {d.get("scanout_flush_bit", 0)}, .flip_region = {flip:#x} }},')
+                       f'.scanout_pipe_right = {d.get("scanout_pipe_right", 0):#010x}, .ctl0 = {d.get("ctl0", 0):#010x}, '
+                       f'.scanout_flush_bit = {d.get("scanout_flush_bit", 0)}, '
+                       f'.scanout_flush_bit_right = {d.get("scanout_flush_bit_right", 0)}, '
+                       f'.dpu_version = {d.get("dpu_version", 0)}, .flip_region = {flip:#x} }},')
         kind = {'dcs': 'HAKIOS_BACKLIGHT_DCS', 'soft': 'HAKIOS_BACKLIGHT_SOFT'}.get(light.get('type'), 'HAKIOS_BACKLIGHT_NONE')
         if dcs:
             out += [
