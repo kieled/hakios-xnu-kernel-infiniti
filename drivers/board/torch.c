@@ -65,6 +65,7 @@
  * drivers/thermal/qcom/qcom-spmi-temp-alarm.c.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -548,8 +549,9 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
-		wanted = value > 1000 ? 1000 : value;
-		asked++;
+		__atomic_store_n(&wanted, value > 1000 ? 1000 : value, __ATOMIC_SEQ_CST);
+		__atomic_fetch_add(&asked, 1, __ATOMIC_SEQ_CST);
+		thread_wakeup((event_t)&wanted);
 	}
 	return 0;
 }
@@ -604,7 +606,8 @@ serve(void)
 	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, %u s at a "
 	    "time (0: no limit)\n", ANDROID_TORCH_MA, max_secs);
 	while (!broken) {
-		uint32_t want = wanted;
+		uint32_t seen_asked = __atomic_load_n(&asked, __ATOMIC_SEQ_CST);
+		uint32_t want = __atomic_load_n(&wanted, __ATOMIC_SEQ_CST);
 		uint64_t now = now_ms();
 
 		__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
@@ -625,6 +628,7 @@ serve(void)
 				warm++;
 				note("not lit: %s; off until Darwin asks again", why);
 				waiting_for_off = true;
+				__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
 				wait_ms(20);
 				continue;
 			}
@@ -638,7 +642,7 @@ serve(void)
 				if (want == 0) {
 					note("off (Darwin asked for 0)");
 				} else {
-					note("ON (Darwin asked for %u of 1000; the battery %d C)", wanted, hakios_battery_temperature());
+					note("ON (Darwin asked for %u of 1000; the battery %d C)", want, hakios_battery_temperature());
 				}
 				applied = want;
 				shown = want;
@@ -677,11 +681,23 @@ serve(void)
 				}
 				applied = 0;
 				shown = 0;
+				__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
 				continue;
 			}
 		}
 		__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
-		wait_ms(20);
+		if (applied == 0 && __atomic_load_n(&wanted, __ATOMIC_SEQ_CST) == 0 && !waiting_for_off) {
+			assert_wait((event_t)&wanted, THREAD_UNINT);
+			if (__atomic_load_n(&asked, __ATOMIC_SEQ_CST) != seen_asked ||
+			    __atomic_load_n(&wanted, __ATOMIC_SEQ_CST) != 0 ||
+			    __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				continue;
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			wait_ms(20);
+		}
 	}
 	if (lit && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 		(void)dark();
@@ -817,6 +833,9 @@ hakios_torch_quiesce(void)
 		return;
 	}
 	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
+	if (ml_get_interrupts_enabled()) {
+		thread_wakeup((event_t)&wanted);
+	}
 	for (unsigned i = 0; i < 100 && __atomic_load_n(&writing, __ATOMIC_SEQ_CST); i++) {
 		wait_ms(1);             /* (the thread finishing what it writes: 100 ms at most, a stopped CPU's never ends) */
 	}

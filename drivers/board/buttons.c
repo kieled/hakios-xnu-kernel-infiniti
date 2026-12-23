@@ -81,23 +81,44 @@ HAKIOS_DEFINE_SAY(true)
 static struct hakios_spmi arb;
 
 /*
- * One transfer at a time through the arbiter for this system, whoever asks (the flashlight's
- * driver, bsd/dev/board/torch.c, as well): with two at once the arbiter drops one ("the transfer
- * was dropped"), as Linux never lets happen (one lock for the bus).
+ * One transfer at a time per SPMI bus through the arbiter for this system, whoever asks (the
+ * flashlight's driver, bsd/dev/board/torch.c, haptics on bus 1, etc.): with two at once on the
+ * same bus the arbiter drops one ("the transfer was dropped"), as Linux never lets happen.
  */
 static LCK_GRP_DECLARE(spmi_lck_grp, "hakios-spmi");
-static LCK_SPIN_DECLARE(spmi_lock, &spmi_lck_grp);
+static LCK_SPIN_DECLARE(spmi_lock_bus0, &spmi_lck_grp);
+static LCK_SPIN_DECLARE(spmi_lock_bus1, &spmi_lck_grp);
+
+void
+hakios_spmi_lock_bus(unsigned bus)
+{
+	if (bus == 1) {
+		lck_spin_lock(&spmi_lock_bus1);
+	} else {
+		lck_spin_lock(&spmi_lock_bus0);
+	}
+}
+
+void
+hakios_spmi_unlock_bus(unsigned bus)
+{
+	if (bus == 1) {
+		lck_spin_unlock(&spmi_lock_bus1);
+	} else {
+		lck_spin_unlock(&spmi_lock_bus0);
+	}
+}
 
 void
 hakios_spmi_lock(void)
 {
-	lck_spin_lock(&spmi_lock);
+	hakios_spmi_lock_bus(0);
 }
 
 void
 hakios_spmi_unlock(void)
 {
-	lck_spin_unlock(&spmi_lock);
+	hakios_spmi_unlock_bus(0);
 }
 
 struct peripheral {
@@ -114,22 +135,30 @@ static struct peripheral pin = { .name = "volume up's GPIO" };
 
 /* How the reads have gone: said once a minute. */
 static struct {
-	uint64_t reads, failed, total_ns, longest_ns, last_ns;
+	uint64_t reads, retries, failed, total_ns, longest_ns, last_ns;
 } bus;
 
 /*
  * Read `count` (1 to 8) registers of a peripheral, from register `reg` on. Returns NULL, or what
- * went wrong.
+ * went wrong. A transfer dropped by the arbiter (SPMI_SAYS_DROPPED) is retried up to 5 attempts.
  */
 static const char *
 spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
 	uint64_t start = mach_absolute_time(), taken;
-	const char *problem;
+	const char *problem = NULL;
 
-	hakios_spmi_lock();
-	problem = hakios_spmi_read(hakios_spmi_observer(&arb, p->channel), reg, bytes, count);
-	hakios_spmi_unlock();
+	for (int tries = 0; tries < 5; tries++) {
+		hakios_spmi_lock_bus(arb.bus);
+		problem = hakios_spmi_read(hakios_spmi_observer(&arb, p->channel), reg, bytes, count);
+		hakios_spmi_unlock_bus(arb.bus);
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+		if (tries + 1 < 5) {
+			bus.retries++;
+		}
+	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - start, &taken);
 	bus.reads++;
 	bus.total_ns += taken;
@@ -207,7 +236,7 @@ static uint8_t pon_kpdpwr = PON_GEN3_KPDPWR, pon_resin = PON_GEN3_RESIN;   /* (t
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
 #define POLL_MS                 16
-#define MINUTE_TICKS            (60 * 1000 / POLL_MS)
+#define POLL_IDLE_MS            32
 #define LET_GO_LOOKS            (1000 / POLL_MS)        /* a second of looks without a read: its held keys let go */
 
 static struct button {
@@ -490,10 +519,10 @@ static void
 say_summary(void)
 {
 	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; %llu reads of the bus, "
-	    "%llu us each (the longest %llu), %llu failed\n", power.presses, volume_up.presses, volume_down.presses,
+	    "%llu us each (the longest %llu), %llu retries, %llu failed\n", power.presses, volume_up.presses, volume_down.presses,
 	    power.down ? " power" : "", volume_up.down ? " volume-up" : "", volume_down.down ? " volume-down" : "",
 	    (power.down || volume_up.down || volume_down.down) ? " held" : " none held", bus.reads,
-	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
+	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.retries, bus.failed);
 }
 
 static void
@@ -553,13 +582,16 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
+	printf("buttons: step 5: watching%s%s%s, every %u ms (%u ms idle): power is the side button\n",
+	    power.usable ? " power" : "", volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "",
+	    POLL_MS, POLL_IDLE_MS);
+	uint64_t next_summary_ms = 10000ull, elapsed_ms = 0;
+	for (;;) {
 		buttons_poll();
-		/* once early on as well: a short run is to say what the reads cost too */
-		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
+		/* once early on (10 s) and every minute thereafter: a short run is to say what the reads cost too */
+		if (elapsed_ms >= next_summary_ms) {
 			say_summary();
+			next_summary_ms = (next_summary_ms == 10000ull) ? 60000ull : next_summary_ms + 60000ull;
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
@@ -575,7 +607,13 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			}
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		bool active = (power.usable && power.live && (power.down || power.last)) ||
+		    (volume_up.usable && volume_up.live && (volume_up.down || volume_up.last)) ||
+		    (volume_down.usable && volume_down.live && (volume_down.down || volume_down.last));
+		uint32_t period_ms = active ? POLL_MS : POLL_IDLE_MS;
+
+		delay_for_interval(period_ms, NSEC_PER_MSEC);
+		elapsed_ms += period_ms;
 	}
 out:
 	if (steps < 5) {

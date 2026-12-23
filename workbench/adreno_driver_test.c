@@ -97,6 +97,11 @@ static bool gen8_model_active;          /* enables Gen8 register side-effects in
 static bool gen8_oob_auto_ack;
 static bool gen8_auto_gmu_boot;         /* when true, writing cm3_sysreset=0 sets cm3_fw_init_result=0x100 */
 static bool gen8_rscc_sleep_fail;       /* when true, RSCC sleep request never sets G8_RSCC_ASLEEP */
+static bool gen8_auto_rptr;             /* when true, writes to G8_CP_RB_WPTR advance G8_CP_RB_RPTR */
+static bool gen8_fail_thread_start;
+static bool gen8_fail_clear_pseudo_ring_run;
+static bool gen8_thread_start_hook_active;
+static bool gen8_preempt_on_at_thread_start;
 static void (*gen8_hfi_doorbell_hook)(void);
 static unsigned gen8_fence_drop_reads;  /* how many times G8_GMU_AHB_FENCE_STATUS reads bit 0 set before clearing */
 static uint8_t test_zap_buf[G8_ZAP_SIZE];
@@ -178,6 +183,9 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 				*reg(G8_RSCC + 0x404) = 0;
 			}
 		}
+		if (gen8_auto_rptr && address == G8_GPU + 4u * 0x807u) {
+			*reg(G8_GPU + 4u * 0x806u) = value;
+		}
 	}
 	/* the frequency counter: started, it is done at once with a count of the ticks it ran for, 10 a tick of a clock that runs */
 	if (address == GCC + 0x62038 && (value & 1u << 20)) {
@@ -215,7 +223,15 @@ void HakiosGPUStart(void) {}
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
-uint32_t hakios_thermal_step(uint32_t *of) { if (of != NULL) { *of = 0; } return 0; }
+static uint32_t test_thermal_step_val, test_thermal_step_of;
+uint32_t
+hakios_thermal_step(uint32_t *of)
+{
+	if (of != NULL) {
+		*of = test_thermal_step_of;
+	}
+	return test_thermal_step_val;
+}
 void hakios_tl(const char *format __unused, ...) {}
 
 /* the small image's files: none, unless a scenario puts one there */
@@ -322,16 +338,43 @@ in_memory(const void *table)
 	return false;
 }
 
+static bool (*gen8_preempt_flag_reader)(void);
+
+static kern_return_t
+test_adreno_thread_start(thread_continue_t fn, void *arg, thread_t *thread)
+{
+	if (gen8_thread_start_hook_active && gen8_preempt_flag_reader != NULL) {
+		gen8_preempt_on_at_thread_start = gen8_preempt_flag_reader();
+	}
+	if (gen8_fail_thread_start) {
+		if (gen8_fail_clear_pseudo_ring_run) {
+			/* Trigger CP HW fault (G8_CP_HW_FAULT_STATUS_PIPE = 0x8b3) on rollback clear-pseudo-regs ring_run() */
+			*reg(G8_GPU + 4u * 0x08b3u) = 1u;
+		}
+		*thread = NULL;
+		return KERN_FAILURE;
+	}
+	return kernel_thread_start(fn, arg, thread);
+}
+
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #define get adreno_get
 #define set adreno_set
+#define kernel_thread_start test_adreno_thread_start
 #include "board/board.c"
 #include "board/adreno.c"
+#undef kernel_thread_start
 #undef get
 #undef set
+
+static bool
+read_gen8_preempt_on(void)
+{
+	return os_atomic_load(&gen8_preempt_on, acquire);
+}
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -1271,7 +1314,7 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 	CHECK(g8_fenced_write(G8_CP_RB_WPTR, 10u, 1u), "g8_fenced_write succeeds after 3 retries");
 	CHECK(write_count == 4u && *reg(G8_GPU + GPU_WORD(G8_CP_RB_WPTR)) == 10u, "retried 4 total writes (%u)", write_count);
 
-	/* Gen8 hakios_gpu_submit emits CP_EVENT_WRITE7(0x08000031 = WRITE_ENABLED | CACHE_CLEAN), not A660 0x04 */
+	/* Gen8 single-ring hakios_gpu_submit emits the full BR/BV concurrent-binning wrapper */
 	uint32_t rb_words[RING_WORDS];
 	uint8_t scratch_page[4096];
 	uint64_t ib_addr = 0x10000000ull;
@@ -1290,12 +1333,105 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 	*reg(G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU))) = 0;
 	*reg(G8_GPU + GPU_WORD(G8_CP_RB_RPTR)) = 0;
 	fence = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
-	CHECK(fence == 1u && ring_at >= 20u, "Gen8 hakios_gpu_submit returned fence=%u ring_at=%u", fence, ring_at);
-	CHECK(rb_words[ring_at - 4u] == G8_EVENT_CACHE_CLEAN_TS && rb_words[ring_at - 1u] == fence,
-	    "Gen8 fence packet uses CP_EVENT_WRITE7 0x08000031 (got %#x)", rb_words[ring_at - 4u]);
-	CHECK(rb_words[ring_at - 6u] == fence && ((rb_words[ring_at - 7u] >> 8) & 0x3ffffu) == G8_CP_SCRATCH_GLOBAL_REG(2),
-	    "Gen8 fence writes G8_CP_SCRATCH_GLOBAL_REG(2)");
-	CHECK((rb_words[1] & 0x3ffffu) == G8_CP_ALWAYS_ON_COUNTER, "Gen8 ring_time reads G8_CP_ALWAYS_ON_COUNTER");
+	CHECK(fence == 1u && ring_at == 50u, "Gen8 hakios_gpu_submit (gpu_exact=1) returned fence=%u ring_at=%u (expected 50)",
+	    fence, ring_at);
+	/* 0..1: CP_THREAD_CONTROL(SYNC_THREADS | THREAD_BR) */
+	CHECK(((rb_words[0] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[1] == (G8_SYNC_THREADS | G8_THREAD_BR),
+	    "Gen8 submit starts with SYNC_THREADS | THREAD_BR (%#x %#x)", rb_words[0], rb_words[1]);
+	/* 2..5: ring_time(fence, 0) using G8_CP_ALWAYS_ON_COUNTER */
+	CHECK(((rb_words[2] >> 16) & 0x7fu) == CP_REG_TO_MEM && (rb_words[3] & 0x3ffffu) == G8_CP_ALWAYS_ON_COUNTER,
+	    "Gen8 ring_time(0) reads G8_CP_ALWAYS_ON_COUNTER (%#x %#x)", rb_words[2], rb_words[3]);
+	/* 6..9: CP_THREAD_CONTROL(THREAD_BOTH), CP_SET_MARKER(IFPC_OFF) */
+	CHECK(((rb_words[6] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[7] == G8_THREAD_BOTH,
+	    "Gen8 submit switches to THREAD_BOTH before IB1 (%#x %#x)", rb_words[6], rb_words[7]);
+	CHECK(((rb_words[8] >> 16) & 0x7fu) == CP_SET_MARKER && rb_words[9] == G8_MARKER_IFPC_OFF,
+	    "Gen8 submit emits IFPC_OFF before IB1 (%#x %#x)", rb_words[8], rb_words[9]);
+	/* 10..13: CP_INDIRECT_BUFFER */
+	CHECK(((rb_words[10] >> 16) & 0x7fu) == CP_INDIRECT_BUFFER && rb_words[11] == 0x10000000u &&
+	    rb_words[12] == 0u && rb_words[13] == 16u, "Gen8 IB1 packet encoded");
+	/* 14..15: G8_CP_SCRATCH_GLOBAL_REG(2) = fence */
+	CHECK(((rb_words[14] >> 8) & 0x3ffffu) == G8_CP_SCRATCH_GLOBAL_REG(2) && rb_words[15] == fence,
+	    "Gen8 submit writes G8_CP_SCRATCH_GLOBAL_REG(2)");
+	/* 16..21: THREAD_BR + INV_DEPTH + INV_COLOR */
+	CHECK(((rb_words[16] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[17] == G8_THREAD_BR &&
+	    rb_words[19] == EVENT_INVALIDATE_DEPTH && rb_words[21] == EVENT_INVALIDATE_COLOR,
+	    "Gen8 submit invalidates CCU depth/color on THREAD_BR after IB1");
+	/* 22..28: THREAD_BV + CACHE_CLEAN_TS -> G8_BV_FENCE_AT */
+	CHECK(((rb_words[22] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[23] == G8_THREAD_BV &&
+	    ((rb_words[24] >> 16) & 0x7fu) == CP_EVENT_WRITE && rb_words[25] == G8_EVENT_CACHE_CLEAN_TS &&
+	    rb_words[26] == CORE_SCRATCH_ADDRESS + G8_BV_FENCE_AT && rb_words[27] == 0u && rb_words[28] == fence,
+	    "Gen8 submit emits BV CACHE_CLEAN_TS to G8_BV_FENCE_AT (%#x %#x)", rb_words[25], rb_words[26]);
+	/* 29..35: THREAD_BR + CP_WAIT_TIMESTAMP(G8_BV_FENCE_AT) */
+	CHECK(((rb_words[29] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[30] == G8_THREAD_BR &&
+	    ((rb_words[31] >> 16) & 0x7fu) == CP_WAIT_TIMESTAMP && rb_words[32] == 0u &&
+	    rb_words[33] == CORE_SCRATCH_ADDRESS + G8_BV_FENCE_AT && rb_words[34] == 0u && rb_words[35] == fence,
+	    "Gen8 submit waits on BV timestamp from THREAD_BR (%#x %#x)", rb_words[31], rb_words[33]);
+	/* 36: CP_WAIT_FOR_IDLE (when gpu_exact=1) */
+	CHECK(((rb_words[36] >> 16) & 0x7fu) == CP_WAIT_FOR_IDLE,
+	    "Gen8 submit emits CP_WAIT_FOR_IDLE when gpu_exact=1 (%#x)", rb_words[36]);
+	/* 37..40: ring_time(fence, 1) */
+	CHECK(((rb_words[37] >> 16) & 0x7fu) == CP_REG_TO_MEM && (rb_words[38] & 0x3ffffu) == G8_CP_ALWAYS_ON_COUNTER,
+	    "Gen8 ring_time(1) reads G8_CP_ALWAYS_ON_COUNTER");
+	/* 41..45: BR CACHE_CLEAN_TS -> GPU_FENCE_AT */
+	CHECK(((rb_words[41] >> 16) & 0x7fu) == CP_EVENT_WRITE && rb_words[42] == G8_EVENT_CACHE_CLEAN_TS &&
+	    rb_words[43] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && rb_words[44] == 0u && rb_words[45] == fence,
+	    "Gen8 submit emits BR CACHE_CLEAN_TS to GPU_FENCE_AT (%#x %#x)", rb_words[42], rb_words[43]);
+	/* 46..49: THREAD_BOTH + IFPC_ON */
+	CHECK(((rb_words[46] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[47] == G8_THREAD_BOTH &&
+	    ((rb_words[48] >> 16) & 0x7fu) == CP_SET_MARKER && rb_words[49] == G8_MARKER_IFPC_ON,
+	    "Gen8 submit ends with THREAD_BOTH + IFPC_ON (%#x %#x)", rb_words[47], rb_words[49]);
+
+	/* Also check gpu_exact=0 omits CP_WAIT_FOR_IDLE (49 words) */
+	{
+		uint32_t before = ring_at;
+
+		gpu_exact = 0;
+		fence = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
+		gpu_exact = 1;
+		CHECK(fence == 2u && (ring_at - before) == 49u &&
+		    ((rb_words[before + 36u] >> 16) & 0x7fu) == CP_REG_TO_MEM,
+		    "Gen8 hakios_gpu_submit (gpu_exact=0) emitted 49 words without WFI (got %u)", ring_at - before);
+	}
+
+	/* Verify hakios_gpu_parameter Gen8 HAS_PRR (0x15) and AQE (0x17) return 0 */
+	{
+		uint64_t pval = 99;
+
+		CHECK(hakios_gpu_parameter(0x15, &pval) && pval == 0u, "Gen8 HAS_PRR (0x15) returns 0");
+		pval = 99;
+		CHECK(hakios_gpu_parameter(0x17, &pval) && pval == 0u, "Gen8 AQE (0x17) returns 0");
+	}
+
+	/* Verify hakios_gpu_ib() and hakios_gpu_report() switch to PIPE_BR/PIPE_BV and restore default aperture */
+	{
+		uint64_t ib[2] = { 0, 0 };
+
+		*reg(G8_GPU + GPU_WORD(G8_CP_IB1_BASE)) = 0x26560000u;
+		*reg(G8_GPU + GPU_WORD(G8_CP_IB1_BASE) + 4u) = 0u;
+		*reg(G8_GPU + GPU_WORD(G8_CP_IB1_REM_SIZE)) = 1811u;
+		*reg(G8_GPU + GPU_WORD(G8_CP_IB2_BASE)) = 0x26570000u;
+		*reg(G8_GPU + GPU_WORD(G8_CP_IB2_BASE) + 4u) = 0u;
+		*reg(G8_GPU + GPU_WORD(G8_CP_IB2_REM_SIZE)) = 64u;
+		write_count = 0;
+		hakios_gpu_ib(ib);
+		CHECK(ib[0] == 0x26560000ull && ib[1] == 0x26570000ull,
+		    "Gen8 hakios_gpu_ib reads IB1/IB2 (%#llx %#llx)", (unsigned long long)ib[0], (unsigned long long)ib[1]);
+		CHECK(written(G8_GPU + GPU_WORD(G8_CP_APERTURE_CNTL_HOST), 1u << 12, 0) >= 0 &&
+		    *reg(G8_GPU + GPU_WORD(G8_CP_APERTURE_CNTL_HOST)) == 0u,
+		    "Gen8 hakios_gpu_ib switched to PIPE_BR and restored default aperture");
+
+		write_count = 0;
+		hakios_gpu_report("test stall");
+		{
+			int br_w = written(G8_GPU + GPU_WORD(G8_CP_APERTURE_CNTL_HOST), 1u << 12, 0);
+			int bv_w = written(G8_GPU + GPU_WORD(G8_CP_APERTURE_CNTL_HOST), 2u << 12, 0);
+
+			CHECK(br_w >= 0 && bv_w >= 0 && br_w < bv_w &&
+			    *reg(G8_GPU + GPU_WORD(G8_CP_APERTURE_CNTL_HOST)) == 0u,
+			    "Gen8 hakios_gpu_report inspected PIPE_BR (%d) and PIPE_BV (%d) and restored default aperture",
+			    br_w, bv_w);
+		}
+	}
 
 	/* Dropped fenced WPTR write must return 0 and roll back ring_at, ring_sent, and gpu_fence */
 	{
@@ -1685,6 +1821,311 @@ gen8_scm_conventions_and_core_space(void)
 	test_scm_hook = NULL;
 }
 
+/* 13. Gen8 LLCC setup saves prior GBIF_SCACHE_CNTL0/1 and teardown restores exact original values */
+static void
+gen8_llcc_restores_saved_gbif(void)
+{
+	phone_gen8();
+	boot_args = "gpu_llcc=1";
+	g8_llcc_or.base = g8_llcc_or.phys;
+	g8_llcc_and.base = g8_llcc_and.phys;
+	*reg(g8_llcc_and.phys + LLCC_TRP_STATUSn(9u)) = LLCC_STATUS_ACT_COMPLETE;
+	*reg(g8_llcc_and.phys + LLCC_TRP_STATUSn(11u)) = LLCC_STATUS_ACT_COMPLETE;
+	*reg(gbif.phys + GBIF_SCACHE_CNTL0) = 0x12345678u;
+	*reg(gbif.phys + GBIF_SCACHE_CNTL1) = 0x9abcdef0u;
+
+	gen8_llcc_setup();
+	CHECK(gen8_llcc_active && gen8_scache_saved, "LLCC activated and prior GBIF config saved");
+	CHECK(*reg(gbif.phys + GBIF_SCACHE_CNTL0) != 0x12345678u && *reg(gbif.phys + GBIF_SCACHE_CNTL1) != 0x9abcdef0u,
+	    "GBIF_SCACHE_CNTL0/1 updated for SCID 9 (%#x/%#x)",
+	    *reg(gbif.phys + GBIF_SCACHE_CNTL0), *reg(gbif.phys + GBIF_SCACHE_CNTL1));
+
+	gen8_llcc_teardown();
+	CHECK(!gen8_llcc_active && !gen8_scache_saved, "LLCC torn down");
+	CHECK(*reg(gbif.phys + GBIF_SCACHE_CNTL0) == 0x12345678u && *reg(gbif.phys + GBIF_SCACHE_CNTL1) == 0x9abcdef0u,
+	    "GBIF_SCACHE_CNTL0/1 restored to exact prior values (%#x/%#x)",
+	    *reg(gbif.phys + GBIF_SCACHE_CNTL0), *reg(gbif.phys + GBIF_SCACHE_CNTL1));
+}
+
+/* 14. Gen8 preemption setup: rollback on partial allocation / ring_run / thread-start failure, and no poller startup race */
+static void
+gen8_preempt_setup_rollback_and_race(void)
+{
+	phone_gen8();
+	smmu_page = 0x1000;
+	smmu_pages = 32;
+	core_space_is_on = true;
+	gpu8_preempt_arg = 1;
+	gen8_preempt_flag_reader = read_gen8_preempt_on;
+	CHECK(block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, pte_core()), "allocate ring 0");
+	CHECK(block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 0x1000u, pte_core()), "allocate scratch");
+
+	/* Case A: partial block_new failure frees all already-allocated preemption blocks */
+	allocations = 0;
+	fail_allocation = 3;
+	gen8_preempt_setup();
+	fail_allocation = 0;
+	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off after partial alloc failure");
+	CHECK(core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
+	    g8_core_record[0].memory == 0 && g8_core_record[1].memory == 0,
+	    "all preemption blocks freed and zeroed after partial alloc failure");
+
+	/* Case B: ring_run failure restores context-switch HW regs and frees all 5 GPU blocks */
+	*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO)) = 0xdeadbeefu;
+	*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO) + 4u) = 0x11223344u;
+	*reg(G8_GPU + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE)) = 0u;
+	gen8_fence_drop_reads = 200u;           /* forces g8_fenced_write/ring_run to fail immediately */
+	gen8_preempt_setup();
+	gen8_fence_drop_reads = 0;
+	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off after ring_run failure");
+	CHECK(*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO)) == 0xdeadbeefu &&
+	    *reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO) + 4u) == 0x11223344u &&
+	    *reg(G8_GPU + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE)) == 0u,
+	    "context-switch registers restored after ring_run failure");
+	CHECK(core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
+	    g8_core_record[0].memory == 0 && g8_core_record[1].memory == 0,
+	    "all 5 preemption blocks freed after ring_run failure");
+
+	/* Case C: kernel_thread_start failure restores HW regs, clears pseudo regs, and frees blocks */
+	gen8_auto_rptr = true;
+	gen8_fail_thread_start = true;
+	gen8_thread_start_hook_active = true;
+	gen8_preempt_on_at_thread_start = false;
+	gen8_preempt_setup();
+	gen8_fail_thread_start = false;
+	CHECK(gen8_preempt_on_at_thread_start, "gen8_preempt_on published BEFORE kernel_thread_start (no startup race)");
+	CHECK(!os_atomic_load(&gen8_preempt_on, acquire) && os_atomic_load(&g8_preempt_running, acquire) == 0u,
+	    "preemption cleared after kernel_thread_start failure");
+	CHECK(*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO)) == 0xdeadbeefu &&
+	    *reg(G8_GPU + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE)) == 0u,
+	    "context-switch registers restored after kernel_thread_start failure");
+	CHECK(core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
+	    g8_core_record[0].memory == 0 && g8_core_record[1].memory == 0,
+	    "all 5 preemption blocks freed after kernel_thread_start failure");
+
+	/* Case C2: if kernel_thread_start fails AND clear-pseudo-regs ring_run fails, buffers stay pinned (no SMMU UAF) */
+	gen8_auto_rptr = true;
+	gen8_fail_thread_start = true;
+	gen8_fail_clear_pseudo_ring_run = true;
+	gen8_thread_start_hook_active = true;
+	gen8_preempt_on_at_thread_start = false;
+	*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO)) = 0xdeadbeefu;
+	*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO) + 4u) = 0x11223344u;
+	*reg(G8_GPU + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE)) = 0u;
+	gen8_preempt_setup();
+	gen8_fail_clear_pseudo_ring_run = false;
+	gen8_fail_thread_start = false;
+	*reg(G8_GPU + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE)) = 0u;
+	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off when clear-pseudo-regs fails");
+	CHECK(core_ring1.memory != 0 && g8_core_smmu_info.memory != 0 && g8_core_postamble.memory != 0 &&
+	    g8_core_record[0].memory != 0 && g8_core_record[1].memory != 0,
+	    "preemption blocks stay pinned when clear-pseudo-regs ring_run fails");
+	block_free(&core_space, &g8_core_record[1]);
+	block_free(&core_space, &g8_core_record[0]);
+	block_free(&core_space, &g8_core_postamble);
+	block_free(&core_space, &g8_core_smmu_info);
+	block_free(&core_space, &core_ring1);
+
+	/* Case C3: simulate CP stall/fault during a8xx_preempt_start AFTER ring_send() publishes WPTR */
+	*reg(G8_GPU + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE)) = 1u;
+	gen8_preempt_setup();
+	*reg(G8_GPU + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE)) = 0u;
+	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off after post-WPTR CP fault");
+	CHECK(core_ring1.memory != 0 && g8_core_smmu_info.memory != 0 && g8_core_postamble.memory != 0 &&
+	    g8_core_record[0].memory != 0 && g8_core_record[1].memory != 0,
+	    "preemption blocks remain pinned when a8xx_preempt_start fails after WPTR publish");
+	/* Clean up the pinned test blocks before Case D */
+	block_free(&core_space, &g8_core_record[1]);
+	block_free(&core_space, &g8_core_record[0]);
+	block_free(&core_space, &g8_core_postamble);
+	block_free(&core_space, &g8_core_smmu_info);
+	block_free(&core_space, &core_ring1);
+
+	/* Case D: successful setup keeps poller running until gen8_preempt_stop() */
+	gen8_preempt_on_at_thread_start = false;
+	gen8_preempt_setup();
+	CHECK(gen8_preempt_on_at_thread_start && os_atomic_load(&gen8_preempt_on, acquire),
+	    "gen8_preempt_on active before and after thread start");
+	usleep(10000);
+	CHECK(os_atomic_load(&g8_preempt_running, acquire) == 1u, "poller thread stayed alive (did not exit early)");
+	gen8_preempt_stop();
+	CHECK(os_atomic_load(&g8_preempt_running, acquire) == 0u && !os_atomic_load(&gen8_preempt_on, acquire),
+	    "gen8_preempt_stop stopped poller cleanly");
+	gen8_auto_rptr = false;
+	gen8_thread_start_hook_active = false;
+}
+
+/* 15. Gen8 GPU governor: thermal decoupling (step >= 12, floor idx 11 until >= 18), fast ramp, and boost */
+static void
+gen8_gpu_gov_thermal_decoupling_and_ramp(void)
+{
+	const uint32_t min_idx = 1u;    /* 160 MHz */
+	const uint32_t max_idx = 15u;   /* 1000 MHz */
+	const uint32_t th_of = 20u;
+	uint32_t down_ticks = 0;
+
+	phone_gen8();
+
+	/* Mild CPU-driven thermal steps 0..11 must NOT throttle GPU below max_idx (1000 MHz) */
+	for (uint32_t s = 0; s < GPU_GOV_THERMAL_START; s++) {
+		uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, th_of, 0u);
+
+		CHECK(cap == max_idx, "th_s=%u/%u leaves GPU unthrottled (cap=%u expected %u)", s, th_of, cap, max_idx);
+	}
+	/* Step 12 begins scaling down from max_idx, staying >= GPU_GOV_THERMAL_FLOOR_IDX (11 = 646 MHz) through step 17 */
+	{
+		uint32_t cap12 = gpu_gov_compute_cap(min_idx, max_idx, 12u, th_of, 0u);
+
+		CHECK(cap12 < max_idx && cap12 >= GPU_GOV_THERMAL_FLOOR_IDX,
+		    "th_s=12/%u begins throttling cleanly (cap=%u)", th_of, cap12);
+		for (uint32_t s = 12u; s < GPU_GOV_THERMAL_CRIT; s++) {
+			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, th_of, 0u);
+
+			CHECK(cap >= GPU_GOV_THERMAL_FLOOR_IDX && cap <= max_idx,
+			    "th_s=%u/%u honors active floor idx %u (got %u)", s, th_of, GPU_GOV_THERMAL_FLOOR_IDX, cap);
+		}
+	}
+	/* Critical thermal (>= 18) lifts the active floor down toward min_idx (160 MHz at 20/20) */
+	{
+		uint32_t cap18 = gpu_gov_compute_cap(min_idx, max_idx, 18u, th_of, 0u);
+		uint32_t cap20 = gpu_gov_compute_cap(min_idx, max_idx, 20u, th_of, 0u);
+
+		CHECK(cap18 < GPU_GOV_THERMAL_FLOOR_IDX && cap18 > min_idx,
+		    "th_s=18/%u lifts active floor (cap=%u)", th_of, cap18);
+		CHECK(cap20 == min_idx, "th_s=20/%u reaches min_idx=%u (got %u)", th_of, min_idx, cap20);
+	}
+	/* Thermal guard / LPM still caps cleanly, and floor never exceeds max_idx when max_idx < floor */
+	CHECK(gpu_gov_compute_cap(min_idx, max_idx, 0u, th_of, 9u) == min_idx, "th_g=9 caps to min_idx");
+	CHECK(gpu_gov_compute_cap(min_idx, 8u, 15u, th_of, 0u) <= 8u, "floor never exceeds max_idx=8");
+
+	/* Proportional thresholds when th_of < 20 (narrowed by scmi_max/scmi_prime_max, e.g. th_of = 11 -> start=7, crit=10) */
+	{
+		const uint32_t narrow_of = 11u;
+
+		for (uint32_t s = 0; s < 7u; s++) {
+			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, narrow_of, 0u);
+
+			CHECK(cap == max_idx, "th_s=%u/%u leaves GPU unthrottled (cap=%u expected %u)", s, narrow_of, cap, max_idx);
+		}
+		uint32_t cap7 = gpu_gov_compute_cap(min_idx, max_idx, 7u, narrow_of, 0u);
+		CHECK(cap7 < max_idx && cap7 >= GPU_GOV_THERMAL_FLOOR_IDX,
+		    "th_s=7/%u begins scaling cleanly at proportional start=7 (cap=%u)", narrow_of, cap7);
+		for (uint32_t s = 7u; s < 10u; s++) {
+			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, narrow_of, 0u);
+
+			CHECK(cap >= GPU_GOV_THERMAL_FLOOR_IDX && cap <= max_idx,
+			    "th_s=%u/%u honors active floor idx %u (got %u)", s, narrow_of, GPU_GOV_THERMAL_FLOOR_IDX, cap);
+		}
+		uint32_t cap10 = gpu_gov_compute_cap(min_idx, max_idx, 10u, narrow_of, 0u);
+		uint32_t cap11 = gpu_gov_compute_cap(min_idx, max_idx, 11u, narrow_of, 0u);
+		CHECK(cap10 < GPU_GOV_THERMAL_FLOOR_IDX && cap10 > min_idx,
+		    "th_s=10/%u lifts active floor at proportional crit=10 (cap=%u)", narrow_of, cap10);
+		CHECK(cap11 == min_idx, "th_s=11/%u reaches min_idx=%u (got %u)", narrow_of, min_idx, cap11);
+	}
+
+	/* Target ramp, boost, and idle rules */
+	CHECK(GPU_GOV_BOOST_IDX == 12u, "GPU_GOV_BOOST_IDX is 12 (726 MHz, corner 5)");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 0u, 0u, false, true, false, &down_ticks) == min_idx,
+	    "idle without boost drops to min_idx");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, min_idx, 0u, 0u, false, true, true, &down_ticks) == GPU_GOV_BOOST_IDX,
+	    "active boost raises target from idle to GPU_GOV_BOOST_IDX (726 MHz)");
+	CHECK(gpu_gov_compute_target(min_idx, 11u, min_idx, 0u, 0u, false, true, true, &down_ticks) == 11u,
+	    "active boost respects thermal cap when cap < GPU_GOV_BOOST_IDX");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 5u, 35u, 1u, false, false, false, &down_ticks) == 9u,
+	    "busy_pct=35 ramps by +4 (5 -> 9)");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 5u, 55u, 1u, false, false, false, &down_ticks) == max_idx,
+	    "busy_pct=55 jumps directly to cap");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 5u, 20u, 1u, false, false, false, &down_ticks) == 7u,
+	    "busy_pct=20 ramps by +2 (5 -> 7)");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 3u, 0u, 1u, true, false, false, &down_ticks) == max_idx,
+	    "active_now bumps busy_pct>=60 and jumps to cap");
+
+	/* Step-down hysteresis: holds for 3 low-busy ticks, steps down -2 on 4th */
+	down_ticks = 0;
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 1u, false, false, false, &down_ticks) == 9u && down_ticks == 1u,
+	    "tick 1 low busy holds");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 1u, false, false, false, &down_ticks) == 9u && down_ticks == 2u,
+	    "tick 2 low busy holds");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 1u, false, false, false, &down_ticks) == 9u && down_ticks == 3u,
+	    "tick 3 low busy holds");
+	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 1u, false, false, false, &down_ticks) == 7u && down_ticks == 0u,
+	    "tick 4 low busy steps down by -2 (9 -> 7)");
+}
+
+/* 16. Gen8 GPU governor thread: zero-wakeup indefinite idle sleep, hakios_gpu_boost wakeup, and clean quiesce */
+static void
+gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
+{
+	phone_gen8();
+	fake_delay_divisor = 1;
+	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		hfi->queue[i].words = HFI_QUEUE_WORDS;
+	}
+	gen8_hfi_doorbell_hook = gen8_mock_hfi_ack_without_irq;
+	gpu_profile = &gen8_test_profile;
+	gen8_test_profile.default_speed = 1u;   /* 160 MHz */
+	gpu_gov = 1u;
+	gpu_gov_max_idx = 15u;                  /* 1000 MHz */
+	gpu_kept = true;
+	gpu_gx_lost = false;
+	gmu_talks = true;
+	core_is_on = true;
+	gen8_active_perf_idx = 1u;
+	core_khz = gpu_profile->speeds[1].khz;
+	os_atomic_store(&gpu_committed_fence, 0u, release);
+	os_atomic_store(&gpu_last_submit_at, 0ull, release);
+	os_atomic_store(&gpu_boost_at, 0ull, release);
+	os_atomic_store(&gpu_submit_seq, 0u, release);
+	test_thermal_step_val = 11u;            /* mild CPU-driven thermal step 11/20 */
+	test_thermal_step_of = 20u;
+
+	gpu_gov_start();
+	CHECK(os_atomic_load(&gpu_gov_running, acquire) == 1u, "gpu_gov thread started");
+
+	/* Wait up to 300 ms for idle governor to enter indefinite sleep at min_idx (160 MHz) */
+	for (unsigned i = 0; i < 60 && os_atomic_load(&gpu_gov_sleeping, acquire) == 0u; i++) {
+		usleep(5000);
+	}
+	CHECK(os_atomic_load(&gpu_gov_sleeping, acquire) == 1u && gen8_active_perf_idx == 1u,
+	    "idle governor entered indefinite sleep at min_idx=1 (sleeping=%u idx=%u)",
+	    os_atomic_load(&gpu_gov_sleeping, acquire), gen8_active_perf_idx);
+
+	/* Trigger touch/animation boost -> must wake immediately and vote idx 12 (726 MHz) despite thermal 11/20 */
+	hakios_gpu_boost();
+	for (unsigned i = 0; i < 60 && gen8_active_perf_idx != GPU_GOV_BOOST_IDX; i++) {
+		usleep(5000);
+	}
+	CHECK(gen8_active_perf_idx == GPU_GOV_BOOST_IDX && core_khz == 726000u,
+	    "hakios_gpu_boost woke sleeping governor to 726 MHz (idx=%u khz=%u)", gen8_active_perf_idx, core_khz);
+
+	/* Wait for boost (350 ms) to expire -> returns to min_idx (160 MHz) and re-enters indefinite sleep */
+	for (unsigned i = 0; i < 200 && os_atomic_load(&gpu_gov_sleeping, acquire) == 0u; i++) {
+		usleep(5000);
+	}
+	CHECK(os_atomic_load(&gpu_gov_sleeping, acquire) == 1u && gen8_active_perf_idx == 1u && core_khz == 160000u,
+	    "governor returned to 160 MHz and re-entered indefinite sleep after boost expired (sleeping=%u idx=%u khz=%u)",
+	    os_atomic_load(&gpu_gov_sleeping, acquire), gen8_active_perf_idx, core_khz);
+
+	/* Quiescing while indefinitely sleeping must wake and terminate cleanly without hanging */
+	CHECK(gpu_gov_quiesce() && os_atomic_load(&gpu_gov_running, acquire) == 0u &&
+	    os_atomic_load(&gpu_gov_sleeping, acquire) == 0u,
+	    "gpu_gov_quiesce cleanly woke and stopped indefinitely sleeping governor");
+
+	/* Panic quiesce sets gpu_gov_stop */
+	os_atomic_store(&gpu_gov_stop, 0u, release);
+	cx_off = true;
+	hakios_adreno_quiesce();
+	CHECK(os_atomic_load(&gpu_gov_stop, acquire) == 1u, "hakios_adreno_quiesce sets gpu_gov_stop");
+
+	gen8_hfi_doorbell_hook = NULL;
+	test_thermal_step_val = 0u;
+	test_thermal_step_of = 0u;
+	gpu_kept = false;
+	free((void *)hfi);
+	hfi = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1707,6 +2148,10 @@ main(int argc, char **argv)
 		{ "a660_speed_limit_no_overflow", a660_speed_limit_no_overflow },
 		{ "gen8_fuses_aligned_read", gen8_fuses_aligned_read },
 		{ "gen8_scm_conventions_and_core_space", gen8_scm_conventions_and_core_space },
+		{ "gen8_llcc_restores_saved_gbif", gen8_llcc_restores_saved_gbif },
+		{ "gen8_preempt_setup_rollback_and_race", gen8_preempt_setup_rollback_and_race },
+		{ "gen8_gpu_gov_thermal_decoupling_and_ramp", gen8_gpu_gov_thermal_decoupling_and_ramp },
+		{ "gen8_gpu_gov_boost_idle_sleep_and_teardown", gen8_gpu_gov_boost_idle_sleep_and_teardown },
 	};
 
 	if (argc < 2) {

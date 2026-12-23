@@ -623,6 +623,7 @@ g8_fenced_write(uint32_t gpu_word_reg, uint32_t value, uint32_t fence_mask)
  */
 static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: clocks { } gcc */
 #define GCC_PLL_VOTE            0x52000         /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src (300 MHz) */
+#define GCC_PLL_VOTE_GPU_MAIN   (1u << 15)
 #define GCC_PLL_VOTE_GPU_DIV    (1u << 16)
 #define GCC_GPU_CFG_AHB_CBCR    0x71004
 #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
@@ -1100,7 +1101,7 @@ static bool measure_clocks(void);
  * gpu_block_stop() once CX is off, so the memory interconnect is not kept from its low power after the run.
  */
 static struct {
-	bool pll_vote, memnoc, snoc, ddrss;
+	bool pll_vote, pll_main_vote, memnoc, snoc, ddrss;
 } gcc_ours;
 
 /*
@@ -1184,11 +1185,49 @@ step_clocks(void)
 		if (!gen8_pll0_up()) {
 			return false;
 		}
-		/* gpu_cc_gmu_clk_src: parent 2 (pll0_out_even 475 MHz) / 1; gpu_cc_hub_clk_src: parent 6 (300 MHz) / 2 */
-		if (!clock_source("gmu_clk_src", G8_GPUCC_GMU_RCGR, (2u << 8) | 1u) ||
-		    !clock_source("hub_clk_src", G8_GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {
+		/*
+		 * SM8850 (kaanapali) GPUCC RCGs (verified from Linux gpucc-kaanapali.c):
+		 *   - gpu_cc_gmu_clk_src: parent 2 (pll0_out_even 475 MHz) / 1
+		 *   - gpu_cc_hub_clk_src: configurable via boot-arg gpu_hub_mhz (default 300 MHz):
+		 *       150 MHz: parent 6 (GPLL0_DIV 300 MHz) / 2   -> (6u << 8) | 3u
+		 *       200 MHz: parent 5 (GPLL0_MAIN 600 MHz) / 3  -> (5u << 8) | 5u
+		 *       300 MHz: parent 5 (GPLL0_MAIN 600 MHz) / 2  -> (5u << 8) | 3u
+		 *       400 MHz: parent 5 (GPLL0_MAIN 600 MHz) / 1.5 -> (5u << 8) | 2u
+		 * If switching to >= 200 MHz fails, fall back cleanly to 150 MHz (GPLL0_DIV / 2).
+		 */
+		uint32_t hub_mhz = 300u, hub_cfg = RCG_GPLL0_DIV(4);
+
+		PE_parse_boot_argn("gpu_hub_mhz", &hub_mhz, sizeof(hub_mhz));
+		if (hub_mhz == 400u) {
+			hub_cfg = (5u << 8) | 2u;
+		} else if (hub_mhz == 300u) {
+			hub_cfg = (5u << 8) | 3u;
+		} else if (hub_mhz == 200u) {
+			hub_cfg = (5u << 8) | 5u;
+		} else {
+			hub_mhz = 150u;
+			hub_cfg = RCG_GPLL0_DIV(4);
+		}
+		if (hub_mhz >= 200u) {
+			gcc_ours.pll_main_vote = gcc_ours.pll_main_vote ||
+			    !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_MAIN);
+			set(&gcc, "pll main vote", GCC_PLL_VOTE, GCC_PLL_VOTE_GPU_MAIN);
+		}
+		if (!clock_source("gmu_clk_src", G8_GPUCC_GMU_RCGR, (2u << 8) | 1u)) {
 			return false;
 		}
+		if (!clock_source("hub_clk_src", G8_GPUCC_HUB_RCGR, hub_cfg)) {
+			if (hub_mhz != 150u) {
+				printf("adreno: %u: hub_clk_src %u MHz failed; falling back to 150 MHz\n", step, hub_mhz);
+				if (!clock_source("hub_clk_src", G8_GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {
+					return false;
+				}
+				hub_mhz = 150u;
+			} else {
+				return false;
+			}
+		}
+		printf("adreno: %u: SM8850 GPUCC hub_clk_src set to %u MHz\n", step, hub_mhz);
 		if (!clock_on(&gpucc, "ahb", G8_GPUCC_AHB_CBCR, false) ||
 		    !clock_on(&gpucc, "cxo", G8_GPUCC_CXO_CBCR, true) ||
 		    !clock_on(&gpucc, "hub_aon", G8_GPUCC_HUB_AON_CBCR, true) ||
@@ -1516,8 +1555,114 @@ static struct block gmu = { "gmu", 0, 0x34000 };                        /* soc: 
  */
 static struct block gbif = { "gbif", 0, 0x1000 };                       /* the 3D core's block + 4 * 0x3c00 */
 #define GBIF_SCACHE_CNTL0       (4 * 0x01)
+#define GBIF_SCACHE_CNTL1       (4 * 0x02)
 #define GBIF_HALT               (4 * 0x45)
 #define GBIF_HALT_ACK           (4 * 0x46)
+
+/*
+ * SM8850 (kaanapali) LLCC broadcast registers (verified from OnePlus 15 dumps/phone.dts
+ * cache-controller@34800000 and /proc/iomem: broadcast_or=0x34800000, broadcast_and=0x34c00000).
+ * Gen8 (A8XX) GBIF SCACHE_CNTL uses 6-bit SCID fields (ported from defixoff/hakios-onyx / Linux
+ * a8xx_llc_activate). Strictly opt-in via boot-arg gpu_llcc=1 (default 0); SCIDs overridable via
+ * gpu_llcc_scid (default 9 = LLCC_GPU) and gpu_llcc_htw_scid (default 11 = LLCC_GPUHTW).
+ */
+static struct block g8_llcc_or  = { "llcc_or",  0x34800000u, 0x20000u };
+static struct block g8_llcc_and = { "llcc_and", 0x34c00000u, 0x20000u };
+#define LLCC_TRP_ACT_CTRLn(n)           ((n) * 0x1000u)
+#define LLCC_TRP_STATUSn(n)             (4u + (n) * 0x1000u)
+#define LLCC_ACT_CTRL_ACT_TRIG          (1u << 0)
+#define LLCC_ACT_CTRL_OPCODE_ACTIVATE   (1u << 1)
+#define LLCC_STATUS_ACT_COMPLETE        (1u << 0)
+#define LLCC_SCID_MAX                   31u
+static bool gen8_llcc_active;
+static bool gen8_scache_saved;
+static uint32_t gen8_saved_scache_cntl0;
+static uint32_t gen8_saved_scache_cntl1;
+
+static bool
+gen8_llcc_activate_slice(uint32_t scid)
+{
+	uint32_t st;
+
+	if (scid > LLCC_SCID_MAX) {
+		return false;
+	}
+	need(&g8_llcc_or);
+	need(&g8_llcc_and);
+	if (g8_llcc_or.base == 0 || g8_llcc_and.base == 0) {
+		return false;
+	}
+	st = rd(g8_llcc_and.base + LLCC_TRP_STATUSn(scid));
+	if (st == 0xffffffffu) {
+		printf("adreno: LLCC scid=%u unreadable (%#x); skipping\n", scid, st);
+		return false;
+	}
+	if ((st & LLCC_STATUS_ACT_COMPLETE) == 0) {
+		wr(g8_llcc_or.base + LLCC_TRP_ACT_CTRLn(scid), LLCC_ACT_CTRL_OPCODE_ACTIVATE);
+		wr(g8_llcc_or.base + LLCC_TRP_ACT_CTRLn(scid), LLCC_ACT_CTRL_OPCODE_ACTIVATE | LLCC_ACT_CTRL_ACT_TRIG);
+		for (int i = 0; i < 50; i++) {
+			st = rd(g8_llcc_and.base + LLCC_TRP_STATUSn(scid));
+			if ((st & LLCC_STATUS_ACT_COMPLETE) != 0) {
+				break;
+			}
+			sleep_us(100);
+		}
+	}
+	return (st & LLCC_STATUS_ACT_COMPLETE) != 0;
+}
+
+static void
+gen8_llcc_setup(void)
+{
+	uint32_t enable = 0, gpu_scid = 9u, htw_scid = 11u;
+	bool gpu_ok, htw_ok;
+
+	PE_parse_boot_argn("gpu_llcc", &enable, sizeof(enable));
+	if (!enable || !is_gen8()) {
+		return;
+	}
+	PE_parse_boot_argn("gpu_llcc_scid", &gpu_scid, sizeof(gpu_scid));
+	PE_parse_boot_argn("gpu_llcc_htw_scid", &htw_scid, sizeof(htw_scid));
+	gpu_ok = gen8_llcc_activate_slice(gpu_scid);
+	htw_ok = gen8_llcc_activate_slice(htw_scid);
+	if (gpu_ok) {
+		/* A8XX (Gen8) GBIF SCACHE_CNTL 6-bit SCID encoding (Linux a8xx_llc_activate):
+		 *   CNTL1: [5:0], [11:6], [17:12], [23:18], [29:24]
+		 *   CNTL0: [15:10], [21:16], [27:22] | BIT(8)
+		 */
+		uint32_t scid = gpu_scid & 0x3fu;
+		uint32_t cntl1 = (scid << 0) | (scid << 6) | (scid << 12) | (scid << 18) | (scid << 24);
+		uint32_t cntl0 = (scid << 10) | (scid << 16) | (scid << 22) | (1u << 8);
+
+		need(&gbif);
+		if (!gen8_scache_saved && gbif.base != 0) {
+			gen8_saved_scache_cntl0 = rd(gbif.base + GBIF_SCACHE_CNTL0);
+			gen8_saved_scache_cntl1 = rd(gbif.base + GBIF_SCACHE_CNTL1);
+			gen8_scache_saved = true;
+		}
+		put(&gbif, "scache_cntl1", GBIF_SCACHE_CNTL1, cntl1);
+		put(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0, cntl0);
+		gen8_llcc_active = true;
+		printf("adreno: Gen8 LLCC activated (gpu_scid=%u ok=%u, htw_scid=%u ok=%u, scache_cntl0=%#x scache_cntl1=%#x)\n",
+		    gpu_scid, gpu_ok ? 1u : 0u, htw_scid, htw_ok ? 1u : 0u, cntl0, cntl1);
+	} else {
+		printf("adreno: Gen8 LLCC activation failed (gpu_scid=%u htw_scid=%u); leaving GBIF scache off\n",
+		    gpu_scid, htw_scid);
+	}
+}
+
+static void
+gen8_llcc_teardown(void)
+{
+	if (gen8_llcc_active && gbif.base != 0) {
+		if (gen8_scache_saved) {
+			wr(gbif.base + GBIF_SCACHE_CNTL0, gen8_saved_scache_cntl0);
+			wr(gbif.base + GBIF_SCACHE_CNTL1, gen8_saved_scache_cntl1);
+			gen8_scache_saved = false;
+		}
+		gen8_llcc_active = false;
+	}
+}
 static struct block cx_misc = { "cx_misc", 0, 0x1000 };                 /* soc: adreno { } cx_misc */
 #define CX_MISC_SYSTEM_CACHE_CNTL_0 (4 * 1)
 #define CX_MISC_SYSTEM_CACHE_CNTL_1 (4 * 2)
@@ -2026,10 +2171,21 @@ block_new(struct gpu_space *space, struct gpu_block *block, uint64_t address, ui
 	block->size = (size + 4095) & ~4095u;
 	if (kmem_alloc(kernel_map, &block->memory, round_page(block->size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		block->memory = 0;
+		block->size = 0;
+		block->address = 0;
 		return false;
 	}
 	for (uint32_t offset = 0; offset < block->size; offset += 4096) {
 		if (!space_map(space, address + offset, kvtophys(block->memory + offset), attributes)) {
+			for (uint32_t undo = 0; undo < offset; undo += 4096) {
+				(void)space_map(space, address + undo, 0, 0);
+			}
+			space_commit(space);
+			kmem_free(kernel_map, block->memory, round_page(block->size));
+			block->memory = 0;
+			block->size = 0;
+			block->address = 0;
 			return false;
 		}
 	}
@@ -2037,6 +2193,24 @@ block_new(struct gpu_space *space, struct gpu_block *block, uint64_t address, ui
 	printf("adreno: %u: %s sees %#llx..%#llx in memory of ours (%#llx)\n", step, space->name, address,
 	    address + block->size - 1, kvtophys(block->memory));
 	return true;
+}
+
+static void
+block_free(struct gpu_space *space, struct gpu_block *block)
+{
+	if (block->memory == 0) {
+		block->size = 0;
+		block->address = 0;
+		return;
+	}
+	for (uint32_t offset = 0; offset < block->size; offset += 4096) {
+		(void)space_map(space, block->address + offset, 0, 0);
+	}
+	space_commit(space);
+	kmem_free(kernel_map, block->memory, round_page(block->size));
+	block->memory = 0;
+	block->size = 0;
+	block->address = 0;
 }
 
 /*
@@ -3261,20 +3435,36 @@ gmu_post_mortem(void)
 }
 
 extern uint32_t hakios_thermal_step(uint32_t *of);
+#if defined(HAKIOS_MMIO_TEST)
+static inline uint32_t hakios_thermal_guard(void) { return 0; }
+#else
+extern uint32_t hakios_thermal_guard(void);
+#endif
 static LCK_GRP_DECLARE(adreno_hfi_lock_group, "hakios-adreno-hfi");
 static LCK_MTX_DECLARE(adreno_hfi_lock, &adreno_hfi_lock_group);
 /*
  * Boot-arg gpu_gov=1 (default on Gen8): dynamically scale the Gen8 3D core between its idle floor (default_speed,
- * e.g. 222 MHz) and its active ceiling (adreno_speed or 1000 MHz), capped by thermal=2. gpu_gov=0 keeps the fixed
+ * e.g. 160 MHz) and its active ceiling (adreno_speed or 1000 MHz), capped by thermal=2. gpu_gov=0 keeps the fixed
  * boot speed from adreno_speed.
  */
 static uint32_t gpu_gov = 1;
 static uint32_t gpu_gov_max_idx;
-static volatile uint32_t gpu_gov_stop, gpu_gov_running;
+static volatile uint32_t gpu_gov_stop, gpu_gov_running, gpu_gov_sleeping;
+static uint32_t gpu_gov_kick;
 static int gpu_gov_wake;
 static uint64_t gpu_total_ticks;
 static uint64_t gpu_last_submit_at;
 static uint32_t gpu_submit_seq;
+static uint64_t gpu_boost_at;
+
+static inline void
+gpu_gov_signal(void)
+{
+	os_atomic_inc(&gpu_gov_kick, seq_cst);
+	if (os_atomic_load(&gpu_gov_sleeping, seq_cst) != 0) {
+		thread_wakeup(&gpu_gov_wake);
+	}
+}
 
 /* Quiet runtime HFI send (used by Gen8 GPU DVFS governor after boot, serialized with adreno_hfi_lock). */
 static bool
@@ -3871,11 +4061,14 @@ static struct gpu_space second_space = {
 };
 #define SECOND_MATCH            2
 static bool second_space_is_on, second_stream_is_on;
-static struct gpu_block core_ring, core_sqe, core_scratch, core_pwrup, core_target;
+static struct gpu_block core_ring, core_ring1, core_sqe, core_scratch, core_pwrup, core_target;
 static bool core_space_is_on, core_runs, zap_is_loaded;
 #define RING_WORDS              (CORE_RING_SIZE / 4)
 static uint32_t ring_at;                /* where the next word goes: the ring goes round */
+static uint32_t ring1_at;               /* ring 1 write pointer (when Gen8 2-ring preemption is active) */
 static uint32_t ring_sent;              /* up to where the core has been told to read */
+static struct gpu_block *ring_cur_block = &core_ring;
+static uint32_t *ring_cur_pos = &ring_at;
 
 static uint32_t
 odd_parity(uint32_t v)
@@ -3886,8 +4079,8 @@ odd_parity(uint32_t v)
 static void
 ring(uint32_t word)
 {
-	((uint32_t *)core_ring.memory)[ring_at] = word;
-	ring_at = (ring_at + 1) % RING_WORDS;
+	((uint32_t *)ring_cur_block->memory)[*ring_cur_pos] = word;
+	*ring_cur_pos = (*ring_cur_pos + 1) % RING_WORDS;
 }
 
 /* The header of a command with so many words after it. */
@@ -4731,6 +4924,7 @@ step_core_start(void)
 		if (!ring_run("bootstrap Gen8 SQE")) {
 			return false;
 		}
+		gen8_llcc_setup();
 		printf("adreno: %u: GEN8 3D CORE TAKES COMMANDS\n", step);
 		return true;
 	}
@@ -5321,6 +5515,7 @@ gen8_gmu_power_off(void)
 		zap_unload();
 		zap_is_loaded = false;
 	}
+	gen8_llcc_teardown();
 	/* GX is already down; halt only CX GBIF (for_good=false) so we never touch RBBM in powered-off GX. */
 	if (gmu_space_is_on || core_space_is_on || second_stream_is_on || second_space_is_on) {
 		if (gbif.base == 0 || !core_bus_halt(false)) {
@@ -5397,6 +5592,9 @@ gen8_gmu_power_off(void)
 		}
 		if (gcc_ours.pll_vote) {
 			put(&gcc, "pll votes", GCC_PLL_VOTE, rd(gcc.base + GCC_PLL_VOTE) & ~GCC_PLL_VOTE_GPU_DIV);
+		}
+		if (gcc_ours.pll_main_vote) {
+			put(&gcc, "pll main vote", GCC_PLL_VOTE, rd(gcc.base + GCC_PLL_VOTE) & ~GCC_PLL_VOTE_GPU_MAIN);
 		}
 		if (gen8_gcc_ahb_ours) {
 			put(&gcc, "qmip_gpu_ahb", G8_GCC_QMIP_GPU_AHB_CBCR,
@@ -5520,6 +5718,9 @@ gpu_block_stop(void)
 		if (gcc_ours.pll_vote) {
 			put(&gcc, "pll votes", GCC_PLL_VOTE, rd(gcc.base + GCC_PLL_VOTE) & ~GCC_PLL_VOTE_GPU_DIV);
 		}
+		if (gcc_ours.pll_main_vote) {
+			put(&gcc, "pll main vote", GCC_PLL_VOTE, rd(gcc.base + GCC_PLL_VOTE) & ~GCC_PLL_VOTE_GPU_MAIN);
+		}
 		bzero(&gcc_ours, sizeof(gcc_ours));
 	}
 }
@@ -5552,6 +5753,7 @@ hakios_adreno_quiesce(void)
 {
 	bool gen8_gbif_tried = false, gen8_gbif_halted = false;
 
+	os_atomic_store(&gpu_gov_stop, 1u, release);
 	if (cx_off) {
 		return;
 	}
@@ -5769,6 +5971,10 @@ static void gpu_block_stop(void);
  * a panic's in this respect, to see that work.
  */
 static bool gpu_gov_quiesce(void);
+static bool gen8_preempt_on;
+static volatile bool gen8_preempt_halted;
+static bool gen8_preempt_all_done(void);
+static void gen8_preempt_stop(void);
 
 void
 hakios_gpu_stop(void)
@@ -5788,11 +5994,20 @@ hakios_gpu_stop(void)
 		 * frame, the GMU may not answer. Half a second at the most; then its bus is halted
 		 * for good, and its power switched off from here.
 		 */
-		while (!hakios_gpu_done(gpu_fence) && waited < 5000) {
-			sleep_us(100);
-			waited++;
+		if (os_atomic_load(&gen8_preempt_on, acquire)) {
+			while (!gen8_preempt_all_done() && waited < 5000) {
+				sleep_us(100);
+				waited++;
+			}
+			gen8_preempt_stop();
+			core_stuck = !gen8_preempt_all_done();
+		} else {
+			while (!hakios_gpu_done(gpu_fence) && waited < 5000) {
+				sleep_us(100);
+				waited++;
+			}
+			core_stuck = !hakios_gpu_done(gpu_fence);
 		}
-		core_stuck = !hakios_gpu_done(gpu_fence);
 		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
 		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
 		gpu_block_stop();
@@ -5846,6 +6061,8 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x09:                              /* FAULTS */
 	case 0x0a:                              /* SUSPENDS */
 	case 0x11:                              /* RAYTRACING */
+	case 0x15:                              /* HAS_PRR */
+	case 0x17:                              /* AQE */
 		*value = 0;
 		return true;
 	case 0x06:                              /* GMEM_BASE */
@@ -5878,6 +6095,9 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		return true;
 	case 0x13:                              /* MACROTILE_MODE */
 		*value = 1;
+		return true;
+	case 0x14:                              /* MSM_PARAM_UCHE_TRAP_BASE */
+		*value = 0x0001fffffffff000ull;
 		return true;
 	case 0x0e:                              /* VA_START */
 	case 0x0f:                              /* VA_SIZE */
@@ -6099,11 +6319,572 @@ sysctl_gpu_memory SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_memory, "A",
     "what each program of the GPU holds: its own buffers, the surfaces it draws into, what it keeps; and the surfaces");
 
+/*
+ * ---- Gen8 2-ring hardware preemption (boot-arg gpu8_preempt=1, opt-in default 0) ----------------------
+ *
+ * Ported from melvincarroz/ios-hyper (adreno_gen8.c) / Linux a8xx_preempt.c:
+ *   - Ring 0 (CORE_RING_ADDRESS = 0x01000000): backboardd (high priority, even tickets)
+ *   - Ring 1 (CORE_RING1_ADDRESS = 0x01500000): all other clients (low priority, odd tickets)
+ *   - Scratch page layout (4096 bytes at CORE_SCRATCH_ADDRESS = 0x01200000, zero overlap):
+ *       +0x00 / +0x04 : ring 0 rptr / bv_rptr shadow (preserved from step 20)
+ *       +0x40 / +0x48 : ring 0 fence / BV fence (GPU_FENCE_AT)
+ *       +0x50 / +0x58 : ring 1 fence / BV fence
+ *       +0x80 / +0x84 : ring 1 rptr / bv_rptr shadow
+ *       +0x400..+0x7ff: ring 0 timestamps (64 x 16 bytes)
+ *       +0x800..+0xbff: ring 1 timestamps (64 x 16 bytes)
+ * When gpu8_preempt=0 (default), gen8_preempt_on remains false and the single-ring code path is
+ * completely untouched.
+ */
+#define G8_PREEMPT_RINGS                2u
+#define CORE_RING1_ADDRESS              0x01500000u
+#define CORE_SMMU_INFO_ADDRESS          0x01600000u
+#define CORE_POSTAMBLE_ADDRESS          0x01700000u
+#define CORE_RECORD_ADDRESS(r)          (0x08000000u + 0x01000000u * (r))
+#define PREEMPT_RECORD_SIZE             (13536u * 1024u)
+#define G8_RPTR_AT(r)                   (0x80u * (r))
+#define G8_BV_RPTR_AT(r)                (0x80u * (r) + 4u)
+#define G8_BV_FENCE_AT                  (GPU_FENCE_AT + 8u)
+#define G8_RING_FENCE_AT(r)             (GPU_FENCE_AT + 0x10u * (r))
+#define G8_RING_TIMES_AT(r)             (GPU_TIMES_AT + 0x400u * (r))
+
+#define CP_WAIT_TIMESTAMP               0x14u
+#define CP_THREAD_CONTROL               0x17u
+#define CP_REG_RMW                      0x21u
+#define CP_WAIT_REG_MEM                 0x3cu
+#define CP_SET_AMBLE                    0x55u
+#define CP_SET_PSEUDO_REG               0x56u
+#define CP_SET_PROTECTED_MODE           0x5fu
+#define CP_CONTEXT_SWITCH_YIELD         0x6bu
+#define G8_THREAD_BR                    1u
+#define G8_THREAD_BV                    2u
+#define G8_THREAD_BOTH                  3u
+#define G8_SYNC_THREADS                 (1u << 31)
+#define G8_PSEUDO_SMMU_INFO             0u
+#define G8_PSEUDO_NON_SECURE_SAVE_ADDR  1u
+#define G8_PSEUDO_NON_PRIV_SAVE_ADDR    3u
+#define G8_PSEUDO_COUNTER               4u
+#define G8_KMD_AMBLE_TYPE               3u
+#define G8_MARKER_IFPC_OFF              0x101u
+#define G8_MARKER_IFPC_ON               0x100u
+#define G8_MARKER_IB1LIST_START         0x00du
+#define G8_MARKER_IB1LIST_END           0x00eu
+#define G8_SWITCH_STOP                  (1u << 0)
+#define G8_SWITCH_LEVEL(l)              ((l) << 6)
+#define G8_SWITCH_USES_GMEM             (1u << 8)
+#define G8_SWITCH_SKIP_SAVE_RESTORE     (1u << 9)
+#define G8_PREEMPT_RECORD_MAGIC         0xae399d6eu
+#define G8_SMMU_INFO_MAGIC              0x241350d5u
+#define G8_PREEMPT_WATCHDOG_S           10u
+#define G8_PREEMPT_POLL_US              250u
+
+struct g8_preempt_record {
+	uint32_t magic, info, errno_, data, cntl, rptr, wptr, pad;
+	uint64_t rptr_addr, rbase, counter, bv_rptr_addr;
+};
+struct g8_cp_smmu_info {
+	uint32_t magic, pad;
+	uint64_t ttbr0;
+	uint32_t asid, context_idr, context_bank;
+};
+
+enum { G8_PREEMPT_NONE, G8_PREEMPT_START, G8_PREEMPT_FINISH, G8_PREEMPT_TRIGGERED, G8_PREEMPT_FAULTED };
+
+static uint32_t gpu8_preempt_arg = 0;   /* boot-arg gpu8_preempt=1 (or 2 for SMMU info); default 0 (safe opt-in) */
+static uint32_t gpu8_preempt_ib = 1;    /* boot-arg gpu8_preempt_ib=1: mid-submission IB1LIST markers */
+static uint32_t gpu8_preempt_post = 1;  /* boot-arg gpu8_preempt_post=1: perfctr SRAM clear postamble */
+static struct gpu_block g8_core_record[G8_PREEMPT_RINGS], g8_core_smmu_info, g8_core_postamble;
+static uint32_t g8_postamble_words;
+static uint32_t g8_preempt_state, g8_cur_ring, g8_next_ring;
+static bool g8_restore_wptr[G8_PREEMPT_RINGS];
+static uint32_t g8_last_ticket[G8_PREEMPT_RINGS];
+static uint32_t g8_ring_count[G8_PREEMPT_RINGS];
+static uint32_t g8_ring_timed[G8_PREEMPT_RINGS];
+static uint32_t g8_submit_ring;
+static uint64_t g8_preempt_began;
+static int g8_preempt_poller;
+static uint32_t g8_preempt_running;
+static LCK_GRP_DECLARE(g8_preempt_group, "hakios-adreno-preempt");
+static LCK_MTX_DECLARE(g8_preempt_lock, &g8_preempt_group);
+static struct gpu_block *const g8_ring_blocks[G8_PREEMPT_RINGS] = { &core_ring, &core_ring1 };
+static uint32_t *const g8_ring_ats[G8_PREEMPT_RINGS] = { &ring_at, &ring1_at };
+static struct {
+	uint64_t since, switching, longest;
+	uint32_t triggered, completed, faulted, submitted[G8_PREEMPT_RINGS], full[G8_PREEMPT_RINGS];
+} g8_preempt_stat;
+
+static inline uint32_t
+g8_scratch_word(uint32_t at)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + at);
+
+	to_memory((vm_offset_t)word, 4);
+	return *word;
+}
+
+static inline void
+g8_ring_select(uint32_t r)
+{
+	ring_cur_block = g8_ring_blocks[r];
+	ring_cur_pos = g8_ring_ats[r];
+}
+
+static inline void
+g8_ring_thread(uint32_t what)
+{
+	ring_command(CP_THREAD_CONTROL, 1);
+	ring(what);
+}
+
+static inline bool
+g8_preempt_in_flight(void)
+{
+	return !(g8_preempt_state == G8_PREEMPT_NONE || g8_preempt_state == G8_PREEMPT_FINISH);
+}
+
+static uint32_t
+g8_ring_rptr(uint32_t r)
+{
+	if (r == g8_cur_ring && !g8_preempt_in_flight()) {
+		return rd(gpu.base + GPU_WORD(G8_CP_RB_RPTR));
+	}
+	return g8_scratch_word(G8_RPTR_AT(r));
+}
+
+static bool
+g8_ring_idle(uint32_t r)
+{
+	return *g8_ring_ats[r] == g8_ring_rptr(r) || g8_scratch_word(G8_RING_FENCE_AT(r)) == g8_last_ticket[r];
+}
+
+static bool
+gen8_preempt_all_done(void)
+{
+	for (uint32_t r = 0; r < G8_PREEMPT_RINGS; r++) {
+		if (g8_last_ticket[r] != 0 &&
+		    (int32_t)(g8_scratch_word(G8_RING_FENCE_AT(r)) - g8_last_ticket[r]) < 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static int
+g8_preempt_next_ring(void)
+{
+	for (uint32_t r = 0; r < G8_PREEMPT_RINGS; r++) {
+		if (!g8_ring_idle(r)) {
+			return (int)r;
+		}
+	}
+	return -1;
+}
+
+static void
+g8_preempt_update_wptr(uint32_t r)
+{
+	if (g8_restore_wptr[r]) {
+		(void)g8_fenced_write(G8_CP_RB_WPTR, *g8_ring_ats[r], G8_AHB_FENCE_WRITEDROPPED0);
+		g8_restore_wptr[r] = false;
+	}
+}
+
+static void
+g8_preempt_keepalive(bool on)
+{
+	g8_gmu_wr(G8_GMU_PWR_COL_PREEMPT_KEEPALIVE, on ? 1u : 0u);
+}
+
+static void
+g8_preempt_trigger(void)
+{
+	int pick;
+	uint32_t r;
+
+	if (g8_preempt_state != G8_PREEMPT_NONE) {
+		return;
+	}
+	g8_preempt_state = G8_PREEMPT_START;
+	pick = g8_preempt_next_ring();
+	if (pick < 0 || (uint32_t)pick == g8_cur_ring) {
+		g8_preempt_state = G8_PREEMPT_FINISH;
+		g8_preempt_update_wptr(g8_cur_ring);
+		g8_preempt_state = G8_PREEMPT_NONE;
+		return;
+	}
+	r = (uint32_t)pick;
+	{
+		struct g8_preempt_record *rec = (struct g8_preempt_record *)g8_core_record[r].memory;
+
+		rec->wptr = *g8_ring_ats[r];
+		to_memory((vm_offset_t)rec, sizeof(*rec));
+	}
+	g8_restore_wptr[r] = false;
+	g8_preempt_keepalive(true);
+	put64(&gpu, "cp_ctx_switch_smmu_info", GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO),
+	    gpu8_preempt_arg == 2u ? (uint64_t)(CORE_SMMU_INFO_ADDRESS + 0x1000u * r) : 0ull);
+	put64(&gpu, "cp_ctx_switch_restore", GPU_WORD(G8_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR),
+	    CORE_RECORD_ADDRESS(r));
+	g8_next_ring = r;
+	g8_preempt_began = mach_absolute_time();
+	g8_preempt_stat.triggered++;
+	g8_preempt_state = G8_PREEMPT_TRIGGERED;
+	hakios_barrier();
+	wr(gpu.base + GPU_WORD(G8_CP_CONTEXT_SWITCH_CNTL),
+	    G8_SWITCH_LEVEL(1u) | G8_SWITCH_USES_GMEM | G8_SWITCH_SKIP_SAVE_RESTORE | G8_SWITCH_STOP);
+	(void)rd(gpu.base + GPU_WORD(G8_CP_CONTEXT_SWITCH_CNTL));
+}
+
+static bool
+g8_preempt_poll(void)
+{
+	if (!os_atomic_load(&gen8_preempt_on, acquire) || gen8_preempt_halted || gpu_gx_lost) {
+		return false;
+	}
+	if (g8_preempt_state == G8_PREEMPT_TRIGGERED) {
+		uint64_t now = mach_absolute_time(), ns = 0;
+		uint32_t cntl = rd(gpu.base + GPU_WORD(G8_CP_CONTEXT_SWITCH_CNTL));
+
+		absolutetime_to_nanoseconds(now - g8_preempt_began, &ns);
+		if ((cntl & G8_SWITCH_STOP) != 0) {
+			if (ns < (uint64_t)G8_PREEMPT_WATCHDOG_S * NSEC_PER_SEC) {
+				return true;
+			}
+			g8_preempt_state = G8_PREEMPT_FAULTED;
+			g8_preempt_stat.faulted++;
+			printf("adreno: gpu: Gen8 PREEMPTION FAULTED: switch ring %u -> %u hung >%us (cntl %#x, level %#x, int %#x)\n",
+			    g8_cur_ring, g8_next_ring, G8_PREEMPT_WATCHDOG_S, cntl,
+			    rd(gpu.base + GPU_WORD(G8_CP_CONTEXT_SWITCH_LEVEL_STATUS)),
+			    rd(gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS)));
+			return false;
+		}
+		g8_cur_ring = g8_next_ring;
+		g8_preempt_state = G8_PREEMPT_FINISH;
+		g8_preempt_update_wptr(g8_cur_ring);
+		g8_preempt_state = G8_PREEMPT_NONE;
+		g8_preempt_keepalive(false);
+		g8_preempt_stat.completed++;
+		g8_preempt_stat.switching += now - g8_preempt_began;
+		if (now - g8_preempt_began > g8_preempt_stat.longest) {
+			g8_preempt_stat.longest = now - g8_preempt_began;
+		}
+		if (gpu_log) {
+			hakios_tl("tl: P %u in %llu\n", g8_cur_ring, ns / 1000u);
+		}
+	}
+	if (g8_preempt_state != G8_PREEMPT_NONE) {
+		return false;
+	}
+	g8_preempt_trigger();
+	if (g8_preempt_state == G8_PREEMPT_TRIGGERED) {
+		return true;
+	}
+	for (uint32_t r = 0; r < G8_PREEMPT_RINGS; r++) {
+		if (r != g8_cur_ring && !g8_ring_idle(r)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+g8_preempt_thread(void *arg __unused, wait_result_t wr_arg __unused)
+{
+	for (;;) {
+		uint64_t now, ns = 0;
+		bool again;
+
+		lck_mtx_lock(&g8_preempt_lock);
+		if (gen8_preempt_halted || !os_atomic_load(&gen8_preempt_on, acquire)) {
+			lck_mtx_unlock(&g8_preempt_lock);
+			break;
+		}
+		again = g8_preempt_poll();
+		now = mach_absolute_time();
+		absolutetime_to_nanoseconds(now - g8_preempt_stat.since, &ns);
+		if (ns >= 10ull * NSEC_PER_SEC) {
+			if (g8_preempt_stat.submitted[0] + g8_preempt_stat.submitted[1] != 0 || g8_preempt_stat.faulted != 0) {
+				uint64_t avg_ns = 0, max_ns = 0;
+
+				absolutetime_to_nanoseconds(g8_preempt_stat.completed ?
+				    g8_preempt_stat.switching / g8_preempt_stat.completed : 0, &avg_ns);
+				absolutetime_to_nanoseconds(g8_preempt_stat.longest, &max_ns);
+				printf("adreno: gpu: Gen8 preemption 10s: %u trig, %u done, %u fault; avg %llu us max %llu us; "
+				    "ring0 %u (full %u), ring1 %u (full %u), cur %u\n",
+				    g8_preempt_stat.triggered, g8_preempt_stat.completed, g8_preempt_stat.faulted,
+				    avg_ns / 1000u, max_ns / 1000u, g8_preempt_stat.submitted[0], g8_preempt_stat.full[0],
+				    g8_preempt_stat.submitted[1], g8_preempt_stat.full[1], g8_cur_ring);
+			}
+			bzero(&g8_preempt_stat, sizeof(g8_preempt_stat));
+			g8_preempt_stat.since = now;
+		}
+		if (again) {
+			assert_wait_timeout((event_t)&g8_preempt_poller, THREAD_UNINT, G8_PREEMPT_POLL_US, NSEC_PER_USEC);
+		} else {
+			assert_wait_timeout((event_t)&g8_preempt_poller, THREAD_UNINT, 10000, NSEC_PER_MSEC);
+		}
+		lck_mtx_unlock(&g8_preempt_lock);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	os_atomic_store(&g8_preempt_running, 0u, release);
+}
+
+static void
+gen8_preempt_stop(void)
+{
+	lck_mtx_lock(&g8_preempt_lock);
+	gen8_preempt_halted = true;
+	lck_mtx_unlock(&g8_preempt_lock);
+	thread_wakeup((event_t)&g8_preempt_poller);
+	for (unsigned i = 0; i < 200 && os_atomic_load(&g8_preempt_running, acquire) != 0; i++) {
+		thread_wakeup((event_t)&g8_preempt_poller);
+		sleep_ms(1);
+	}
+	os_atomic_store(&gen8_preempt_on, false, release);
+	g8_ring_select(0);
+}
+
+static void
+g8_ring_pseudo_regs(uint32_t r)
+{
+	ring_command(CP_SET_PSEUDO_REG, 12);
+	ring(G8_PSEUDO_SMMU_INFO);
+	ring(0);
+	ring(0);
+	ring(G8_PSEUDO_NON_SECURE_SAVE_ADDR);
+	ring(CORE_RECORD_ADDRESS(r));
+	ring(0);
+	ring(G8_PSEUDO_NON_PRIV_SAVE_ADDR);
+	ring(0);
+	ring(0);
+	ring(G8_PSEUDO_COUNTER);
+	ring(0);
+	ring(0);
+	ring_command(CP_SET_AMBLE, 3);
+	ring(CORE_POSTAMBLE_ADDRESS);
+	ring(0);
+	ring(g8_postamble_words | (G8_KMD_AMBLE_TYPE << 20));
+}
+
+static void
+g8_ring_yield(uint32_t data)
+{
+	ring_command(CP_CONTEXT_SWITCH_YIELD, 4);
+	ring(0);
+	ring(0);
+	ring(data);
+	ring(0);
+}
+
+static void
+g8_ring_flush(uint32_t r)
+{
+	to_memory(g8_ring_blocks[r]->memory, g8_ring_blocks[r]->size);
+	if (!g8_preempt_in_flight() && g8_cur_ring == r) {
+		(void)g8_fenced_write(G8_CP_RB_WPTR, *g8_ring_ats[r], G8_AHB_FENCE_WRITEDROPPED0);
+	} else {
+		g8_restore_wptr[r] = true;
+	}
+}
+
+static void
+gen8_preempt_setup(void)
+{
+	volatile uint32_t *postamble;
+	uint32_t count = 0;
+	uint64_t saved_smmu_info = 0;
+	uint32_t saved_gmem_sr_en = 0;
+	bool hw_touched = false, ring_published = false, safe_to_free = true;
+	thread_t thread;
+
+	if (!is_gen8() || gpu8_preempt_arg == 0) {
+		return;
+	}
+	PE_parse_boot_argn("gpu8_preempt_ib", &gpu8_preempt_ib, sizeof(gpu8_preempt_ib));
+	PE_parse_boot_argn("gpu8_preempt_post", &gpu8_preempt_post, sizeof(gpu8_preempt_post));
+	printf("adreno: Gen8 preemption (gpu8_preempt=%u): ring 1 at %#x, records at %#x/%#x (%u KB each), ib=%u post=%u\n",
+	    gpu8_preempt_arg, CORE_RING1_ADDRESS, CORE_RECORD_ADDRESS(0), CORE_RECORD_ADDRESS(1),
+	    PREEMPT_RECORD_SIZE / 1024u, gpu8_preempt_ib, gpu8_preempt_post);
+	if (!block_new(&core_space, &core_ring1, CORE_RING1_ADDRESS, CORE_RING_SIZE, pte_core()) ||
+	    !block_new(&core_space, &g8_core_smmu_info, CORE_SMMU_INFO_ADDRESS, 0x1000u * G8_PREEMPT_RINGS,
+	    pte_gmu() | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &g8_core_postamble, CORE_POSTAMBLE_ADDRESS, 0x1000u, pte_gmu() | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &g8_core_record[0], CORE_RECORD_ADDRESS(0), PREEMPT_RECORD_SIZE, pte_gmu()) ||
+	    !block_new(&core_space, &g8_core_record[1], CORE_RECORD_ADDRESS(1), PREEMPT_RECORD_SIZE, pte_gmu())) {
+		printf("adreno: Gen8 preemption: allocation failed; staying on single ring\n");
+		goto fail;
+	}
+	for (uint32_t i = 0; i < core_space.table_count; i++) {
+		to_memory((vm_offset_t)core_space.tables[i].table, 4096);
+	}
+	for (uint32_t r = 0; r < G8_PREEMPT_RINGS; r++) {
+		struct g8_preempt_record *rec = (struct g8_preempt_record *)g8_core_record[r].memory;
+		struct g8_cp_smmu_info *info = (struct g8_cp_smmu_info *)(g8_core_smmu_info.memory + 0x1000u * r);
+
+		info->magic = G8_SMMU_INFO_MAGIC;
+		info->ttbr0 = core_space.tables[0].phys;
+		info->asid = 0xdecafbadu;
+		info->context_idr = 0;
+		info->context_bank = core_space.context;
+		rec->magic = G8_PREEMPT_RECORD_MAGIC;
+		rec->info = 0;
+		rec->data = 0;
+		rec->rptr = 0;
+		rec->wptr = 0;
+		rec->cntl = 0x0000020cu;        /* matches G8_CP_RB_CNTL from step 20 */
+		rec->rbase = r == 0 ? CORE_RING_ADDRESS : CORE_RING1_ADDRESS;
+		rec->counter = 0;
+		rec->rptr_addr = CORE_SCRATCH_ADDRESS + G8_RPTR_AT(r);
+		rec->bv_rptr_addr = CORE_SCRATCH_ADDRESS + G8_BV_RPTR_AT(r);
+		to_memory(g8_core_record[r].memory, 4096);
+	}
+	to_memory(g8_core_smmu_info.memory, g8_core_smmu_info.size);
+
+	postamble = (volatile uint32_t *)g8_core_postamble.memory;
+	postamble[count++] = 7u << 28 | 3u | odd_parity(3u) << 15 | CP_REG_RMW << 16 | odd_parity(CP_REG_RMW) << 23;
+	postamble[count++] = G8_RBBM_PERFCTR_SRAM_INIT_CMD;
+	postamble[count++] = 0;
+	postamble[count++] = 1;
+	postamble[count++] = 7u << 28 | 6u | odd_parity(6u) << 15 | CP_WAIT_REG_MEM << 16 | odd_parity(CP_WAIT_REG_MEM) << 23;
+	postamble[count++] = 3u;
+	postamble[count++] = G8_RBBM_PERFCTR_SRAM_INIT_STATUS;
+	postamble[count++] = 0;
+	postamble[count++] = 1;
+	postamble[count++] = 1;
+	postamble[count++] = 0;
+	g8_postamble_words = count;
+	if (!gpu8_preempt_post) {
+		postamble[0] = 7u << 28 | (count - 1u) | odd_parity(count - 1u) << 15 | CP_NOP << 16 | odd_parity(CP_NOP) << 23;
+	}
+	to_memory(g8_core_postamble.memory, g8_core_postamble.size);
+
+	need(&gpu);
+	if (gpu.base != 0) {
+		saved_smmu_info = (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO)) |
+		    ((uint64_t)rd(gpu.base + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO) + 4u) << 32);
+		g8_aperture(0, 1);
+		saved_gmem_sr_en = rd(gpu.base + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE));
+		g8_aperture_default();
+	}
+	hw_touched = true;
+	put64(&gpu, "cp_ctx_switch_smmu_info", GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO), 0ull);
+	g8_aperture(0, 1);
+	put(&gpu, "rb_ctx_switch_gmem_sr_en", GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE), 1u);
+	g8_aperture_default();
+	(void)gen8_patch_pwrup_reglist();
+
+	g8_preempt_state = G8_PREEMPT_NONE;
+	g8_cur_ring = 0;
+	ring1_at = 0;
+	g8_last_ticket[0] = g8_last_ticket[1] = 0;
+	g8_ring_count[0] = g8_ring_count[1] = 0;
+	g8_ring_timed[0] = g8_ring_timed[1] = 0;
+	g8_restore_wptr[0] = g8_restore_wptr[1] = false;
+	gen8_preempt_halted = false;
+
+	{
+		uint32_t prev_sent = ring_sent;
+
+		g8_ring_select(0);
+		ring_command(CP_SET_PROTECTED_MODE, 1);
+		ring(0);
+		g8_ring_pseudo_regs(0);
+		g8_ring_yield(0);
+		if (!ring_run("enable Gen8 2-ring preemption (a8xx_preempt_start)")) {
+			/*
+			 * If ring_send() succeeded (ring_sent advanced), the CP may still be executing
+			 * CP_SET_PSEUDO_REG / CP_SET_AMBLE or holding the IOVAs. Keep the mappings pinned
+			 * rather than unmapping/freeing them underneath an active or wedged CP.
+			 */
+			if (ring_sent != prev_sent) {
+				safe_to_free = false;
+				printf("adreno: Gen8 preemption: a8xx_preempt_start stalled after WPTR publish; keeping buffers pinned\n");
+			} else {
+				printf("adreno: Gen8 preemption: a8xx_preempt_start failed before WPTR publish; staying on single ring\n");
+			}
+			goto fail;
+		}
+		ring_published = true;
+	}
+	g8_preempt_stat.since = mach_absolute_time();
+	os_atomic_store(&gen8_preempt_on, true, release);
+	os_atomic_store(&g8_preempt_running, 1u, release);
+	if (kernel_thread_start(g8_preempt_thread, NULL, &thread) != KERN_SUCCESS) {
+		os_atomic_store(&g8_preempt_running, 0u, release);
+		os_atomic_store(&gen8_preempt_on, false, release);
+		printf("adreno: Gen8 preemption: could not start poll thread; staying on single ring\n");
+		goto fail;
+	}
+	thread_deallocate(thread);
+	printf("adreno: Gen8 TWO RINGS, HARDWARE PREEMPTION ACTIVE (ring 0 = backboardd, ring 1 = clients)\n");
+	return;
+
+fail:
+	os_atomic_store(&gen8_preempt_on, false, release);
+	if (ring_published) {
+		g8_ring_select(0);
+		ring_command(CP_SET_PSEUDO_REG, 12);
+		ring(G8_PSEUDO_SMMU_INFO);
+		ring(0);
+		ring(0);
+		ring(G8_PSEUDO_NON_SECURE_SAVE_ADDR);
+		ring(0);
+		ring(0);
+		ring(G8_PSEUDO_NON_PRIV_SAVE_ADDR);
+		ring(0);
+		ring(0);
+		ring(G8_PSEUDO_COUNTER);
+		ring(0);
+		ring(0);
+		ring_command(CP_SET_AMBLE, 3);
+		ring(0);
+		ring(0);
+		ring(G8_KMD_AMBLE_TYPE << 20);
+		if (!ring_run("clear Gen8 preemption pseudo regs after setup failure")) {
+			safe_to_free = false;
+			printf("adreno: Gen8 preemption: failed to clear CP pseudo regs; keeping buffers pinned to avoid SMMU UAF\n");
+		}
+	}
+	if (safe_to_free) {
+		if (hw_touched) {
+			put64(&gpu, "cp_ctx_switch_smmu_info", GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO), saved_smmu_info);
+			g8_aperture(0, 1);
+			put(&gpu, "rb_ctx_switch_gmem_sr_en", GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE), saved_gmem_sr_en);
+			g8_aperture_default();
+			(void)gen8_patch_pwrup_reglist();
+		}
+		block_free(&core_space, &g8_core_record[1]);
+		block_free(&core_space, &g8_core_record[0]);
+		block_free(&core_space, &g8_core_postamble);
+		block_free(&core_space, &g8_core_smmu_info);
+		block_free(&core_space, &core_ring1);
+		if (core_space_is_on && smmu.base != 0) {
+			uint32_t context = smmu_context(&core_space);
+
+			wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
+			wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+			for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+				spin_us(10);
+			}
+		}
+		g8_postamble_words = 0;
+	}
+	g8_preempt_state = G8_PREEMPT_NONE;
+	g8_cur_ring = 0;
+	g8_ring_select(0);
+}
+
+void
+hakios_gpu_next_ring(uint32_t ring_idx)
+{
+	g8_submit_ring = ring_idx != 0 ? 1u : 0u;
+}
+
 /* How far the 3D core has got. */
 bool
 hakios_gpu_done(uint32_t fence)
 {
-	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	const uint32_t at = os_atomic_load(&gen8_preempt_on, acquire) ? G8_RING_FENCE_AT(fence & 1u) : GPU_FENCE_AT;
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + at);
 
 	to_memory((vm_offset_t)word, 4);
 	return (int32_t)(*word - fence) >= 0;
@@ -6113,6 +6894,39 @@ uint32_t
 hakios_gpu_last(void)
 {
 	return gpu_fence;
+}
+
+/*
+ * How long (ms) the 3D core has had unfinished work without any fence advancing; 0 when idle or
+ * not kept. Called by BoardGPU::gpuWait() and hakios_gpu_submit() under gGPULock so short client
+ * waits (e.g. Turnip 100 ms polls) still detect a stuck core after GPU_STUCK_MS (3 s).
+ */
+uint64_t
+hakios_gpu_stuck_ms(void)
+{
+	static uint64_t since;
+	static uint32_t seen;
+	uint32_t done;
+	bool idle;
+	uint64_t now = mach_absolute_time(), ns = 0;
+
+	if (!gpu_kept || core_scratch.memory == 0) {
+		return 0;
+	}
+	if (os_atomic_load(&gen8_preempt_on, acquire)) {
+		done = g8_scratch_word(G8_RING_FENCE_AT(0)) + g8_scratch_word(G8_RING_FENCE_AT(1));
+		idle = gen8_preempt_all_done();
+	} else {
+		done = g8_scratch_word(GPU_FENCE_AT);
+		idle = gpu_fence == 0 || (int32_t)(done - gpu_fence) >= 0;
+	}
+	if (done != seen || since == 0 || idle) {
+		seen = done;
+		since = now;
+		return 0;
+	}
+	absolutetime_to_nanoseconds(now - since, &ns);
+	return ns / NSEC_PER_MSEC;
 }
 
 /* The core is to write down what time it is: at one end of submission `fence`. */
@@ -6131,6 +6945,41 @@ ring_time(uint32_t fence, uint32_t end)
 static void
 gpu_times(void)
 {
+	static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
+
+	if (os_atomic_load(&gen8_preempt_on, acquire)) {
+		to_memory(core_scratch.memory, 4096);
+		for (uint32_t r = 0; r < G8_PREEMPT_RINGS; r++) {
+			volatile uint64_t *times = (volatile uint64_t *)(core_scratch.memory + G8_RING_TIMES_AT(r));
+			uint32_t done_cnt = g8_ring_count[r];
+			uint32_t done_fence = *(volatile uint32_t *)(core_scratch.memory + G8_RING_FENCE_AT(r));
+
+			if (g8_last_ticket[r] != 0 && (int32_t)(done_fence - g8_last_ticket[r]) < 0) {
+				uint32_t inflight = (g8_last_ticket[r] - done_fence) / 2u;
+				done_cnt = done_cnt > inflight ? done_cnt - inflight : g8_ring_timed[r];
+			}
+			if (done_cnt - g8_ring_timed[r] > GPU_TIMES) {
+				g8_ring_timed[r] = done_cnt - GPU_TIMES;
+			}
+			while (g8_ring_timed[r] != done_cnt) {
+				uint32_t slot = g8_ring_timed[r]++ % GPU_TIMES;
+
+				if (times[2 * slot + 1] > times[2 * slot]) {
+					uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
+					unsigned by = 0;
+
+					while (by < 6 && ticks >= under[by]) {
+						by++;
+					}
+					gpu_timed_by[by]++;
+					gpu_ticks += ticks;
+					os_atomic_add(&gpu_total_ticks, ticks, relaxed);
+					gpu_timed_count++;
+				}
+			}
+		}
+		return;
+	}
 	volatile uint64_t *times = (volatile uint64_t *)(core_scratch.memory + GPU_TIMES_AT);
 	uint32_t done;
 
@@ -6143,7 +6992,6 @@ gpu_times(void)
 		uint32_t slot = ++gpu_timed % GPU_TIMES;
 
 		if (gpu_timed != 0 && times[2 * slot + 1] > times[2 * slot]) {
-			static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
 			uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
 			unsigned by = 0;
 
@@ -6255,15 +7103,123 @@ gx_on(const char *when)
  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
  * full and the core is not reading it.
  */
+static uint32_t
+gen8_submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+{
+	uint32_t r = g8_submit_ring, wanted = 96u + 4u * count, room = 0, ticket, slot;
+
+	g8_submit_ring = 0;
+	if (wanted >= RING_WORDS) {
+		return 0;
+	}
+	lck_mtx_lock(&g8_preempt_lock);
+	for (int i = 0; i < 20000; i++) {
+		room = (g8_ring_rptr(r) + RING_WORDS - *g8_ring_ats[r] - 1u) % RING_WORDS;
+		if (room >= wanted) {
+			break;
+		}
+		if (i == 0) {
+			g8_preempt_stat.full[r]++;
+		}
+		lck_mtx_unlock(&g8_preempt_lock);
+		thread_wakeup((event_t)&g8_preempt_poller);
+		sleep_us(100);
+		lck_mtx_lock(&g8_preempt_lock);
+	}
+	if (room < wanted) {
+		lck_mtx_unlock(&g8_preempt_lock);
+		return 0;
+	}
+	gpu_times();
+	ticket = gpu_fence + 1u;
+	if ((ticket & 1u) != r) {
+		ticket++;
+	}
+	if (ticket == 0) {
+		ticket = 2u;
+	}
+	gpu_fence = ticket;
+	g8_last_ticket[r] = ticket;
+	slot = g8_ring_count[r]++ % GPU_TIMES;
+	g8_preempt_stat.submitted[r]++;
+
+	g8_ring_select(r);
+	g8_ring_thread(G8_SYNC_THREADS | G8_THREAD_BR);
+	g8_ring_pseudo_regs(r);
+	ring_command(CP_REG_TO_MEM, 3);
+	ring(G8_CP_ALWAYS_ON_COUNTER | 2u << 18 | 1u << 30);
+	ring(CORE_SCRATCH_ADDRESS + G8_RING_TIMES_AT(r) + 16u * slot);
+	ring(0);
+	g8_ring_thread(G8_THREAD_BOTH);
+	ring_command(CP_SET_MARKER, 1);
+	ring(G8_MARKER_IFPC_OFF);
+	if (gpu8_preempt_ib) {
+		ring_command(CP_SET_MARKER, 1);
+		ring(G8_MARKER_IB1LIST_START);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		ring_command(CP_INDIRECT_BUFFER, 3);
+		ring((uint32_t)addresses[i]);
+		ring((uint32_t)(addresses[i] >> 32));
+		ring(words[i]);
+	}
+	if (gpu8_preempt_ib) {
+		ring_command(CP_SET_MARKER, 1);
+		ring(G8_MARKER_IB1LIST_END);
+	}
+	ring_register(G8_CP_SCRATCH_GLOBAL_REG(2), ticket);
+	g8_ring_thread(G8_THREAD_BR);
+	ring_command(CP_EVENT_WRITE, 1);
+	ring(EVENT_INVALIDATE_DEPTH);
+	ring_command(CP_EVENT_WRITE, 1);
+	ring(EVENT_INVALIDATE_COLOR);
+	g8_ring_thread(G8_THREAD_BV);
+	ring_command(CP_EVENT_WRITE, 4);
+	ring(G8_EVENT_CACHE_CLEAN_TS);
+	ring(CORE_SCRATCH_ADDRESS + G8_RING_FENCE_AT(r) + 8u);
+	ring(0);
+	ring(ticket);
+	g8_ring_thread(G8_THREAD_BR);
+	ring_command(CP_WAIT_TIMESTAMP, 4);
+	ring(0);
+	ring(CORE_SCRATCH_ADDRESS + G8_RING_FENCE_AT(r) + 8u);
+	ring(0);
+	ring(ticket);
+	ring_command(CP_REG_TO_MEM, 3);
+	ring(G8_CP_ALWAYS_ON_COUNTER | 2u << 18 | 1u << 30);
+	ring(CORE_SCRATCH_ADDRESS + G8_RING_TIMES_AT(r) + 16u * slot + 8u);
+	ring(0);
+	ring_command(CP_EVENT_WRITE, 4);
+	ring(G8_EVENT_CACHE_CLEAN_TS);
+	ring(CORE_SCRATCH_ADDRESS + G8_RING_FENCE_AT(r));
+	ring(0);
+	ring(ticket);
+	g8_ring_thread(G8_THREAD_BOTH);
+	ring_command(CP_SET_MARKER, 1);
+	ring(G8_MARKER_IFPC_ON);
+	g8_ring_yield(1);
+	g8_ring_select(0);
+	g8_ring_flush(r);
+	g8_preempt_trigger();
+	lck_mtx_unlock(&g8_preempt_lock);
+	thread_wakeup((event_t)&g8_preempt_poller);
+	os_atomic_store(&gpu_committed_fence, ticket, release);
+	os_atomic_store(&gpu_last_submit_at, mach_absolute_time(), release);
+	os_atomic_inc(&gpu_submit_seq, release);
+	gpu_gov_signal();
+	return ticket;
+}
+
 uint32_t
 hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
+	const uint32_t overhead = is_gen8() ? 64u : 26u;
 	uint32_t wanted, room = 0, saved_ring_at, saved_fence;
 
-	if (count > RING_WORDS / 4) {
-		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
+	if (count > (RING_WORDS - overhead - 1u) / 4u) {
+		return 0;               /* (more than the ring holds: avoids wrap and ensures room < RING_WORDS) */
 	}
-	wanted = 26 + 4 * count;
+	wanted = overhead + 4u * count;
 
 	/*
 	 * (the run is ending, or has given the GPU back: its core has no power, and a register of it would hang the bus. The
@@ -6272,6 +7228,10 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	 */
 	if (!gpu_kept || !gx_on("a submission")) {
 		return 0;
+	}
+	(void)hakios_gpu_stuck_ms();
+	if (os_atomic_load(&gen8_preempt_on, acquire)) {
+		return gen8_submit_rings(addresses, words, count);
 	}
 
 	for (int i = 0; i < 20000; i++) {
@@ -6290,27 +7250,77 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
-	ring_time(gpu_fence, 0);
-	ring_command(CP_EVENT_WRITE, 1);
-	ring(EVENT_INVALIDATE_DEPTH);
-	ring_command(CP_EVENT_WRITE, 1);
-	ring(EVENT_INVALIDATE_COLOR);
-	for (uint32_t i = 0; i < count; i++) {
-		ring_command(CP_INDIRECT_BUFFER, 3);
-		ring((uint32_t)addresses[i]);
-		ring((uint32_t)(addresses[i] >> 32));
-		ring(words[i]);
+	if (is_gen8()) {
+		/*
+		 * Gen8 concurrent-binning (BR/BV) single-ring submission wrapper: Turnip A840 emits
+		 * BR+BV packets inside every IB1, so the ring must bracket IBs with CP_THREAD_CONTROL
+		 * (THREAD_BOTH) + IFPC_OFF/ON and synchronize BV completion via G8_BV_FENCE_AT before
+		 * BR records end timestamp and publishes the submission fence at GPU_FENCE_AT.
+		 */
+		g8_ring_thread(G8_SYNC_THREADS | G8_THREAD_BR);
+		ring_time(gpu_fence, 0);
+		g8_ring_thread(G8_THREAD_BOTH);
+		ring_command(CP_SET_MARKER, 1);
+		ring(G8_MARKER_IFPC_OFF);
+		for (uint32_t i = 0; i < count; i++) {
+			ring_command(CP_INDIRECT_BUFFER, 3);
+			ring((uint32_t)addresses[i]);
+			ring((uint32_t)(addresses[i] >> 32));
+			ring(words[i]);
+		}
+		ring_register(G8_CP_SCRATCH_GLOBAL_REG(2), gpu_fence);
+		g8_ring_thread(G8_THREAD_BR);
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_DEPTH);
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_COLOR);
+		g8_ring_thread(G8_THREAD_BV);
+		ring_command(CP_EVENT_WRITE, 4);
+		ring(G8_EVENT_CACHE_CLEAN_TS);
+		ring(CORE_SCRATCH_ADDRESS + G8_BV_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
+		g8_ring_thread(G8_THREAD_BR);
+		ring_command(CP_WAIT_TIMESTAMP, 4);
+		ring(0);
+		ring(CORE_SCRATCH_ADDRESS + G8_BV_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
+		if (gpu_exact) {
+			ring_command(CP_WAIT_FOR_IDLE, 0);
+		}
+		ring_time(gpu_fence, 1);
+		ring_command(CP_EVENT_WRITE, 4);
+		ring(G8_EVENT_CACHE_CLEAN_TS);
+		ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
+		g8_ring_thread(G8_THREAD_BOTH);
+		ring_command(CP_SET_MARKER, 1);
+		ring(G8_MARKER_IFPC_ON);
+	} else {
+		ring_time(gpu_fence, 0);
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_DEPTH);
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_COLOR);
+		for (uint32_t i = 0; i < count; i++) {
+			ring_command(CP_INDIRECT_BUFFER, 3);
+			ring((uint32_t)addresses[i]);
+			ring((uint32_t)(addresses[i] >> 32));
+			ring(words[i]);
+		}
+		if (gpu_exact) {
+			ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
+		}
+		ring_time(gpu_fence, 1);
+		ring_register(CP_SCRATCH_REG2, gpu_fence);
+		ring_command(CP_EVENT_WRITE, 4);
+		ring(EVENT_CACHE_FLUSH);
+		ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
 	}
-	if (gpu_exact) {
-		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
-	}
-	ring_time(gpu_fence, 1);
-	ring_register(is_gen8() ? G8_CP_SCRATCH_GLOBAL_REG(2) : CP_SCRATCH_REG2, gpu_fence);
-	ring_command(CP_EVENT_WRITE, 4);
-	ring(is_gen8() ? G8_EVENT_CACHE_CLEAN_TS : EVENT_CACHE_FLUSH);
-	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
-	ring(0);
-	ring(gpu_fence);
 	if (!ring_send()) {
 		printf("adreno: gpu: Gen8 WPTR fenced write failed for submission %u: rolling back ring %u -> %u\n", gpu_fence,
 		    ring_at, saved_ring_at);
@@ -6319,8 +7329,9 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		return 0;
 	}
 	os_atomic_store(&gpu_committed_fence, gpu_fence, release);
-	os_atomic_store(&gpu_last_submit_at, mach_absolute_time(), relaxed);
-	os_atomic_inc(&gpu_submit_seq, relaxed);
+	os_atomic_store(&gpu_last_submit_at, mach_absolute_time(), release);
+	os_atomic_inc(&gpu_submit_seq, release);
+	gpu_gov_signal();
 	return gpu_fence;
 }
 
@@ -6359,8 +7370,118 @@ gen8_set_perf_level(uint32_t perf_idx)
 	return ok;
 }
 
-#define GPU_GOV_MS      50u
-#define GPU_GOV_IDLE_MS 250u
+#define GPU_GOV_MS                20u
+#define GPU_GOV_IDLE_MS           600u
+#define GPU_GOV_BOOST_MS          350u
+#define GPU_GOV_BOOST_IDX         12u   /* 726 MHz (corner 5) on SM8850 Bin 1 */
+#define GPU_GOV_THERMAL_START     12u   /* ignore mild CPU-driven thermal steps 0..11 */
+#define GPU_GOV_THERMAL_CRIT      18u   /* critical thermal: allow dropping below active floor */
+#define GPU_GOV_THERMAL_FLOOR_IDX 11u   /* 646 MHz active floor while th_s < GPU_GOV_THERMAL_CRIT */
+
+void hakios_gpu_boost(void);
+
+void
+hakios_gpu_boost(void)
+{
+	uint64_t now = mach_absolute_time();
+
+	os_atomic_store(&gpu_boost_at, now != 0 ? now : 1ull, release);
+	gpu_gov_signal();
+}
+
+/*
+ * Compute the thermal-capped GPU OPP ceiling. Global thermal step th_s is driven primarily by CPU
+ * hotspots; keep GPU unthrottled on mild steps (0..11 when th_of >= 20, or proportionally ~60% when
+ * th_of < 20), scale from start..th_of with an active floor at idx 11 (~646 MHz on SM8850) unless
+ * thermal reaches critical (step >= 18 when th_of >= 20, or ~90% when th_of < 20).
+ */
+static uint32_t
+gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, uint32_t th_of, uint32_t th_g)
+{
+	uint32_t cap = max_idx;
+
+	if (th_of != 0) {
+		uint32_t start = th_of >= 20u ? GPU_GOV_THERMAL_START :
+		    MIN(th_of, MAX(1u, (th_of * 60u + 50u) / 100u));
+		uint32_t crit = th_of >= 20u ? GPU_GOV_THERMAL_CRIT :
+		    MIN(th_of, MAX(start + 1u, (th_of * 90u + 50u) / 100u));
+
+		if (th_s >= start) {
+			uint32_t eff_s = MIN(th_s, th_of);
+			uint32_t floor_idx = th_s >= crit ? min_idx :
+			    MIN(max_idx, MAX(min_idx, GPU_GOV_THERMAL_FLOOR_IDX));
+
+			if (th_of >= start) {
+				uint32_t num = eff_s - (start - 1u);
+				uint32_t den = th_of - (start - 1u);
+				uint32_t drop = (max_idx - min_idx) * num / den;
+
+				cap = max_idx > min_idx + drop ? max_idx - drop : min_idx;
+			} else {
+				cap = min_idx;
+			}
+			if (cap < floor_idx) {
+				cap = floor_idx;
+			}
+		}
+	}
+	if (th_g != 0) {
+		/* Thermal guard / Low Power Mode step (0..9 -> min_idx..max_idx ceiling) */
+		uint32_t gdrop = (max_idx - min_idx) * MIN(th_g, 9u) / 9u;
+		uint32_t gcap = max_idx > min_idx + gdrop ? max_idx - gdrop : min_idx;
+
+		if (gcap < cap) {
+			cap = gcap;
+		}
+	}
+	return cap;
+}
+
+static uint32_t
+gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t busy_pct, uint32_t dsub,
+    bool active_now, bool idle_expired, bool boost_active, uint32_t *down_ticks)
+{
+	uint32_t target = cur;
+
+	if (active_now && busy_pct < 60u) {
+		busy_pct = 60u;
+	}
+	if (!active_now && dsub == 0 && !boost_active && idle_expired) {
+		target = min_idx;
+		*down_ticks = 0;
+	} else if (busy_pct >= 55u) {
+		target = cap;
+		*down_ticks = 0;
+	} else if (busy_pct >= 35u || (dsub >= 8u && busy_pct >= 15u)) {
+		target = MIN(cap, cur + 4u);
+		*down_ticks = 0;
+	} else if (busy_pct >= 20u) {
+		target = MIN(cap, cur + 2u);
+		*down_ticks = 0;
+	} else if (busy_pct < 15u && !boost_active) {
+		if (++(*down_ticks) >= 4u) {
+			target = cur > min_idx + 2u ? cur - 2u : min_idx;
+			*down_ticks = 0;
+		}
+	} else {
+		*down_ticks = 0;
+	}
+	if (boost_active) {
+		uint32_t boost_target = MIN(cap, MAX(min_idx, GPU_GOV_BOOST_IDX));
+
+		if (target < boost_target) {
+			target = boost_target;
+		}
+		*down_ticks = 0;
+	}
+	if (target > cap) {
+		target = cap;
+	}
+	if (target < min_idx) {
+		target = min_idx;
+	}
+	return target;
+}
 
 static void
 gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
@@ -6368,74 +7489,74 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 	const uint32_t min_idx = gpu_profile->default_speed;
 	const uint32_t max_idx = MAX(min_idx, gpu_gov_max_idx);
 	uint64_t prev_ticks = os_atomic_load(&gpu_total_ticks, relaxed);
-	uint32_t prev_seq = os_atomic_load(&gpu_submit_seq, relaxed);
+	uint32_t prev_seq = os_atomic_load(&gpu_submit_seq, acquire);
 	uint32_t down_ticks = 0, failures = 0;
+	bool idle_sleep = false;
+	uint32_t idle_kick = 0, idle_seq = 0;
 
 	while (os_atomic_load(&gpu_gov_stop, acquire) == 0 && gpu_kept && !gpu_gx_lost) {
-		assert_wait_timeout(&gpu_gov_wake, THREAD_UNINT, GPU_GOV_MS, NSEC_PER_MSEC);
+		if (idle_sleep) {
+			assert_wait(&gpu_gov_wake, THREAD_UNINT);
+			os_atomic_store(&gpu_gov_sleeping, 1u, seq_cst);
+			if (os_atomic_load(&gpu_gov_stop, seq_cst) != 0 || !gpu_kept || gpu_gx_lost ||
+			    os_atomic_load(&gpu_gov_kick, seq_cst) != idle_kick ||
+			    os_atomic_load(&gpu_submit_seq, seq_cst) != idle_seq) {
+				os_atomic_store(&gpu_gov_sleeping, 0u, seq_cst);
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				idle_sleep = false;
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+				os_atomic_store(&gpu_gov_sleeping, 0u, seq_cst);
+				idle_sleep = false;
+			}
+		} else {
+			assert_wait_timeout(&gpu_gov_wake, THREAD_UNINT, GPU_GOV_MS, NSEC_PER_MSEC);
+			if (os_atomic_load(&gpu_gov_stop, acquire) != 0 || !gpu_kept || gpu_gx_lost) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				break;
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 		if (os_atomic_load(&gpu_gov_stop, acquire) != 0 || !gpu_kept || gpu_gx_lost) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
 			break;
 		}
-		thread_block(THREAD_CONTINUE_NULL);
-		if (os_atomic_load(&gpu_gov_stop, acquire) != 0 || !gpu_kept || gpu_gx_lost) {
-			break;
-		}
+		uint32_t sample_kick = os_atomic_load(&gpu_gov_kick, acquire);
 		uint64_t ticks = os_atomic_load(&gpu_total_ticks, relaxed);
-		uint32_t seq = os_atomic_load(&gpu_submit_seq, relaxed);
-		uint64_t last_sub = os_atomic_load(&gpu_last_submit_at, relaxed);
+		uint32_t seq = os_atomic_load(&gpu_submit_seq, acquire);
+		uint64_t last_sub = os_atomic_load(&gpu_last_submit_at, acquire);
+		uint64_t boost_at = os_atomic_load(&gpu_boost_at, acquire);
 		uint32_t fence = os_atomic_load(&gpu_committed_fence, acquire);
+		uint64_t now = mach_absolute_time();
 		uint64_t dticks = ticks - prev_ticks;
 		uint32_t dsub = seq - prev_seq;
 		bool active_now = fence != 0 && !hakios_gpu_done(fence);
+		bool boost_active = false;
 		uint64_t idle_ns = 0;
-		uint32_t busy_pct, cur = gen8_active_perf_idx, cap = max_idx, target = cur;
+		uint32_t busy_pct, cur = gen8_active_perf_idx, cap, target;
 		uint32_t th_of = 0, th_s = hakios_thermal_step(&th_of);
+		uint32_t th_g = hakios_thermal_guard();
 
 		prev_ticks = ticks;
 		prev_seq = seq;
-		if (th_of != 0 && th_s != 0) {
-			uint32_t drop = (max_idx - min_idx) * MIN(th_s, th_of) / th_of;
+		if (boost_at != 0) {
+			if (now >= boost_at) {
+				uint64_t boost_ns = 0;
 
-			cap = max_idx > min_idx + drop ? max_idx - drop : min_idx;
-		}
-		if (!active_now && last_sub != 0) {
-			uint64_t now = mach_absolute_time();
-
-			if (now > last_sub) {
-				absolutetime_to_nanoseconds(now - last_sub, &idle_ns);
+				absolutetime_to_nanoseconds(now - boost_at, &boost_ns);
+				boost_active = boost_ns < (uint64_t)GPU_GOV_BOOST_MS * NSEC_PER_MSEC;
+			} else {
+				boost_active = true;
 			}
 		}
+		if (!active_now && last_sub != 0 && now > last_sub) {
+			absolutetime_to_nanoseconds(now - last_sub, &idle_ns);
+		}
+		bool idle_expired = last_sub == 0 || idle_ns >= (uint64_t)GPU_GOV_IDLE_MS * NSEC_PER_MSEC;
+
+		cap = gpu_gov_compute_cap(min_idx, max_idx, th_s, th_of, th_g);
 		busy_pct = (uint32_t)MIN(100ull, (dticks * 10ull / 192ull) * 100ull / (GPU_GOV_MS * 1000ull));
-		if (active_now && busy_pct < 60u) {
-			busy_pct = 60u;
-		}
-		if (!active_now && dsub == 0 && (last_sub == 0 || idle_ns >= (uint64_t)GPU_GOV_IDLE_MS * NSEC_PER_MSEC)) {
-			target = min_idx;
-			down_ticks = 0;
-		} else if (busy_pct >= 75u) {
-			target = cap;
-			down_ticks = 0;
-		} else if (busy_pct >= 45u || (dsub >= 10u && busy_pct >= 15u)) {
-			target = MIN(cap, cur + 3u);
-			down_ticks = 0;
-		} else if (busy_pct >= 25u) {
-			target = MIN(cap, cur + 2u);
-			down_ticks = 0;
-		} else if (busy_pct < 15u) {
-			if (++down_ticks >= 4u) {
-				target = cur > min_idx + 2u ? cur - 2u : min_idx;
-				down_ticks = 0;
-			}
-		} else {
-			down_ticks = 0;
-		}
-		if (target > cap) {
-			target = cap;
-		}
-		if (target < min_idx) {
-			target = min_idx;
-		}
+		target = gpu_gov_compute_target(min_idx, cap, cur, busy_pct, dsub, active_now, idle_expired,
+		    boost_active, &down_ticks);
 		if (target != cur) {
 			if (!gen8_set_perf_level(target)) {
 				if (++failures >= 3u) {
@@ -6447,7 +7568,14 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 				failures = 0;
 			}
 		}
+		if (!active_now && dsub == 0 && !boost_active && idle_expired &&
+		    gen8_active_perf_idx == min_idx) {
+			idle_sleep = true;
+			idle_kick = sample_kick;
+			idle_seq = seq;
+		}
 	}
+	os_atomic_store(&gpu_gov_sleeping, 0u, seq_cst);
 	os_atomic_store(&gpu_gov_running, 0, release);
 }
 
@@ -6460,6 +7588,7 @@ gpu_gov_start(void)
 		return;
 	}
 	os_atomic_store(&gpu_gov_stop, 0, release);
+	os_atomic_store(&gpu_gov_sleeping, 0, release);
 	os_atomic_store(&gpu_gov_running, 1, release);
 	if (kernel_thread_start(gpu_gov_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -6476,7 +7605,7 @@ static bool
 gpu_gov_quiesce(void)
 {
 	lck_mtx_lock(&adreno_hfi_lock);
-	os_atomic_store(&gpu_gov_stop, 1, release);
+	os_atomic_store(&gpu_gov_stop, 1, seq_cst);
 	lck_mtx_unlock(&adreno_hfi_lock);
 	if (os_atomic_load(&gpu_gov_running, acquire) == 0) {
 		return true;
@@ -6495,17 +7624,22 @@ gpu_gov_quiesce(void)
 void
 hakios_gpu_ib(uint64_t ib[2])
 {
-	const uint32_t ib1_base = is_gen8() ? GPU_WORD(G8_CP_IB1_BASE) : CP_IB1_BASE;
-	const uint32_t ib1_rem = is_gen8() ? GPU_WORD(G8_CP_IB1_REM_SIZE) : CP_IB1_REM_SIZE;
-	const uint32_t ib2_base = is_gen8() ? GPU_WORD(G8_CP_IB2_BASE) : CP_IB2_BASE;
-	const uint32_t ib2_rem = is_gen8() ? GPU_WORD(G8_CP_IB2_REM_SIZE) : CP_IB2_REM_SIZE;
-
 	if (!gpu_kept || !gx_on("where the command processor is")) {
 		ib[0] = ib[1] = 0;
 		return;
 	}
-	ib[0] = rd(gpu.base + ib1_rem) != 0 ? (uint64_t)rd(gpu.base + ib1_base + 4) << 32 | rd(gpu.base + ib1_base) : 0;
-	ib[1] = rd(gpu.base + ib2_rem) != 0 ? (uint64_t)rd(gpu.base + ib2_base + 4) << 32 | rd(gpu.base + ib2_base) : 0;
+	if (is_gen8()) {
+		/* G8_CP_IB1/IB2_* are per-pipe aperture registers; reading under PIPE_NONE returns 0xdeafbead. */
+		g8_aperture(0, 1);
+		ib[0] = rd(gpu.base + GPU_WORD(G8_CP_IB1_REM_SIZE)) != 0 ?
+		    (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE)) : 0;
+		ib[1] = rd(gpu.base + GPU_WORD(G8_CP_IB2_REM_SIZE)) != 0 ?
+		    (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE)) : 0;
+		g8_aperture_default();
+		return;
+	}
+	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
+	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
 }
 
 /* A submission does not come back: what the 3D core and its SMMU context say. */
@@ -6522,22 +7656,42 @@ hakios_gpu_report(const char *why)
 		return;
 	}
 	if (is_gen8()) {
-		uint32_t fault, protect;
+		uint32_t done_br = core_scratch.memory != 0 ? g8_scratch_word(GPU_FENCE_AT) : 0;
+		uint32_t done_bv = core_scratch.memory != 0 ? g8_scratch_word(G8_BV_FENCE_AT) : 0;
+		uint32_t cp_int_global = rd(gpu.base + GPU_WORD(G8_CP_INTERRUPT_STATUS_GLOBAL));
+		uint32_t br_fault, br_int, br_protect, br_sqe, br_ib1_rem, br_ib2_rem;
+		uint32_t bv_fault, bv_int, bv_protect, bv_sqe, bv_ib1_rem, bv_ib2_rem;
+		uint64_t br_ib1, br_ib2, bv_ib1, bv_ib2;
 
 		g8_aperture(0, 1);
-		fault = rd(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE));
-		protect = rd(gpu.base + GPU_WORD(G8_CP_PROTECT_STATUS_PIPE));
+		br_fault = rd(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE));
+		br_int = rd(gpu.base + GPU_WORD(G8_CP_INTERRUPT_STATUS_PIPE));
+		br_protect = rd(gpu.base + GPU_WORD(G8_CP_PROTECT_STATUS_PIPE));
+		br_sqe = rd(gpu.base + GPU_WORD(G8_CP_SQE_STATUS_PIPE));
+		br_ib1 = (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE));
+		br_ib1_rem = rd(gpu.base + GPU_WORD(G8_CP_IB1_REM_SIZE));
+		br_ib2 = (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE));
+		br_ib2_rem = rd(gpu.base + GPU_WORD(G8_CP_IB2_REM_SIZE));
+
+		g8_aperture(0, 2);
+		bv_fault = rd(gpu.base + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE));
+		bv_int = rd(gpu.base + GPU_WORD(G8_CP_INTERRUPT_STATUS_PIPE));
+		bv_protect = rd(gpu.base + GPU_WORD(G8_CP_PROTECT_STATUS_PIPE));
+		bv_sqe = rd(gpu.base + GPU_WORD(G8_CP_SQE_STATUS_PIPE));
+		bv_ib1 = (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE));
+		bv_ib1_rem = rd(gpu.base + GPU_WORD(G8_CP_IB1_REM_SIZE));
+		bv_ib2 = (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE));
+		bv_ib2_rem = rd(gpu.base + GPU_WORD(G8_CP_IB2_REM_SIZE));
 		g8_aperture_default();
-		printf("adreno: gpu: %s (Gen8): submission %u, done %u; ring rptr %u wptr %u; status %#x, int %#x, "
-		    "cp_fault %#x, cp_protect %#x\n", why, gpu_fence,
-		    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), rd(gpu.base + GPU_WORD(G8_CP_RB_RPTR)),
-		    ring_at, rd(gpu.base + GPU_WORD(G8_RBBM_STATUS)), rd(gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS)),
-		    fault, protect);
-		printf("adreno: gpu:   IB1 %#llx (%u rem), IB2 %#llx (%u rem)\n",
-		    (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB1_BASE)),
-		    rd(gpu.base + GPU_WORD(G8_CP_IB1_REM_SIZE)),
-		    (uint64_t)rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE) + 4) << 32 | rd(gpu.base + GPU_WORD(G8_CP_IB2_BASE)),
-		    rd(gpu.base + GPU_WORD(G8_CP_IB2_REM_SIZE)));
+
+		printf("adreno: gpu: %s (Gen8): submission %u, done BR %u BV %u; ring rptr %u bv_rptr %u wptr %u; "
+		    "status %#x, rbbm_int %#x, cp_int_global %#x\n", why, gpu_fence, done_br, done_bv,
+		    rd(gpu.base + GPU_WORD(G8_CP_RB_RPTR)), rd(gpu.base + GPU_WORD(G8_CP_RB_RPTR_BV)), ring_at,
+		    rd(gpu.base + GPU_WORD(G8_RBBM_STATUS)), rd(gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS)), cp_int_global);
+		printf("adreno: gpu:   BR: fault %#x int %#x protect %#x sqe %#x; IB1 %#llx (%u rem), IB2 %#llx (%u rem)\n",
+		    br_fault, br_int, br_protect, br_sqe, br_ib1, br_ib1_rem, br_ib2, br_ib2_rem);
+		printf("adreno: gpu:   BV: fault %#x int %#x protect %#x sqe %#x; IB1 %#llx (%u rem), IB2 %#llx (%u rem)\n",
+		    bv_fault, bv_int, bv_protect, bv_sqe, bv_ib1, bv_ib1_rem, bv_ib2, bv_ib2_rem);
 		step = 0;
 		if (space_faulted(&core_space)) {
 			wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
@@ -7357,8 +8511,12 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
+			PE_parse_boot_argn("gpu8_preempt", &gpu8_preempt_arg, sizeof(gpu8_preempt_arg));
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+			if (is_gen8() && gpu8_preempt_arg != 0) {
+				gen8_preempt_setup();
+			}
 			gpu_kept = true;
 			quiet = true;
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");

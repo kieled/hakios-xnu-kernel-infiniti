@@ -246,7 +246,12 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
-            'PerfPowerServices')
+            'PerfPowerServices',
+            # (Darwin 27.2 RAM-boot crash/respawn loops: safetyalertsd 15x SIGABRT on pruned UserNotifications bundle;
+            # spaceattributiond 28x 10s respawn loop on RAM /var; icloudmailagent SIGTRAP on pruned CoreML weight.bin;
+            # finhealthd FinHealthXPCServices SIGABRT loop. financed is kept because passd synchronously depends on
+            # com.apple.financed.service.coredatastore and SIGTRAPs if it is pruned.)
+            'safetyalertsd', 'spaceattributiond', 'icloudmailagent', 'finhealthd')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -316,6 +321,9 @@ def quiet_fairplayd(label, job):
 
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
+# Explicitly named labels intentionally bypass DENY (only --rest applies DENY). Callers that want a
+# DENY-listed daemon such as com.apple.wifid pass it explicitly on the command line (e.g. root26-darwin.sh
+# gates com.apple.wifid behind WIFI_JOB=1).
 for label in labels:
     with open(f'{src}/{label}.plist', 'rb') as f:
         job = plistlib.load(f)

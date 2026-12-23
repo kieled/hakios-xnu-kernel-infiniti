@@ -100,18 +100,18 @@ static struct hv_periph p_hbst = { .name = "HAP_HBST" };
 static struct hv_periph p_sdam = { .name = "HAP_SDAM" };
 
 static void
-spmi_lock(void)
+spmi_lock(unsigned bus)
 {
 	if (!leaving) {
-		hakios_spmi_lock();
+		hakios_spmi_lock_bus(bus);
 	}
 }
 
 static void
-spmi_unlock(void)
+spmi_unlock(unsigned bus)
 {
 	if (!leaving) {
-		hakios_spmi_unlock();
+		hakios_spmi_unlock_bus(bus);
 	}
 }
 
@@ -124,9 +124,9 @@ spmi_read_bus(const struct hakios_spmi *bus, const struct hv_periph *p, uint8_t 
 		return "no channel";
 	}
 	for (int tries = 0; tries < 3; tries++) {
-		spmi_lock();
+		spmi_lock(bus->bus);
 		problem = hakios_spmi_read(hakios_spmi_observer(bus, p->channel), reg, bytes, count);
-		spmi_unlock();
+		spmi_unlock(bus->bus);
 		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
 			break;
 		}
@@ -293,6 +293,7 @@ static uint16_t cfg_rev, ptn_rev, hbst_rev;
 static uint32_t nominal_ohm = 9;        /* default 9 ohm (0816 LRA), updated from SDAM if present */
 static uint32_t active_t_lra_us;
 static uint32_t max_vmax_mv = 3600;
+static uint32_t last_vmax_mv = UINT32_MAX;
 static bool is_hv_driver = true;
 static bool clamp_at_5v;
 
@@ -321,9 +322,9 @@ give_up(const char *why)
 	/* Best-effort immediate stop of SPMI_PLAY (single safe write of 0x00) */
 	if (p_cfg.writable && p_cfg.write != 0 &&
 	    SPMI_ID_OF(hakios_spmi_channel_map(&arb, p_cfg.channel)) == p_cfg.id) {
-		spmi_lock();
+		spmi_lock(arb.bus);
 		(void)hakios_spmi_write(p_cfg.write, HAP_CFG_SPMI_PLAY, 0x00);
-		spmi_unlock();
+		spmi_unlock(arb.bus);
 		playing_now = false;
 	}
 }
@@ -363,13 +364,13 @@ send_bytes_raw(const struct hv_periph *p, uint8_t reg, const uint8_t *buf, uint3
 		return "arbiter channel map changed";
 	}
 	for (int tries = 0; tries < 3; tries++) {
-		spmi_lock();
+		spmi_lock(arb.bus);
 		if (count == 1) {
 			problem = hakios_spmi_write(p->write, reg, buf[0]);
 		} else {
 			problem = hakios_spmi_write_bytes(p->write, reg, buf, count);
 		}
-		spmi_unlock();
+		spmi_unlock(arb.bus);
 		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
 			break;
 		}
@@ -633,6 +634,9 @@ healthy(const char *when)
 static bool
 module_enable(bool enable)
 {
+	if (!enable) {
+		last_vmax_mv = UINT32_MAX;
+	}
 	if (enable) {
 		/* HAP530_HV: 500 us pre-delay avoids VNDRV overshoot and HW debounce */
 		wait_us(500);
@@ -701,6 +705,12 @@ set_vmax_mv(uint32_t vmax_mv)
 		return false;
 	}
 
+	step = is_hv_driver ? VMAX_HV_STEP_MV : VMAX_MV_STEP_MV;
+	vmax_code = (uint8_t)(vmax_mv / step);
+	if (last_vmax_mv == (uint32_t)vmax_code * step) {
+		return true;
+	}
+
 	/* HAP530_HV: mask ZX_TO_FAULT and temporarily disable CL_VDRIVE around VMAX write */
 	uint8_t zx_orig = 0, zx_masked;
 	if (!get_reg(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig)) {
@@ -724,8 +734,7 @@ set_vmax_mv(uint32_t vmax_mv)
 		return false;
 	}
 
-	step = is_hv_driver ? VMAX_HV_STEP_MV : VMAX_MV_STEP_MV;
-	vmax_code = (uint8_t)(vmax_mv / step);
+	last_vmax_mv = UINT32_MAX;
 	if (!put_reg(&p_cfg, HAP_CFG_VMAX, vmax_code)) {
 		(void)send_bytes_raw(&p_cfg, HAP_CFG_ZX_SYNC_CFG, &zx_orig, 1);
 		(void)send_bytes_raw(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv, 1);
@@ -741,7 +750,11 @@ set_vmax_mv(uint32_t vmax_mv)
 		(void)send_bytes_raw(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, &cl_vdrv, 1);
 		return false;
 	}
-	return put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv);
+	if (!put_reg(&p_ptn, HAP_PTN_CL_VDRIVE_CTL, cl_vdrv)) {
+		return false;
+	}
+	last_vmax_mv = (uint32_t)vmax_code * step;
+	return true;
 }
 
 static bool
@@ -795,6 +808,7 @@ restore_hw(void)
 {
 	bool all_ok = true;
 
+	last_vmax_mv = UINT32_MAX;
 	if (!arb_mapped || !p_cfg.writable || p_cfg.write == 0) {
 		active_hw = false;
 		return;
@@ -969,6 +983,7 @@ configure_hw(void)
 	}
 
 	/* Initial VMAX = nominal steady VMAX, then restore headroom to 1500 mV */
+	last_vmax_mv = UINT32_MAX;
 	if (!set_vmax_mv(b->haptic_hv.vmax_mv) || !set_vmax_hdrm_mv(VMAX_HDRM_DEFAULT_MV)) {
 		restore_hw();
 		return false;
@@ -1137,7 +1152,7 @@ play_direct_pulse(uint32_t vmax_mv, uint8_t amplitude, unsigned ms)
 #define TOLD_EVENTS             24u
 
 static volatile uint64_t heard_us, quiet_us, onset_us;
-static volatile uint32_t heard_peak, onset_frames;
+static volatile uint32_t heard_peak, onset_frames, wake_gen;
 static uint32_t settle_frames = SETTLE_FRAMES;
 static uint64_t written_frames;
 static unsigned taps, loops, capped;
@@ -1194,6 +1209,7 @@ hv_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 				heard_peak = peak;
 			}
 			if (onset || (before < settle_frames && onset_frames >= settle_frames) || heard_peak >= LOUD_ENOUGH) {
+				__atomic_fetch_add(&wake_gen, 1, __ATOMIC_SEQ_CST);
 				thread_wakeup((event_t)&onset_frames);
 			}
 		} else {
@@ -1201,6 +1217,7 @@ hv_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 			if (heard_us > quiet_us && onset_frames < settle_frames) {
 				quiet_us = now;
+				__atomic_fetch_add(&wake_gen, 1, __ATOMIC_SEQ_CST);
 				thread_wakeup((event_t)&onset_frames);
 			}
 			quiet_us = now;
@@ -1252,7 +1269,8 @@ serve_darwin(void)
 	}
 	say("haptic: serving Darwin Actuator on /dev/hakios-haptic (HAP530_HV)\n");
 	HakiosHapticsReady();
-	while (!broken && !leaving) {
+	while (!broken && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+		uint32_t seen_gen = __atomic_load_n(&wake_gen, __ATOMIC_SEQ_CST);
 		uint64_t now = now_us();
 		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
 		uint32_t peak = heard_peak;
@@ -1344,10 +1362,21 @@ serve_darwin(void)
 				break;
 			}
 		}
-		if (leaving) {
+		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 			wait_ms(4);
 		} else {
-			assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, 4000, NSEC_PER_USEC);
+			bool idle_sleep = (state == IDLE) && !playing_now && !(active && onset_us != tap_onset);
+
+			if (idle_sleep) {
+				assert_wait((event_t)&onset_frames, THREAD_UNINT);
+			} else {
+				assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, 4000, NSEC_PER_USEC);
+			}
+			if (__atomic_load_n(&wake_gen, __ATOMIC_SEQ_CST) != seen_gen ||
+			    __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				continue;
+			}
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
@@ -1541,7 +1570,11 @@ hakios_haptic_qcom_hv_quiesce(void)
 	if ((!active_hw && !hw_saved) || !arb_mapped || !p_cfg.writable || p_cfg.write == 0) {
 		return;
 	}
-	leaving = true;
+	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
+	__atomic_fetch_add(&wake_gen, 1, __ATOMIC_SEQ_CST);
+	if (ml_get_interrupts_enabled()) {
+		thread_wakeup((event_t)&onset_frames);
+	}
 	restore_hw();
 	if (level == 5) {
 		say("haptic: quiesced (%u taps, %u vibrations, %u cut, %llu frames)\n",

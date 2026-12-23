@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,64 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,66 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -105,6 +105,8 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/buttons.c	standard
 +bsd/dev/board/rtc.c	standard
 +bsd/dev/board/battery.c	standard
++bsd/dev/board/vbat.c	standard
++bsd/dev/board/sleep_stats.c	standard
 +bsd/dev/board/ufs.c	standard
 +bsd/dev/board/ufshc.c	standard
 +bsd/dev/board/net.c	standard
@@ -147,7 +149,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +213,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +215,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -167,7 +169,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +451,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +453,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -175,7 +177,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +475,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +477,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -207,6 +209,18 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
  #define __ptrauth_only __unused
  #endif // __has_feature(ptrauth_calls)
  #endif /* !KERNEL */
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,7 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
 diff --git a/iokit/conf/files b/iokit/conf/files
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
@@ -362,6 +376,15 @@ diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
  MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101			-mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103                  -mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
+@@ -773,7 +774,7 @@ ifeq ($(PLATFORM),iPhoneOS)
+ # CFLAGS_DEVELOPMENT is folded into CFLAGS_KASAN. For the time being we leave this check here,
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
+-UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
++UBSAN_MINIMAL_RUNTIME := DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
 @@ -1098,8 +1099,10 @@ LDFLAGS_KERNEL_RELEASEARM64     = \
  	$(LDFLAGS_KERNEL_SEGARM64) \
  	$(LDFLAGS_KERNEL_STRIP_LTO)

@@ -15,11 +15,13 @@
  * the mode Darwin hears completed last is the one it asked for last (a short "on" after a long "off"
  * would otherwise be completed first, and the stale "off" after it).
  *
- * With display modes that complete, SpringBoard's idle timer does what it does on a phone: the lock
- * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
- * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
- * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
- * the screen stays lit until the side button turns it off.
+ * With display modes that complete, SpringBoard's idle timer does what it does on a phone: it dims and locks after the
+ * time set in Settings (Auto-Lock), and the lock screen goes dark some ten seconds after the last touch. Boot-arg
+ * screen_stays_on=1, for tests and for a phone being brought up: every timeout of
+ * -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer, and the screen stays lit until
+ * the side button turns it off.
+ * (NSStringFromCBDisplayMode_bls priority and screen_stays_on=1 gating ported from
+ * lopro104/hakios_kernel_google_sunfish.)
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
@@ -205,7 +207,12 @@ transition(id self, SEL selector, long long mode, double duration, id curve_chan
 static void
 mode_name_init(void)
 {
+	/*
+	 * The mode is CoreBrightness's (CBDisplayMode: 0 Off, 3 ActiveOn, 4 Dimmed), so its own function comes first.
+	 * BacklightServices' list numbers other modes: by it 3 was AlwaysOnLive and 4 Live, and the panel was never dimmed.
+	 */
 	static const char *const names[] = {
+		"NSStringFromCBDisplayMode_bls",
 		"NSStringFromBLSBacklightDisplayMode", "NSStringFromBLSDisplayMode", "NSStringFromBLSHDisplayMode",
 		"BLSBacklightDisplayModeDescription",
 	};
@@ -241,8 +248,16 @@ idle_timer_init(void)
 {
 	Class timer = objc_getClass("SBBacklightIdleTimer");
 	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
-	char types[32] = "?", line[160];
+	char arguments[1024], types[32] = "?", line[160];
+	size_t size = sizeof(arguments);
 
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	arguments[sizeof(arguments) - 1] = '\0';
+	if (strstr(arguments, "screen_stays_on=1") == NULL) {
+		return;
+	}
 	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
 		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
 		say(line);

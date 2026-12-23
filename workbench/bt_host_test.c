@@ -80,10 +80,19 @@ write_unit(u_int32_t unit, const uint8_t *bytes, size_t length)
 static pthread_mutex_t sent_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t sent_bytes[1024];
 static volatile unsigned sent_length, sent_packets;
+static volatile bool slow_send_active;
+static volatile bool slow_send_entered;
+static volatile bool slow_send_release;
 
 static int
 controller_send(const uint8_t *h4, unsigned length)
 {
+	if (__atomic_load_n(&slow_send_active, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&slow_send_entered, true, __ATOMIC_RELEASE);
+		for (unsigned i = 0; i < 600 && !__atomic_load_n(&slow_send_release, __ATOMIC_ACQUIRE); i++) {
+			usleep(5000);
+		}
+	}
 	pthread_mutex_lock(&sent_lock);
 	if (length <= sizeof(sent_bytes) - sent_length) {
 		memcpy(sent_bytes + sent_length, h4, length);
@@ -94,17 +103,52 @@ controller_send(const uint8_t *h4, unsigned length)
 	return 0;
 }
 
+static volatile bool rx_kicked;
+static volatile unsigned kick_count;
+static unsigned kts_calls, fail_kts_at;
+
+static void
+controller_kick(void)
+{
+	__atomic_fetch_add(&kick_count, 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rx_kicked, true, __ATOMIC_RELEASE);
+}
+
 static int
 controller_receive(uint8_t *h4 __unused, unsigned room __unused, unsigned wait_ms)
 {
-	usleep(wait_ms * 1000);
+	for (unsigned slept = 0; slept < wait_ms; slept += 5) {
+		if (__atomic_exchange_n(&rx_kicked, false, __ATOMIC_ACQ_REL)) {
+			return 0;
+		}
+		usleep(5000);
+	}
 	return 0;
 }
 
-static const struct board_bt_controller controller_model = { "the model", controller_send, controller_receive };
+static kern_return_t
+test_kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread)
+{
+	if (++kts_calls == fail_kts_at) {
+		*thread = NULL;
+		return KERN_FAILURE;
+	}
+	return kernel_thread_start(fn, arg, thread);
+}
+
+static bool test_irqs_enabled = true;
+
+static const struct board_bt_controller controller_model = { "the model", controller_send, controller_receive, NULL };
+static const struct board_bt_controller controller_model_irq = {
+	"the model (irq)", controller_send, controller_receive, controller_kick
+};
 
 /* (statics of the file under test are the test's to read) */
+#define ml_get_interrupts_enabled() test_irqs_enabled
+#define kernel_thread_start test_kernel_thread_start
 #include "board/bt_host.c"
+#undef kernel_thread_start
+#undef ml_get_interrupts_enabled
 
 /* what the controller was sent: exactly these bytes? */
 static bool
@@ -174,11 +218,83 @@ not_the_connected_socket(void)
 	EVENTUALLY(sent_exactly(acl, sizeof(acl)), 2000, "only it reaches the controller (%u bytes)", sent_length);
 }
 
+/* Split-I/O quiesce stops both tx_worker and carry cleanly before clearing controller. */
+static void
+quiesce_stops_split_workers(void)
+{
+	CHECK(board_bt_start(&controller_model_irq) == 0 && registered.ctl_connect != NULL, "started split-I/O: %s", log_text);
+	CHECK(split_io && __atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE), "both split-I/O workers active");
+	CHECK(connect_unit(1) == 0, "unit 1 connects");
+	CHECK(write_unit(1, acl, sizeof(acl)) == 0, "ACL written in split-I/O");
+	EVENTUALLY(sent_exactly(acl, sizeof(acl)), 2000, "tx_worker delivered ACL (%u bytes, %u pkts)",
+	    sent_length, sent_packets);
+
+	hakios_bt_host_quiesce();
+	CHECK(kick_count >= 1, "quiesce kicked RX waiter (%u)", kick_count);
+	CHECK(!__atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE), "tx_worker stopped cleanly");
+	CHECK(!__atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE), "rx_worker stopped cleanly");
+	CHECK(__atomic_load_n(&controller, __ATOMIC_ACQUIRE) == NULL && !split_io, "controller cleared after workers stopped");
+	CHECK(controller_send_serialized(acl, sizeof(acl)) == EIO && sent_packets == 1,
+	    "serialized send returns EIO after quiesce without dereferencing NULL controller");
+	hakios_bt_host_quiesce();
+	CHECK(__atomic_load_n(&controller, __ATOMIC_ACQUIRE) == NULL, "quiesce is idempotent");
+}
+
+/* If starting the RX worker (carry) fails after tx_worker starts, tx_worker is stopped before clearing controller. */
+static void
+carry_start_failure_stops_tx_worker(void)
+{
+	fail_kts_at = 2;        /* 1st start: tx_worker succeeds; 2nd start: carry fails */
+	CHECK(board_bt_start(&controller_model_irq) == ENOMEM, "board_bt_start fails with ENOMEM when carry fails");
+	CHECK(!__atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE), "tx_worker exited before controller was cleared");
+	CHECK(!__atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE), "rx_worker not active");
+	CHECK(__atomic_load_n(&controller, __ATOMIC_ACQUIRE) == NULL && !split_io, "controller cleared cleanly");
+	CHECK(controller_send_serialized(acl, sizeof(acl)) == EIO && sent_packets == 0,
+	    "no packet sent after failed start");
+}
+
+static void *
+release_slow_send_thread(void *arg __unused)
+{
+	usleep(350000);
+	__atomic_store_n(&slow_send_release, true, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+/* Quiesce waits past 200 ms for an in-flight slow TX to finish before clearing controller. */
+static void
+quiesce_waits_for_slow_tx(void)
+{
+	pthread_t release_thread;
+
+	__atomic_store_n(&slow_send_active, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&slow_send_entered, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&slow_send_release, false, __ATOMIC_RELEASE);
+	CHECK(board_bt_start(&controller_model_irq) == 0, "started split-I/O for slow TX test");
+	CHECK(connect_unit(1) == 0, "unit 1 connects");
+	CHECK(write_unit(1, acl, sizeof(acl)) == 0, "ACL queued");
+	EVENTUALLY(__atomic_load_n(&slow_send_entered, __ATOMIC_ACQUIRE), 2000, "tx_worker entered controller_send");
+
+	/* Release the slow TX after 350 ms (> old 200 ms quiesce timeout, < new 2000 ms timeout) */
+	CHECK(pthread_create(&release_thread, NULL, release_slow_send_thread, NULL) == 0, "spawn release thread");
+
+	hakios_bt_host_quiesce();
+	pthread_join(release_thread, NULL);
+	CHECK(!__atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE), "tx_worker exited before quiesce returned");
+	CHECK(!__atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE), "rx_worker exited before quiesce returned");
+	CHECK(__atomic_load_n(&controller, __ATOMIC_ACQUIRE) == NULL && !__atomic_load_n(&split_io, __ATOMIC_ACQUIRE),
+	    "controller cleared only after slow TX worker finished");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "a_second_socket", a_second_socket }, { "not_the_connected_socket", not_the_connected_socket },
+		{ "quiesce_stops_split_workers", quiesce_stops_split_workers },
+		{ "carry_start_failure_stops_tx_worker", carry_start_failure_stops_tx_worker },
+		{ "quiesce_waits_for_slow_tx", quiesce_waits_for_slow_tx },
 	};
 
 	if (argc < 2) {

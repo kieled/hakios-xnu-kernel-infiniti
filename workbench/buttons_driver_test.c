@@ -705,6 +705,22 @@ a_short_silence(void)
 	no_write();
 }
 
+/* per-bus SPMI locks: bus 0 and bus 1 lock independently, and hakios_spmi_lock() wraps bus 0 */
+static void
+per_bus_locks(void)
+{
+	hakios_spmi_lock();
+	hakios_spmi_lock_bus(1);
+	hakios_spmi_unlock_bus(1);
+	hakios_spmi_unlock();
+
+	hakios_spmi_lock_bus(1);
+	hakios_spmi_lock_bus(0);
+	hakios_spmi_unlock_bus(0);
+	hakios_spmi_unlock_bus(1);
+	CHECK(true, "per-bus locks acquired independently without deadlock");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -721,7 +737,7 @@ main(int argc, char **argv)
 		{ "board_without_keys", board_without_keys }, { "held_in_the_summary", held_in_the_summary },
 		{ "a_short_silence", a_short_silence }, { "held_when_the_bus_stops", held_when_the_bus_stops },
 		{ "held_when_its_peripheral_stops", held_when_its_peripheral_stops },
-		{ "unknown_board", unknown_board },
+		{ "unknown_board", unknown_board }, { "per_bus_locks", per_bus_locks },
 	};
 
 	if (argc < 2) {

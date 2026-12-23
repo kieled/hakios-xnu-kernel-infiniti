@@ -49,7 +49,53 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #include <console/serial_protos.h>
  
-@@ -345,7 +348,11 @@ arm_auxkc_init(void *mh, void *base)
+@@ -90,6 +93,45 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #endif /* HIBERNATION */
+ 
++#if defined(__arm64__) && !HAS_ARM_FEAT_SSBS2
++/*
++ * Runtime-gated FEAT_SSBS (Speculative Store Bypass Safe):
++ * On cores implementing FEAT_SSBS (ID_AA64PFR1_EL1.SSBS >= 1, e.g. Oryon),
++ * enable SCTLR_EL1.DSSBS and PSTATE.SSBS=1 in EL1/EL0 (matching Linux default;
++ * SSBS=0 costs Oryon ~1.7-2.5x on store-to-load heavy code). On older cores
++ * without FEAT_SSBS (SSBS == 0), leave DSSBS/SSBS untouched. Boot-arg ssbs=0
++ * disables.
++ */
++bool arm64_ssbs_enabled = false;
++static bool arm64_ssbs_probed = false;
++
++static void
++arm64_ssbs_init_cpu(bool is_boot_cpu)
++{
++	uint64_t pfr1 = __builtin_arm_rsr64("ID_AA64PFR1_EL1");
++	uint64_t ssbs = (pfr1 & ID_AA64PFR1_EL1_SSBS_MASK) >> ID_AA64PFR1_EL1_SSBS_OFFSET;
++
++	if (is_boot_cpu && !arm64_ssbs_probed) {
++		uint32_t ssbs_arg = 1;
++		(void)PE_parse_boot_argn("ssbs", &ssbs_arg, sizeof(ssbs_arg));
++		arm64_ssbs_enabled = (ssbs >= 1) && (ssbs_arg != 0);
++		arm64_ssbs_probed = true;
++	}
++
++	if (arm64_ssbs_enabled && ssbs >= 1) {
++		uint64_t sctlr = __builtin_arm_rsr64("SCTLR_EL1");
++		if ((sctlr & SCTLR_DSSBS) == 0) {
++			__builtin_arm_wsr64("SCTLR_EL1", sctlr | SCTLR_DSSBS);
++			__builtin_arm_isb(ISB_SY);
++		}
++		if (ssbs >= 2) {
++			/* msr SSBS, #1 (FEAT_SSBS2 immediate PSTATE update for EL1) */
++			__asm__ volatile (".inst 0xd503413f" ::: "memory");
++		}
++	}
++}
++#endif /* defined(__arm64__) && !HAS_ARM_FEAT_SSBS2 */
++
+ extern void     patch_low_glo(void);
+ extern int      serial_init(void);
+ extern void sleep_token_buffer_init(void);
+@@ -345,7 +387,11 @@ arm_auxkc_init(void *mh, void *base)
   */
  
  __startup_func
@@ -61,7 +107,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  arm_init(
  	boot_args       *args)
  {
-@@ -356,9 +363,12 @@ arm_init(
+@@ -356,9 +402,12 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
@@ -74,7 +120,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* If kernel integrity is supported, use a constant copy of the boot args. */
  	const_boot_args = *args;
-@@ -368,7 +378,9 @@ arm_init(
+@@ -368,7 +417,9 @@ arm_init(
  	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
  #endif /* APPLEVIRTUALPLATFORM */
  
@@ -84,7 +130,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -376,6 +388,7 @@ arm_init(
+@@ -376,6 +427,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -92,7 +138,18 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -489,12 +502,16 @@ arm_init(
+@@ -384,6 +436,10 @@ arm_init(
+ 
+ 	configure_misc_apple_boot_args();
+ 	configure_misc_apple_regs(true);
++	arm64_icache_check_cpu_ctr();
++#if !HAS_ARM_FEAT_SSBS2
++	arm64_ssbs_init_cpu(true);
++#endif
+ 
+ #if HAS_UPSI_FAILURE_INJECTION
+ 	/* UPSI (Universal Panic and Stall Injection) Logic
+@@ -489,12 +545,16 @@ arm_init(
  	 * preemption level is not really meaningful for the bootstrap thread.
  	 */
  	thread->machine.preemption_count = 0;
@@ -109,7 +166,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/*
  	 * Initialize the timer callout world
-@@ -502,6 +519,7 @@ arm_init(
+@@ -502,6 +562,7 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -117,7 +174,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	processor_bootstrap();
  
-@@ -583,8 +601,11 @@ arm_init(
+@@ -583,8 +644,11 @@ arm_init(
  
  	/* Setup debugging output. */
  	const unsigned int serial_exists = serial_init();
@@ -129,7 +186,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -614,6 +635,7 @@ arm_init(
+@@ -614,6 +678,7 @@ arm_init(
  		}
  		serial_set_on_demand(on_demand);
  	}
@@ -137,7 +194,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	if (kern_feature_override(KF_SERIAL_OVRD)) {
  		serialmode = 0;
  	}
-@@ -624,7 +646,9 @@ arm_init(
+@@ -624,7 +689,9 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -147,7 +204,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* setup console output */
  	PE_init_printf(FALSE);
-@@ -687,6 +711,7 @@ arm_init(
+@@ -687,6 +754,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -155,7 +212,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	machine_startup(args);
  }
  
-@@ -696,6 +721,75 @@ arm_init(
+@@ -696,6 +764,75 @@ arm_init(
   *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
   */
  
@@ -231,8 +288,16 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  void
  arm_init_cpu(
  	cpu_data_t      *cpu_data_ptr,
-@@ -719,6 +813,10 @@ arm_init_cpu(
+@@ -717,8 +854,18 @@ arm_init_cpu(
  
+ 	os_atomic_andnot(&cpu_data_ptr->cpu_flags, SleepState, relaxed);
+ 
++#if defined(__arm64__)
++	arm64_icache_check_cpu_ctr();
++#if !HAS_ARM_FEAT_SSBS2
++	arm64_ssbs_init_cpu(false);
++#endif
++#endif
  
  	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
 +#if defined(GENERIC_PSCI_SMP)
@@ -242,7 +307,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(false);
-@@ -750,6 +848,7 @@ arm_init_cpu(
+@@ -750,6 +897,7 @@ arm_init_cpu(
  
  #if __arm64__
  	wfe_timeout_init();
@@ -250,6 +315,185 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	pmap_clear_user_ttb();
  	flush_mmu_tlb();
  #endif
+@@ -852,9 +1000,12 @@ arm_init_idle_cpu(
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
+ 
+ #if __arm64__
++#if !HAS_ARM_FEAT_SSBS2
++	arm64_ssbs_init_cpu(false);
++#endif
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+-	flush_mmu_tlb();
++	flush_core_tlb();
+ #endif
+ 
+ #ifdef  APPLETYPHOON
+diff --git a/osfmk/arm/arm_timer.c b/osfmk/arm/arm_timer.c
+--- a/osfmk/arm/arm_timer.c
++++ b/osfmk/arm/arm_timer.c
+@@ -74,6 +74,11 @@ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ 	cpu_data_ptr = getCpuDatap();
+ 	mytimer = &cpu_data_ptr->rtclock_timer; /* Point to the event timer */
+ 	abstime = mach_absolute_time(); /* Get the time now */
++#if defined(GENERIC_PSCI_SMP)
++	/* hakios (boot-arg wakewho=1, ported from lopro104/hakios_kernel_google_sunfish): timer wakeup profiler */
++	const uint64_t hakios_entry = abstime, hakios_queue_deadline = mytimer->deadline;
++	bool hakios_due = false;
++#endif
+ 
+ 	/* is it time for an idle timer event? */
+ 	if ((cpu_data_ptr->idle_timer_deadline > 0) && (cpu_data_ptr->idle_timer_deadline <= abstime)) {
+@@ -95,6 +100,9 @@ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ 	/* has a pending clock timer expired? */
+ 	if (mytimer->deadline <= abstime) {     /* Have we expired the
+ 		                                 * deadline? */
++#if defined(GENERIC_PSCI_SMP)
++		hakios_due = true;
++#endif
+ 		mytimer->has_expired = TRUE;    /* Remember that we popped */
+ 		mytimer->deadline = EndOfAllTime;       /* Set timer request to
+ 		                                         * the end of all time
+@@ -106,7 +114,15 @@ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ 	}
+ 
+ 	processor = PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr);
++#if defined(GENERIC_PSCI_SMP)
++	if (!running_timers_expire(processor, abstime) && !hakios_due) {
++		extern void hakios_wake_nothing(uint64_t early);
++
++		hakios_wake_nothing(hakios_queue_deadline > hakios_entry ? hakios_queue_deadline - hakios_entry : 0);
++	}
++#else
+ 	(void)running_timers_expire(processor, abstime);
++#endif
+ 	/*
+ 	 * No need to update abstime.
+ 	 */
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -45,7 +45,28 @@
+ #include <vm/vm_map.h>
+ #include <vm/pmap.h>
+ 
++#include <arm/atomic.h>
+ #include <arm/misc_protos.h>
++#if defined(__arm64__)
++#include <arm64/proc_reg.h>
++#include <os/atomic_private.h>
++
++/* 0 = unprobed, 1 = all probed CPUs PIPT with IminLine >= (1<<MMU_I_CLINE), -1 = non-PIPT sticky. */
++int32_t arm64_icache_pipt_state = 0;
++
++void
++arm64_icache_check_cpu_ctr(void)
++{
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	uint32_t iminline = 4u << (ctr & 0xFu);
++	if ((ctr & CTR_EL0_L1Ip_MASK) == CTR_EL0_L1Ip_PIPT && iminline >= (1u << MMU_I_CLINE)) {
++		(void)os_atomic_cmpxchg(&arm64_icache_pipt_state, 0, 1, release);
++	} else {
++		os_atomic_store(&arm64_icache_pipt_state, -1, release);
++		InvalidatePoU_Icache();
++	}
++}
++#endif
+ 
+ /*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+@@ -148,8 +169,45 @@ dcache_incoherent_io_flush64(
+ 	unsigned int remaining,
+ 	unsigned int *res)
+ {
++	pmap_paddr_t paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++	if (size == 0) {
++		return;
++	}
++
++	if (isphysmem(paddr)) {
++		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
++		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
++			vm_size_t first_chunk = PAGE_SIZE - (paddr & PAGE_MASK);
++			if (size <= first_chunk) {
++				__builtin_arm_dsb(DSB_SY); /* Drain WC merge buffer to PoC for non-coherent DMA masters */
++				return;
++			}
++			bool all_noncacheable = true;
++			pmap_paddr_t scan = paddr + first_chunk;
++			unsigned int rem = size - (unsigned int)first_chunk;
++			while (rem > 0) {
++				if (!isphysmem(scan)) {
++					all_noncacheable = false;
++					break;
++				}
++				unsigned int w = pmap_cache_attributes((ppnum_t) (scan >> PAGE_SHIFT));
++				if ((w != VM_WIMG_IO) && (w != VM_WIMG_WCOMB) && (w != VM_WIMG_RT)) {
++					all_noncacheable = false;
++					break;
++				}
++				unsigned int step = (rem > PAGE_SIZE) ? PAGE_SIZE : rem;
++				scan += step;
++				rem -= step;
++			}
++			if (all_noncacheable) {
++				__builtin_arm_dsb(DSB_SY); /* Drain WC merge buffer to PoC for non-coherent DMA masters */
++				return;
++			}
++		}
++	}
++
+ 	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
+ 		FlushPoC_Dcache();
+ 		if (cpu_data_ptr->cpu_cache_dispatch != NULL) {
+@@ -158,7 +216,6 @@ dcache_incoherent_io_flush64(
+ 		*res = BWOpDone;
+ 	} else {
+ 		vm_offset_t     vaddr;
+-		pmap_paddr_t    paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 		vm_size_t       count;
+ 		unsigned int    wimg_bits, index;
+ 
+@@ -191,6 +248,7 @@ dcache_incoherent_io_flush64(
+ 		}
+ 	}
+ 
++	__builtin_arm_dsb(DSB_SY); /* Full-system PoC ordering for non-coherent DMA masters */
+ 	return;
+ }
+ 
+@@ -207,6 +265,7 @@ dcache_incoherent_io_store64(
+ 	if (isphysmem(paddr)) {
+ 		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
+ 		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
++			__builtin_arm_dsb(DSB_SY); /* Drain WC merge buffer to PoC for non-coherent DMA masters */
+ 			return;
+ 		}
+ 	}
+@@ -250,6 +309,7 @@ dcache_incoherent_io_store64(
+ 		}
+ 	}
+ 
++	__builtin_arm_dsb(DSB_SY); /* Full-system PoC ordering for non-coherent DMA masters */
+ 	return;
+ }
+ 
+diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
+--- a/osfmk/arm/caches_internal.h
++++ b/osfmk/arm/caches_internal.h
+@@ -83,6 +83,10 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ 
+ extern void InvalidatePoU_Icache(void);
+ extern void InvalidatePoU_IcacheRegion(vm_offset_t va, size_t length);
++#if defined(__arm64__)
++extern int32_t arm64_icache_pipt_state;
++extern void arm64_icache_check_cpu_ctr(void);
++#endif
+ 
+ extern void cache_sync_page(ppnum_t pp);
+ 
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
@@ -276,10 +520,180 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
  
  	*commpage_bits |= bits;
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -411,11 +411,34 @@ arm_mvfp_info(void)
+ }
+ 
+ 
++static void
++decode_ccsidr(uint64_t raw, bool ccidx, uint32_t *linesz, uint32_t *assoc, uint32_t *numsets)
++{
++	if (ccidx) {
++		*linesz = 16U << (raw & 0x7ULL);
++		*assoc = (uint32_t)((raw >> 3) & 0x1fffffULL) + 1U;
++		*numsets = (uint32_t)((raw >> 32) & 0xffffffULL) + 1U;
++	} else {
++		arm_cache_ccsidr_info_t info;
++		info.value = (uint32_t)raw;
++		*linesz = 4U * (1U << (info.bits.LineSize + 2U));
++		*assoc = info.bits.Assoc + 1U;
++		*numsets = info.bits.NumSets + 1U;
++	}
++}
++
+ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+ 	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++	uint64_t raw_ccsidr;
++	uint32_t linesz = 0, assoc = 0, numsets = 0;
++#if defined(__arm64__)
++	const bool has_ccidx = (((__builtin_arm_rsr64("ID_AA64MMFR2_EL1") >> 20) & 0xfULL) != 0);
++#else
++	const bool has_ccidx = false;
++#endif
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -444,35 +467,41 @@ do_cacheid(void)
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	raw_ccsidr = machine_read_ccsidr64();
++	arm_cache_ccsidr_info.value = (uint32_t)raw_ccsidr;
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
+-	case 0x1:
+-		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+-		break;
+-	case 0x2:
+-		cpuid_cache_info_p->c_type = CACHE_READ_ALLOCATION;
+-		break;
+-	case 0x4:
++	if (has_ccidx) {
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_BACK;
+-		break;
+-	case 0x8:
+-		cpuid_cache_info_p->c_type = CACHE_WRITE_THROUGH;
+-		break;
+-	default:
+-		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
++	} else {
++		switch (arm_cache_ccsidr_info.bits.c_type) {
++		case 0x1:
++			cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
++			break;
++		case 0x2:
++			cpuid_cache_info_p->c_type = CACHE_READ_ALLOCATION;
++			break;
++		case 0x4:
++			cpuid_cache_info_p->c_type = CACHE_WRITE_BACK;
++			break;
++		case 0x8:
++			cpuid_cache_info_p->c_type = CACHE_WRITE_THROUGH;
++			break;
++		default:
++			cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
++		}
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	decode_ccsidr(raw_ccsidr, has_ccidx, &linesz, &assoc, &numsets);
++	cpuid_cache_info_p->c_linesz = linesz;
++	cpuid_cache_info_p->c_assoc = assoc;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+@@ -485,11 +514,13 @@ do_cacheid(void)
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++		raw_ccsidr = machine_read_ccsidr64();
++		arm_cache_ccsidr_info.value = (uint32_t)raw_ccsidr;
+ 
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		decode_ccsidr(raw_ccsidr, has_ccidx, &linesz, &assoc, &numsets);
++		cpuid_cache_info_p->c_linesz = linesz;
++		cpuid_cache_info_p->c_assoc = assoc;
++		cpuid_cache_info_p->c_l2size = numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+@@ -507,7 +538,7 @@ do_cacheid(void)
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = (numsets * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+@@ -518,11 +549,12 @@ do_cacheid(void)
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++		raw_ccsidr = machine_read_ccsidr64();
++		arm_cache_ccsidr_info.value = (uint32_t)raw_ccsidr;
++		uint32_t c_linesz = 0, c_assoc = 0, c_sets = 0;
++		decode_ccsidr(raw_ccsidr, has_ccidx, &c_linesz, &c_assoc, &c_sets);
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = c_sets * c_linesz * c_assoc;
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+diff --git a/osfmk/arm/cpuid_internal.h b/osfmk/arm/cpuid_internal.h
+--- a/osfmk/arm/cpuid_internal.h
++++ b/osfmk/arm/cpuid_internal.h
+@@ -41,6 +41,7 @@ arm_mvfp_info_t *machine_arm_mvfp_info(void);
+ uint32_t machine_read_midr(void);
+ uint32_t machine_read_clidr(void);
+ uint32_t machine_read_ccsidr(void);
++uint64_t machine_read_ccsidr64(void);
+ 
+ // CSSELR_EL1.Level bits position 0b1110.
+ typedef enum {
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c
-@@ -93,11 +93,17 @@ machine_arm_debug_info(void)
+@@ -61,6 +61,15 @@ machine_read_ccsidr(void)
+ 	return (uint32_t)ccsidr;
+ }
+ 
++uint64_t
++machine_read_ccsidr64(void)
++{
++	uint64_t ccsidr;
++	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
++
++	return ccsidr;
++}
++
+ void
+ machine_write_csselr(csselr_cache_level level, csselr_cache_type type)
+ {
+@@ -93,11 +102,17 @@ machine_arm_debug_info(void)
  void
  machine_do_mvfpid()
  {
@@ -426,7 +840,28 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
-@@ -468,7 +468,12 @@ absolutetime_to_microtime(uint64_t       abstime,
+@@ -424,6 +424,10 @@ SetIdlePop(void)
+ 		return FALSE;
+ 	}
+ 
++	if (cdp->cpu_idle_latency == 0x0ULL) {
++		return TRUE;
++	}
++
+ 	time = cdp->rtcPop - cdp->cpu_idle_latency;
+ 
+ 	delay_time = deadline_to_decrementer(time, current_time);
+@@ -443,6 +447,9 @@ ClearIdlePop(
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
++	if (wfi && cdp->cpu_idle_pop == 0x0ULL) {
++		return;
++	}
+ 	cdp->cpu_idle_pop = 0x0ULL;
+ 
+ 	/*
+@@ -468,7 +475,12 @@ absolutetime_to_microtime(uint64_t       abstime,
  	*secs = t64 = abstime / rtclock_sec_divisor;
  	abstime -= (t64 * rtclock_sec_divisor);
  
@@ -440,6 +875,84 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
  }
  
  void
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -44,9 +44,9 @@
+ LEXT(InvalidatePoU_Icache)
+ LEXT(invalidate_mmu_icache)
+ 	ARM64_PROLOG
+-	dsb		sy
++	dsb		ish
+ 	ic		ialluis								// Invalidate icache
+-	dsb		sy
++	dsb		ish
+ 	isb		sy
+ 	ret
+ 
+@@ -61,8 +61,14 @@ LEXT(invalidate_mmu_icache)
+ LEXT(InvalidatePoU_IcacheRegion)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
++	cbz		x1, L_ipui_done
+ 	bl		EXT(CleanPoU_DcacheRegion)
+-#if __ARM_IC_NOALIAS_ICACHE__
++#if !__ARM_IC_NOALIAS_ICACHE__
++	adrp	x9, EXT(arm64_icache_pipt_state)@page
++	ldr		w9, [x9, EXT(arm64_icache_pipt_state)@pageoff]
++	cmp		w9, #1
++	b.ne	L_ipui_ialluis
++#endif
+ 	mov		x9, #((1<<MMU_I_CLINE)-1) 
+ 	and		x2, x0, x9
+ 	bic		x0, x0, x9							// Cached aligned
+@@ -74,11 +80,16 @@ L_ipui_loop:
+ 	add		x0, x0, #1<<MMU_I_CLINE				// Get next cache aligned addr
+ 	subs	x1, x1, #1							// Decrementer cache line counter
+ 	b.pl	L_ipui_loop							// Loop in counter not null
+-	dsb		sy
++	dsb		ish
++	isb		sy
++#if !__ARM_IC_NOALIAS_ICACHE__
++	b		L_ipui_done
++L_ipui_ialluis:
++	ic		ialluis
++	dsb		ish
+ 	isb		sy
+-#else
+-	bl		EXT(InvalidatePoU_Icache)
+ #endif
++L_ipui_done:
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)
+ 
+@@ -256,21 +267,24 @@ LEXT(CleanPoU_DcacheRegion)
+ 	ARM64_PROLOG
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* "Fully Coherent." */
++	dsb		sy
+ #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++	cbz		x1, L_cpudr_done
+ 	mov		x9, #((1<<MMU_CLINE)-1)
+ 	and		x2, x0, x9
+ 	bic		x3, x0, x9							// Cached aligned
+ 	add		x4, x1, x2
+ 	sub		x4, x4, #1
+ 	lsr		x4, x4, #MMU_CLINE					// Set cache line counter
+-	dmb		sy
++	dmb		ish
+ L_cpudr_loop:
+ 	dc		cvau, x3							// Clean dcache line to PoU 
+ 	add		x3, x3, #(1<<MMU_CLINE)				// Get next cache aligned addr
+ 	subs	x4, x4, #1							// Decrementer cache line counter
+ 	b.pl	L_cpudr_loop						// Loop in counter not null
++L_cpudr_done:
++	dsb		ish
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
+-	dsb		sy
+ 	ret
+ 
+ .macro CLEANPOC_DCACHEREGION
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -469,6 +982,19 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		platform_cache_idle_enter();
  #endif
  
+@@ -610,6 +615,12 @@ cpu_idle(void)
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif defined(GENERIC_PSCI_SMP)
++		/* hakios (melvincarroz/ios-hyper): WFI, or PSCI standby retention when next timer is far */
++		{
++			extern void psci_smp_idle(uint64_t next_pop);
++			psci_smp_idle(cpu_data_ptr->rtcPop);
++		}
+ #else
+ 		__builtin_arm_wfi();
+ #endif
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c
@@ -909,7 +1435,7 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -980,6 +980,133 @@ el1_sp1_serror_vector_long:
+@@ -980,6 +980,138 @@ el1_sp1_serror_vector_long:
  .endmacro
  
  el0_synchronous_vector_64_long:
@@ -1025,8 +1551,13 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 +	mov		x30, x2
 +	b		Lhakios_tb_done
 +Lhakios_tb_done:
-+	adrp	x3, EXT(hakios_tb_emulated)@page
-+	add		x3, x3, EXT(hakios_tb_emulated)@pageoff
++	mrs		x0, TPIDR_EL1
++	ldr		x0, [x0, ACT_CPUDATAP]
++	ldrh	w1, [x0, CPU_NUMBER_GS]
++	and		x1, x1, #0xf						// 0..15: 64-byte cache-line slot per CPU
++	adrp	x3, EXT(hakios_tb_emulated_cpu)@page
++	add		x3, x3, EXT(hakios_tb_emulated_cpu)@pageoff
++	add		x3, x3, x1, lsl #6					// &hakios_tb_emulated_cpu[cpu * 8] (64B stride)
 +	ldr		x1, [x3]
 +	add		x1, x1, #1
 +	str		x1, [x3]
@@ -1043,7 +1574,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  	EL0_64_VECTOR	sync
  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
-@@ -1061,15 +1188,48 @@ check_ktrr_sctlr_trap:
+@@ -1061,15 +1193,48 @@ check_ktrr_sctlr_trap:
  	.text
  	.align 2
  fleh_dispatch64:
@@ -1093,7 +1624,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  	cmp		x23, #(PSR64_MODE_EL0)
  	bne		1f
  
-@@ -1949,6 +2109,21 @@ Lskip_el0_eret_mapping:
+@@ -1949,6 +2114,21 @@ Lskip_el0_eret_mapping:
  #endif /* !__ARM_KERNEL_PROTECT__ */
  
  Lexception_return_restore_registers:
@@ -1250,7 +1781,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2465,6 +2539,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +2539,36 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -1259,10 +1790,24 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 + * absolute time is 5/4 of the 19.2 MHz counter -- hw + hw / 4, which is floor(5 * hw / 4) exactly
 + * and is the same one instruction the EL0 vector answers a program's own mrs CNTVCT_EL0 with
 + * (osfmk/arm64/locore.s), so the kernel, the commpage's offsets and every reader in userspace agree
-+ * to the tick.  hakios_tb_emulated counts those answers (approximately: no atomics in the vector).
++ * to the tick.  hakios_tb_emulated_cpu[] counts those answers per CPU in 64-byte padded slots to
++ * avoid MESI cache-line ping-pong across cores (no atomics needed in the vector).
 + */
 +extern bool hakios_timebase_24;
 +uint64_t hakios_tb_emulated;
++uint64_t hakios_tb_emulated_cpu[16 * 8] __attribute__((aligned(64)));
++
++uint64_t hakios_tb_emulated_total(void);
++uint64_t
++hakios_tb_emulated_total(void)
++{
++	uint64_t total = hakios_tb_emulated;
++
++	for (unsigned i = 0; i < 16; i++) {
++		total += __atomic_load_n(&hakios_tb_emulated_cpu[i * 8], __ATOMIC_RELAXED);
++	}
++	return total;
++}
 +
 +static inline uint64_t
 +hakios_timebase(uint64_t hw)
@@ -1273,7 +1818,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2476,6 +2566,11 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2476,6 +2580,11 @@ ml_set_decrementer(uint32_t dec_value)
  	assert(ml_get_interrupts_enabled() == FALSE);
  	cdp->cpu_decrementer = dec_value;
  
@@ -1285,7 +1830,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2585,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +2599,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -1294,7 +1839,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2597,7 @@ static inline uint64_t
+@@ -2502,7 +2611,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1303,7 +1848,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2714,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +2728,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -1315,7 +1860,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2677,6 +2777,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2791,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1328,7 +1873,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2791,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +2805,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -1337,7 +1882,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2814,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2828,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1357,7 +1902,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -2762,6 +2876,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2890,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1367,7 +1912,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3511,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3525,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -1574,6 +2119,29 @@ diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
  
  #define SCTLR_PAC_KEYS_ENABLED    (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -1136,18 +1170,18 @@
+ #endif /* HAS_16BIT_ASID */
+ 
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
@@ -2051,6 +2619,50 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  	// Return to arm_init()
  	ret
  
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -37,6 +37,22 @@
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
+ #include <sys/random.h>
++
++#if !HAS_ARM_FEAT_SSBS2
++extern bool arm64_ssbs_enabled;
++
++static inline uint32_t
++arm64_user64_cpsr_default(void)
++{
++	return PSR64_USER64_DEFAULT | (arm64_ssbs_enabled ? PSR64_SSBS_64 : 0);
++}
++#else
++static inline uint32_t
++arm64_user64_cpsr_default(void)
++{
++	return PSR64_USER64_DEFAULT;
++}
++#endif
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+ #endif
+@@ -2087,7 +2103,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = arm64_user64_cpsr_default();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2752,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, arm64_user64_cpsr_default());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c

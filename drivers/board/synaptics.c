@@ -986,8 +986,16 @@ synaptics_done(void)
 
 #define SYNAPTICS_LIFT_US               250000
 #define SYNAPTICS_TROUBLE_FORGOTTEN_US  (60 * 1000000ull)
+#define SYNAPTICS_ACTIVE_PERIOD_US      4152u           /* ~240.8 Hz (2x 120.42 Hz panel) fixed-deadline cadence during/after touch */
+#define SYNAPTICS_IDLE_PERIOD_US        20000u          /* 50 Hz idle GPIO158 polling after 1 s without touch */
+#define SYNAPTICS_RECENT_TOUCH_US       1000000ull      /* stay at 240.8 Hz for 1000 ms after last touch activity */
+#define SYNAPTICS_MAX_DRAIN_PER_TICK    4u              /* bounded multi-report drain while PIN_INT remains low */
+#define SYNAPTICS_ACTIVE_SAFETY_US      500000ull       /* infrequent safety SPI poll while finger down w/o IRQ */
+#define SYNAPTICS_IDLE_SAFETY_US        2000000ull      /* infrequent safety SPI poll when idle (0.5 Hz) */
+#define SYNAPTICS_STATS_PERIOD_US       (60 * 1000000ull)
 
 static struct { unsigned failures, resets; uint64_t last_good_us, last_failure_us; } trouble;
+static uint64_t last_touch_us, last_spi_poll_us, last_stats_us;
 
 static void
 synaptics_heard(uint64_t now)
@@ -1000,22 +1008,35 @@ synaptics_heard(uint64_t now)
 }
 
 static bool
-synaptics_poll(unsigned tick)
+synaptics_poll_once(bool *touched_or_active, bool *drained_report)
 {
 	uint8_t payload[256];
 	uint8_t code = 0;
 	uint32_t len = 0;
 	bool pending = !gpio_get(PIN_INT), active = false;
+	uint64_t now = now_us();
 
+	*drained_report = false;
 	for (unsigned id = 0; id < SYNAPTICS_CONTACTS; id++) {
 		active |= contact[id].down;
 	}
-	if (!pending && !active && tick % 25 != 0) {
-		return true;
+	if (pending || active) {
+		*touched_or_active = true;
 	}
+	if (pending) {
+		last_touch_us = now;
+	}
+	if (!pending) {
+		uint64_t safety_us = active ? SYNAPTICS_ACTIVE_SAFETY_US : SYNAPTICS_IDLE_SAFETY_US;
+
+		if (now - last_spi_poll_us < safety_us) {
+			return true;
+		}
+	}
+	last_spi_poll_us = now;
 	seen.polls++;
 	bool read_ok = tcm_read_msg(&code, payload, sizeof(payload), &len, 4 + TCM_TOUCH_BYTES + 1);
-	uint64_t now = now_us();
+	now = now_us();
 
 	if (read_ok && code == TCM_STATUS_IDLE) {
 		if (active && now - trouble.last_good_us >= SYNAPTICS_LIFT_US) {
@@ -1028,6 +1049,9 @@ synaptics_poll(unsigned tick)
 
 		if (synaptics_parse_contacts(payload, len, panel_x, panel_y, parsed)) {
 			synaptics_heard(now);
+			last_touch_us = now;
+			*touched_or_active = true;
+			*drained_report = true;
 			seen.reports++;
 			synaptics_dispatch(parsed);
 			return true;
@@ -1039,6 +1063,9 @@ synaptics_poll(unsigned tick)
 		}
 	} else if (read_ok && (code == TCM_STATUS_BUSY || code >= 0x10)) {
 		/* Non-touch async report (status, etc.): harmless. */
+		if (code >= 0x10) {
+			*drained_report = true;
+		}
 		return true;
 	} else {
 		seen.bad++;
@@ -1066,10 +1093,21 @@ synaptics_poll(unsigned tick)
 			trouble.failures = 0;
 		}
 	}
-	if (tick % (60 * 125) == 0) {
-		printf("synaptics: polls %u, reports %u, bad %u, spi_fail %u, positions %u, IRQ %s\n",
-		    seen.polls, seen.reports, seen.bad, seen.spi_fail, seen.positions,
-		    gpio_get(PIN_INT) ? "high" : "low");
+	return true;
+}
+
+static bool
+synaptics_poll(bool *touched_or_active)
+{
+	for (unsigned n = 0; n < SYNAPTICS_MAX_DRAIN_PER_TICK; n++) {
+		bool drained = false;
+
+		if (!synaptics_poll_once(touched_or_active, &drained)) {
+			return false;
+		}
+		if (!drained || gpio_get(PIN_INT) || __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+			break;
+		}
 	}
 	return true;
 }
@@ -1101,19 +1139,60 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	synaptics_done();
-	printf("synaptics: touchscreen ready, %ux%u, %u contacts; polling at 125 Hz\n",
+	printf("synaptics: touchscreen ready, %ux%u, %u contacts; polling 240.8 Hz active / 50 Hz idle\n",
 	    panel_x, panel_y, SYNAPTICS_CONTACTS);
-	trouble.last_good_us = now_us();
-	for (unsigned tick = 1; synaptics_begin(); tick++) {
-		if (!synaptics_poll(tick)) {
+
+	uint64_t active_period_abs, idle_period_abs;
+	nanoseconds_to_absolutetime((uint64_t)SYNAPTICS_ACTIVE_PERIOD_US * NSEC_PER_USEC, &active_period_abs);
+	nanoseconds_to_absolutetime((uint64_t)SYNAPTICS_IDLE_PERIOD_US * NSEC_PER_USEC, &idle_period_abs);
+
+	uint64_t start_us = now_us();
+	trouble.last_good_us = start_us;
+	last_touch_us = start_us;
+	last_spi_poll_us = start_us;
+	last_stats_us = start_us;
+
+	bool fast_mode = true;
+	uint64_t next_deadline = mach_absolute_time();
+
+	while (synaptics_begin()) {
+		bool touched_or_active = false;
+
+		if (!synaptics_poll(&touched_or_active)) {
 			synaptics_release();
 			printf("synaptics: stopped after repeated controller errors\n");
 			synaptics_power_off();
 			synaptics_done();
 			break;
 		}
+		uint64_t now = now_us();
+		if (now - last_stats_us >= SYNAPTICS_STATS_PERIOD_US) {
+			last_stats_us = now;
+			printf("synaptics: polls %u, reports %u, bad %u, spi_fail %u, positions %u, IRQ %s\n",
+			    seen.polls, seen.reports, seen.bad, seen.spi_fail, seen.positions,
+			    gpio_get(PIN_INT) ? "high" : "low");
+		}
+		bool want_fast = touched_or_active || (now - last_touch_us < SYNAPTICS_RECENT_TOUCH_US);
 		synaptics_done();
-		synaptics_sleep_ms(8);
+
+		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+			break;
+		}
+		if (want_fast) {
+			uint64_t cur = mach_absolute_time();
+
+			if (!fast_mode || next_deadline + active_period_abs <= cur) {
+				next_deadline = cur + active_period_abs;
+			} else {
+				next_deadline += active_period_abs;
+			}
+			fast_mode = true;
+			clock_delay_until(next_deadline);
+		} else {
+			fast_mode = false;
+			next_deadline = mach_absolute_time() + idle_period_abs;
+			clock_delay_until(next_deadline);
+		}
 	}
 	thread_terminate(current_thread());
 }

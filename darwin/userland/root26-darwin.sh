@@ -28,11 +28,17 @@ JOBS=${JOBS-"
 	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.SpringBoard
-	com.apple.wifid
 	com.apple.mobile.lockdown
 "}
 # (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
-# bsd/dev/board/apple80211.c. Where there is no radio it starts, finds none and waits.)
+# bsd/dev/board/apple80211.c. Gated behind WIFI_JOB=1 so M1/wifi=0 boots avoid ~25x bluetoothd coex client
+# termination churn while keeping M3 Wi-Fi bring-up a single env flag away.)
+if [ "${WIFI_JOB:-0}" = 1 ]; then
+	case " $JOBS " in
+		*" com.apple.wifid "*) ;;
+		*) JOBS="$JOBS com.apple.wifid" ;;
+	esac
+fi
 # (lockdownd: the keeper of the device's name -- Settings > General > About's name is set through it, it writes the
 # system configuration's ComputerName, which bluetoothd follows and names its radio by; it has no Mach service, only
 # its sockets, so it is named here rather than left to mkjobs.py --rest. devname_test sets and reads the name.)
@@ -106,6 +112,10 @@ cp "$OBJ/net_test" "$T/bin/net_test"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
+if [ -f "$OBJ/bluetool" ]; then
+	cp "$OBJ/bluetool" "$T/bin/bluetool"
+	chmod 755 "$T/bin/bluetool"
+fi
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
 	pac_strip "$f" "$T/bin/$(basename "$f")"
@@ -146,6 +156,23 @@ if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls
 	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+if [ "${METAL_M2V:-0}" = 1 ]; then
+	# M2V mode uses Turnip + metal2vulkan instead of Mesa 26.2.5 Gallium libhakios-air.dylib
+	rm -f "$T/lib/libhakios-air.dylib"
+	# arm64-only OpenGL ES (Zink/OSMesa) libraries for arm64 apps; kept in $OBJ/arm64-apps so inj26.sh does not pacstrip them
+	[ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
+	# Pre-warmed metal2vulkan shader/pipeline cache from an earlier boot ($OBJ/m2v-cache-seed): packaged at
+	# /hakios/share/m2v-seed so HakiosMetalCA.m can seed /private/var/db/m2v on cold RAM boots.
+	M2V_SEED=${M2V_CACHE_SEED:-$OBJ/m2v-cache-seed}
+	if [ -d "$M2V_SEED" ] && [ -n "$(ls -A "$M2V_SEED" 2> /dev/null)" ]; then
+		mkdir -p "$T/share/m2v-seed"
+		cp -R "$M2V_SEED"/. "$T/share/m2v-seed/"
+		# Ensure world-readable/traversable modes in root-owned /hakios so mobile (uid 501, backboardd) can seed
+		# /private/var/db/m2v even if $M2V_SEED was harvested with 0700/0600 permissions.
+		chmod -R a+rX "$T/share/m2v-seed"
+		echo "  m2v seed: $(find "$T/share/m2v-seed" -type f | wc -l) files from $M2V_SEED ($(du -sh "$T/share/m2v-seed" | cut -f1))"
+	fi
+fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -227,6 +254,8 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # its stages in a directory of its own inside it, HM_CACHE_DIR/UID, 0700 (hm_shared_cache_parent)
 printf 'd\t1777\t0\t0\t/private/var/db/arcturus-engine-cache\n' >> "$T/etc/var.skel"
 printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> "$T/etc/var.skel"
+# metal2vulkan shader/pipeline cache owned by mobile (uid 501, backboardd); prevents fallback to /private/var/tmp
+printf 'd\t700\t501\t501\t/private/var/db/m2v\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
 # (libhakios-mad: mobileactivationd answers "Activated" (components/apple-id/src/inject_mad.c), so neither SpringBoard
@@ -242,6 +271,10 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-setup.dylib Setup
 /hakios/lib/libhakios-ids.dylib identityservicesd
 CONF
+# Optional OpenGL ES (Zink/OSMesa) injection for arm64 apps when METAL_M2V=1 (e.g. OPENGL_APPS="GeometryJump minecraftpe")
+if [ "${METAL_M2V:-0}" = 1 ] && [ -n "${OPENGL_APPS:-}" ] && [ -f "$T/lib/libhakios-opengl.dylib" ]; then
+	echo "/hakios/lib/libhakios-opengl.dylib $OPENGL_APPS" >> "$T/etc/inject.conf"
+fi
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
@@ -276,10 +309,25 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# CoreAudio Bluetooth HAL plug-in (for libhakios-audio-bt.dylib -> /hakios/lib/HAL/BTAudioHALPlugin.driver)
+if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ]; then
+	mkdir -p "$T/lib/HAL"
+	cp -R "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" "$T/lib/HAL/"
+fi
 # Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /hakios/lib/ArcturusEngine.bundle, with
 # HakiosMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/HakiosMetal.bundle)
 # resolve directly to ArcturusEngine.
-if [ -f "$OBJ/ArcturusEngine" ]; then
+if [ "${METAL_M2V:-0}" = 1 ]; then
+	[ -f "$OBJ/HakiosMetal-m2v" ] || { echo "root26-darwin.sh: METAL_M2V=1 requires $OBJ/HakiosMetal-m2v (run darwin/userland/metal27.sh)" >&2; exit 1; }
+	[ -f "$OBJ/libvulkan_freedreno.dylib" ] || { echo "root26-darwin.sh: METAL_M2V=1 requires $OBJ/libvulkan_freedreno.dylib (run external/turnip/build.sh)" >&2; exit 1; }
+	mkdir -p "$T/lib/HakiosMetal.bundle"
+	cp "$OBJ/HakiosMetal-m2v" "$T/lib/HakiosMetal.bundle/HakiosMetal"
+	cp "$RN/../components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
+	# Give Turnip both arm64e (Metal/system) and arm64 (OpenGL ES/Zink apps) slices, both signed -Cadhoc
+	LDID="$LDID" python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+	echo "  Metal (Turnip + metal2vulkan): lib/HakiosMetal.bundle + lib/libvulkan_freedreno.dylib (fat arm64e+arm64)"
+elif [ -f "$OBJ/ArcturusEngine" ]; then
 	mkdir -p "$T/lib/ArcturusEngine.bundle"
 	cp "$OBJ/ArcturusEngine" "$T/lib/ArcturusEngine.bundle/ArcturusEngine"
 	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/ArcturusEngine.bundle/Info.plist"
@@ -307,6 +355,7 @@ J=$IOS/jobs26
 rm -rf "$J"
 mkdir -p "$J"
 cp "$US/launchd/demo.plist" "$J/"
+cp "$RN/../components/bluetooth/com.hakios.btkick.plist" "$J/com.hakios.btkick.plist"
 # iOS 26's launchd, on a normal boot, refuses to start a job whose program is not a platform binary
 # ("unexpected exec of non-platform binary: /hakios/sbin/init"); the kernel's AMFI stand-in takes a
 # signature marked ad hoc (CodeDirectory flag CS_ADHOC) for one. Our programs are either unsigned or
@@ -354,9 +403,62 @@ done
 # (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
 # image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
 # half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
-	rm -f "$J/$job.plist" && echo "  no job $job"
+#
+# Crash/respawn loops observed on Darwin 27.2 RAM-boot (logs/darwin/m1_interactive_final/final.log):
+# - safetyalertsd: 15x SIGABRT crash loop (UserNotifications bundle pruned; modem=0 anyway)
+# - spaceattributiond: 28x 10s silent respawn loop on RAM /var
+# - icloudmailagent: SIGTRAP on pruned CoreML weight.bin (BlackPearl.mlpackage)
+# - finhealthd: FinHealthXPCServices SIGABRT loop (financed is kept: passd synchronously depends on
+#   com.apple.financed.service.coredatastore and SIGTRAPs if financed is pruned)
+#
+# Cold RAM-boot AI / Apple Intelligence / Proactive / Background Spotlight / Siri training CPU storms
+# (keep core system services: lsd, chronod, linkd, audiomxd, bluetoothd, locationd, backboardd, SpringBoard,
+# runningboardd, containermanagerd, mobileactivationd, airplayd, biomed, searchd; also keep financed for passd
+# and siriactionsd/siriappintentsd for WidgetKit ControlAction/AppIntents extensions):
+PRUNE_JOBS=(
+	com.apple.ScreenTimeAgent
+	com.apple.ScreenTimeSettingsAgent
+	com.apple.PerfPowerServices
+	# Crash / respawn loops
+	com.apple.safetyalertsd
+	com.apple.spaceattributiond
+	com.apple.icloudmailagent
+	com.apple.finhealthd
+	# Apple Intelligence / Generative / ML catalog & model managers
+	com.apple.intelligenceplatformd
+	com.apple.intelligencecontextd
+	com.apple.intelligenceflowd
+	com.apple.intelligencetasksd
+	com.apple.visualintelligenced
+	com.apple.servicesintelligenced
+	com.apple.fitnessintelligenced
+	com.apple.callintelligenced
+	com.apple.knowledgeconstructiond
+	com.apple.generativeexperiencesd
+	com.apple.GenerativeFunctions.agentstored
+	com.apple.imageplaygroundd
+	com.apple.privatecloudcomputed
+	com.apple.modelcatalogd
+	com.apple.modelmanagerd
+	# Proactive / Biome cloud sync / background Spotlight indexers / Siri training
+	com.apple.duetexpertd
+	com.apple.suggestd
+	com.apple.biomesyncd
+	com.apple.spotlightknowledged.updater
+	com.apple.spotlight.IndexAgent
+	com.apple.siriinferenced
+	com.apple.siriknowledged
+	com.apple.SiriTTSTrainingAgent
+)
+for job in "${PRUNE_JOBS[@]}"; do
+	if [ -e "$J/$job.plist" ]; then
+		rm -f "$J/$job.plist" && echo "  no job $job"
+	fi
 done
+# Gate com.apple.wifid off unless WIFI_JOB=1 (eliminates ~25x bluetoothd coex disconnects when wifi=0).
+if [ "${WIFI_JOB:-0}" != 1 ] && [ -e "$J/com.apple.wifid.plist" ]; then
+	rm -f "$J/com.apple.wifid.plist" && echo "  no job com.apple.wifid (WIFI_JOB=0)"
+fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #
@@ -460,6 +562,10 @@ echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf
+# bluetoothd "NO CONTROLLER" XPC stub, CoreBluetooth sync guard for bt=0, and CoreAudio BT HAL redirector
+echo "/hakios/lib/libhakios-bt.dylib bluetoothd" >> "$T/etc/inject.conf"
+echo "/hakios/lib/libhakios-nobt.dylib chronod SpringBoard Preferences" >> "$T/etc/inject.conf"
+echo "/hakios/lib/libhakios-audio-bt.dylib audiomxd" >> "$T/etc/inject.conf"
 # SpringBoard: the Dynamic Island, round the camera's punch hole (boot-arg island=0: none; src: components/island/inject_island.c)
 echo "/hakios/lib/libhakios-island.dylib SpringBoard" >> $T/etc/inject.conf
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
@@ -469,6 +575,9 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+# 19.2 MHz CoreAudio / CoreHaptics / AVFAudio timebase fix (Apple hardcodes 24 MHz constants in __TEXT,__const/__literal8;
+# src: components/audio/inject_timebase.c).
+echo "/hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard backboardd" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
@@ -582,8 +691,6 @@ for line in conf.read_text().splitlines():
         words = [word for word in words if word != '@apps'] + sorted(names)
     lines.append(' '.join(words))
 text = '\n'.join(lines) + '\n'
-if len(text.encode()) >= 4096:
-    raise SystemExit('inject.conf exceeds kern.exec_inject capacity')
 conf.write_text(text)
 PY
 # SETTINGS_NUDE=1: Preferences gets none of our injected libraries, to tell a white Settings screen that is
@@ -593,12 +700,24 @@ if [ -n "${SETTINGS_NUDE:-}" ]; then
 	sed_inplace '/\.dylib[[:space:]]*$/d' "$T/etc/inject.conf"
 	echo "root26-darwin.sh: Preferences gets none of our libraries (SETTINGS_NUDE)"
 fi
-# chronod's CoreDuet store cannot create its missing parent directories in the fresh RAM /var.
+# chronod's CoreDuet store and other CoreData SQLite stores cannot stat/create their missing parent
+# directories in the fresh RAM /var (Note: /private/var/mobile/Library/Application Support is already in var.skel;
+# the leaf store names PDSCDCache, Database, CloudKitMirroringDataModel are SQLite files, not directories).
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet\nd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet/Knowledge\n' >> $T/etc/var.skel
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/IdentityServices\nd\t755\t501\t501\t/private/var/mobile/Library/IdentityServices/PDS\n' >> $T/etc/var.skel
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/dmd\nd\t755\t501\t501\t/private/var/mobile/Library/dmd/Policies\nd\t755\t501\t501\t/private/var/mobile/Library/dmd/ConfigurationEngine\n' >> $T/etc/var.skel
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/Application Support/CloudKitMailConversationsFlags\n' >> $T/etc/var.skel
 # CONSOLE_LOG="NAME ...": these programs get libhakios-console.dylib (standard error on the console; with
 # boot-arg exec_env=NAME,...:OS_ACTIVITY_DT_MODE=1 their os_log as well)
 if [ -n "${CONSOLE_LOG:-}" ]; then
-	echo "/hakios/lib/libhakios-console.dylib $CONSOLE_LOG" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-console.dylib $CONSOLE_LOG" >> "$T/etc/inject.conf"
+fi
+# Validate final inject.conf size AFTER all optional edits/appends (SETTINGS_NUDE, CONSOLE_LOG).
+# kern.exec_inject holds at most 4095 bytes + NUL terminator.
+inject_conf_size=$(($(wc -c < "$T/etc/inject.conf")))
+if [ "$inject_conf_size" -ge 4096 ]; then
+	echo "root26-darwin.sh: inject.conf ($inject_conf_size bytes) exceeds kern.exec_inject 4096-byte capacity" >&2
+	exit 1
 fi
 # PRIVATE_LOG=1: os_log's private arguments shown (com.apple.system.logging's Enable-Private-Data): what "<private>" hides,
 # for a diagnostic image only

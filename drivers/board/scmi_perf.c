@@ -11,6 +11,8 @@
  * level and its limits, whether it has fast channels, its sustained frequency.
  *
  * board/thermal.c uses hakios_scmi_perf_domain() and hakios_scmi_perf_set() when the SoC has no EPSS.
+ * Prime-core SCMI PERFORMANCE_LIMITS_SET ceiling (scmi_prime_max) and thermal guard / Low Power Mode
+ * ceiling integration ported from melvincarroz/ios-hyper.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -31,6 +33,7 @@
 #define SCMI_VERSION            0x0
 #define SCMI_ATTRIBUTES         0x1
 #define SCMI_PERF_DOMAIN_ATTRIBUTES 0x3
+#define SCMI_PERF_LIMITS_SET    0x5
 #define SCMI_PERF_LIMITS_GET    0x6
 #define SCMI_PERF_LEVEL_SET     0x7
 #define SCMI_PERF_LEVEL_GET     0x8
@@ -43,6 +46,8 @@ static unsigned scmi_domains;                   /* domains with their level, lim
 static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
 static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
 static uint32_t scmi_min[SCMI_DOMAINS_MAX];     /* firmware's lowest allowed level (LIMITS_GET limits[1]) */
+static uint32_t scmi_limit_top[SCMI_DOMAINS_MAX]; /* original firmware ceiling from LIMITS_GET limits[0] */
+static uint32_t scmi_limit_now[SCMI_DOMAINS_MAX]; /* narrowed ceiling set via LIMITS_SET (0: never narrowed) */
 static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
 static uint32_t scmi_sustained[SCMI_DOMAINS_MAX]; /* sustained level from PERFORMANCE_DOMAIN_ATTRIBUTES (0 if unknown) */
 static uint32_t scmi_sustained_khz[SCMI_DOMAINS_MAX]; /* sustained frequency in kHz (0 if unknown) */
@@ -182,9 +187,16 @@ int hakios_scmi_perf_set(unsigned domain, uint32_t level);
 int hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uint32_t *found, uint32_t *top,
     uint32_t *sustained_khz);
 int hakios_scmi_perf_gov_set(unsigned domain, uint32_t level);
+int hakios_scmi_perf_set_limits(unsigned domain, uint32_t max_level);
 uint32_t hakios_scmi_perf_now(unsigned domain);
 static int scmi_set_clamped(unsigned domain, uint32_t level, uint32_t lower);
 static int scmi_set(unsigned domain, uint32_t level);
+static int scmi_apply_limits(unsigned domain, uint32_t max_level);
+#if defined(FAKEKERNEL_H)
+static inline uint32_t hakios_thermal_guard(void) { return 0; }
+#else
+extern uint32_t hakios_thermal_guard(void);
+#endif
 
 void
 hakios_scmi_perf_init(void)
@@ -259,6 +271,8 @@ hakios_scmi_perf_init(void)
 		scmi_found[domain] = scmi_now[domain] = level;
 		scmi_min[domain] = limits[1];
 		scmi_top[domain] = limits[0];
+		scmi_limit_top[domain] = limits[0];
+		scmi_limit_now[domain] = 0;
 		scmi_floor[domain] = MAX(level, limits[1]);
 		scmi_sustained[domain] = sustained;
 		scmi_sustained_khz[domain] = sustained_khz;
@@ -266,10 +280,45 @@ hakios_scmi_perf_init(void)
 		scmi_domains++;
 	}
 	if (enabled >= 2) {
-		uint32_t fc_enable = 1;
+		uint32_t fc_enable = 1, scmi_max = 0, prime_max = 0;
 
 		PE_parse_boot_argn("scmi_fc", &fc_enable, sizeof(fc_enable));
+		/*
+		 * Optional per-domain ceilings via SCMI PERFORMANCE_LIMITS_SET before the boot raise:
+		 *   scmi_max=LEVEL        optional ceiling level for non-prime domains (default 0 = uncapped); clamps
+		 *                         both LIMITS_SET and scmi_top before boot raise (restored in quiesce()).
+		 *   scmi_prime_max=LEVEL  optional ceiling level for the prime (last) domain when scmi_domains >= 2
+		 *                         (default 0 = uncapped); clamps both LIMITS_SET and scmi_top before boot
+		 *                         raise (restored in quiesce()).
+		 */
+		PE_parse_boot_argn("scmi_max", &scmi_max, sizeof(scmi_max));
+		PE_parse_boot_argn("scmi_prime_max", &prime_max, sizeof(prime_max));
 		for (unsigned domain = 0; domain < scmi_domains; domain++) {
+			bool is_prime = (scmi_domains >= 2 && domain == scmi_domains - 1);
+			uint32_t req_max = is_prime ? prime_max : scmi_max;
+
+			if (req_max > 0) {
+				uint32_t cap = MAX(req_max, scmi_min[domain]);
+
+				if (cap < scmi_limit_top[domain]) {
+					int lrc = scmi_apply_limits(domain, cap);
+
+					hakios_say("scmi-perf: %sdomain %u cap via LIMITS_SET to %u..%u: status %d\n",
+					    is_prime ? "prime " : "", domain, scmi_min[domain], cap, lrc);
+					scmi_top[domain] = MIN(scmi_top[domain], cap);
+					if (cap < scmi_found[domain]) {
+						scmi_floor[domain] = MIN(scmi_floor[domain], scmi_top[domain]);
+					}
+					if (scmi_sustained[domain] > scmi_top[domain] &&
+					    scmi_limit_top[domain] > scmi_min[domain]) {
+						uint32_t old_span = scmi_limit_top[domain] - scmi_min[domain];
+						uint32_t new_span = scmi_top[domain] - scmi_min[domain];
+
+						scmi_sustained_khz[domain] = (uint32_t)((uint64_t)scmi_sustained_khz[domain] *
+						    new_span / old_span);
+					}
+				}
+			}
 			uint32_t orig_top = scmi_top[domain];
 
 			/* Query (and map when scmi_fc!=0) firmware-advertised fastchannels before setting levels. */
@@ -341,7 +390,9 @@ hakios_scmi_perf_init(void)
 
 				hakios_say("scmi-perf: domain %u asked for level %u%s: status %d, now %d (fc_get %u)\n", domain,
 				    scmi_top[domain], scmi_fc_set[domain] != 0 ? " (fc)" : "", status, (int)level, fc_lvl);
-				if (level == scmi_found[domain] && fc_lvl > scmi_found[domain] && fc_lvl <= scmi_top[domain]) {
+				if (level == scmi_found[domain] &&
+				    ((fc_lvl > scmi_found[domain] && fc_lvl <= scmi_top[domain]) ||
+				     (orig_top < scmi_found[domain] && fc_lvl < scmi_found[domain] && fc_lvl >= scmi_min[domain]))) {
 					level = fc_lvl;
 				}
 			} else {
@@ -386,7 +437,24 @@ hakios_scmi_perf_init(void)
 			 * (and scmi_now when readback confirms the level) to what the firmware actually applied, or to found
 			 * if the domain never moved. One the firmware took without an answer is put back at the run's end.
 			 */
-			if (status != 0 || level == UINT32_MAX) {
+			if (orig_top < scmi_found[domain]) {
+				if (status != 0 || level == UINT32_MAX) {
+					if (status == 0 && level == UINT32_MAX) {
+						scmi_now[domain] = UINT32_MAX;
+					}
+				} else if (level < scmi_found[domain]) {
+					scmi_now[domain] = level;
+					if (level < scmi_top[domain]) {
+						scmi_top[domain] = level;
+					}
+					if (scmi_top[domain] > scmi_min[domain]) {
+						scmi_can_scale[domain] = true;
+						scmi_floor[domain] = scmi_min[domain];
+					}
+				} else {
+					scmi_now[domain] = scmi_found[domain];
+				}
+			} else if (status != 0 || level == UINT32_MAX) {
 				if (status == 0 && level == UINT32_MAX) {
 					scmi_now[domain] = UINT32_MAX;  /* SET accepted, readback failed: quiesce still restores found */
 				}
@@ -400,7 +468,8 @@ hakios_scmi_perf_init(void)
 			}
 			if (scmi_top[domain] > scmi_found[domain]) {
 				scmi_can_scale[domain] = true;
-			} else if (status == 0 && orig_top == scmi_found[domain] && scmi_found[domain] > scmi_min[domain]) {
+			} else if (!scmi_can_scale[domain] && status == 0 && orig_top == scmi_found[domain] &&
+			    scmi_found[domain] > scmi_min[domain]) {
 				/*
 				 * Domain booted already at its top level (e.g. SM8850 cluster 0 at level 27): probe one
 				 * step down and restore to confirm whether the firmware honors downward scaling for idle.
@@ -453,10 +522,17 @@ void
 hakios_scmi_perf_quiesce(void)
 {
 	unsigned domain, i;
+	bool need_limits = false;
 
+	for (domain = 0; domain < scmi_domains; domain++) {
+		if (scmi_limit_now[domain] != 0 && scmi_limit_now[domain] != scmi_limit_top[domain]) {
+			need_limits = true;
+			break;
+		}
+	}
 	for (domain = 0; domain < scmi_domains && scmi_now[domain] == scmi_found[domain]; domain++) {
 	}
-	if (domain == scmi_domains) {
+	if (domain == scmi_domains && !need_limits) {
 		return;
 	}
 	/*
@@ -479,6 +555,19 @@ hakios_scmi_perf_quiesce(void)
 			scmi_ring();
 			for (i = 0; i < 5000 && !(*scmi_word(0x4) & 1); i++) {
 				delay_for_interval(10, NSEC_PER_USEC);
+			}
+		}
+	}
+	for (domain = 0; domain < scmi_domains; domain++) {
+		if (scmi_limit_now[domain] != 0 && scmi_limit_now[domain] != scmi_limit_top[domain] && (*scmi_word(0x4) & 1)) {
+			uint32_t lin[3] = { domain, scmi_limit_top[domain], scmi_min[domain] };
+			unsigned lwords;
+			int lstatus = scmi_query(SCMI_PERF_LIMITS_SET, lin, 3, NULL, 0, &lwords);
+
+			hakios_say("scmi-perf: at the run's end: domain %u limits back to %u..%u: status %d\n",
+			    domain, lin[2], lin[1], lstatus);
+			if (lstatus == 0) {
+				scmi_limit_now[domain] = scmi_limit_top[domain];
 			}
 		}
 	}
@@ -511,7 +600,7 @@ hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top)
 	if (domain >= scmi_handed) {
 		return 0;
 	}
-	*found = scmi_found[domain];
+	*found = MIN(scmi_found[domain], scmi_top[domain]);
 	*top = scmi_top[domain];
 	return 1;
 }
@@ -549,12 +638,54 @@ hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uint32_t *foun
 	return 1;
 }
 
-/* Dynamic governor level set (clamped to [scmi_min, scmi_top]; no-op when already at that level). */
+static int
+scmi_apply_limits(unsigned domain, uint32_t max_level)
+{
+	uint32_t in[3];
+	unsigned words;
+	int status;
+
+	max_level = MIN(MAX(max_level, scmi_min[domain]), scmi_limit_top[domain]);
+	in[0] = domain;
+	in[1] = max_level;
+	in[2] = scmi_min[domain];
+	lck_mtx_lock(&scmi_lock);
+	status = scmi_query(SCMI_PERF_LIMITS_SET, in, 3, NULL, 0, &words);
+	if (status == 0) {
+		scmi_limit_now[domain] = max_level;
+	}
+	lck_mtx_unlock(&scmi_lock);
+	return status;
+}
+
+/* Narrow or restore a domain's ceiling via SCMI PERFORMANCE_LIMITS_SET (floor kept as firmware min). */
 int
-hakios_scmi_perf_gov_set(unsigned domain, uint32_t level)
+hakios_scmi_perf_set_limits(unsigned domain, uint32_t max_level)
 {
 	if (domain >= scmi_handed) {
 		return -1;
+	}
+	return scmi_apply_limits(domain, max_level);
+}
+
+/* Dynamic governor level set (clamped to [scmi_min, thermal-guard-adjusted scmi_top]; no-op when unchanged). */
+int
+hakios_scmi_perf_gov_set(unsigned domain, uint32_t level)
+{
+	uint32_t guard;
+
+	if (domain >= scmi_handed) {
+		return -1;
+	}
+	guard = hakios_thermal_guard();
+	if (guard != 0 && scmi_top[domain] > scmi_min[domain]) {
+		uint32_t span = scmi_top[domain] - scmi_min[domain];
+		uint32_t drop = span * MIN(guard, 9u) / 9u;
+		uint32_t cap = scmi_top[domain] > scmi_min[domain] + drop ? scmi_top[domain] - drop : scmi_min[domain];
+
+		if (level > cap) {
+			level = cap;
+		}
 	}
 	return scmi_set_clamped(domain, level, scmi_min[domain]);
 }

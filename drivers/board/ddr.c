@@ -137,10 +137,14 @@ ddr_slots(void)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
 #define BCM_ACV_APPS            8
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see hakios_ddr_quiesce() */
+#define DDR_IDLE                4096            /* the vote while idle (ddr_idle=N): 12.4 GB/s for fast wake, lower PHY heat */
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
+static uint32_t ddr_active_vote = 0x3fff;
+static uint32_t ddr_idle_vote = DDR_IDLE;
 static bool ddr_voted;
+static bool ddr_is_active;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
@@ -186,10 +190,11 @@ ddr_vote(uint32_t vote)
 static void
 ddr_raise(void)
 {
-	uint32_t vote = 0x3fff;
+	uint32_t vote = 0x3fff, idle = DDR_IDLE;
 	const char *problem;
 
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
+	PE_parse_boot_argn("ddr_idle", &idle, sizeof(idle));
 	ddr_mc0 = cmd_db_address("MC0");
 	ddr_sh0 = cmd_db_address("SH0");
 	ddr_acv = cmd_db_address("ACV");
@@ -197,6 +202,9 @@ ddr_raise(void)
 		tell("ddr: no vote (MC0 %#x, SH0 %#x, ACV %#x, vote %u)\n", ddr_mc0, ddr_sh0, ddr_acv, vote);
 		return;
 	}
+	ddr_active_vote = vote;
+	/* ddr_idle=0 disables idle down-scaling (keeps vote pinned at ddr_active_vote) */
+	ddr_idle_vote = (idle == 0 || idle > vote) ? vote : idle;
 	ddr_rsc = ml_io_map(hakios_board()->rpmh.rsc, RSC_SIZE);
 	hakios_rpmh_lock();
 	problem = ddr_vote(vote);
@@ -206,8 +214,36 @@ ddr_raise(void)
 	 * like one that was answered (else the loader and the next kernel run with the memory at its top)
 	 */
 	ddr_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;     /* (the words, not where they are) */
+	ddr_is_active = ddr_voted;
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0,
 	    problem == NULL ? "" : ddr_voted ? ": FAILED, or perhaps not: given back at the run's end all the same" : ": FAILED");
+}
+
+/*
+ * Dynamic DDR bandwidth scaling (called from cpufreq.c's governor thread): drops MC0/SH0 vote to
+ * ddr_idle_vote (default 4096, 12.4 GB/s) when CPUs are idle and raises immediately back to
+ * ddr_active_vote (default 16383) on UI movement or load. Always serialized under hakios_rpmh_lock().
+ */
+void hakios_ddr_set_active(bool active);
+void
+hakios_ddr_set_active(bool active)
+{
+	uint32_t address[2], data[2], target;
+
+	if (!ddr_voted || ddr_rsc == 0 || ddr_idle_vote >= ddr_active_vote || active == ddr_is_active) {
+		return;
+	}
+	target = active ? ddr_active_vote : ddr_idle_vote;
+	address[0] = ddr_mc0;
+	address[1] = ddr_sh0;
+	data[0] = data[1] = BCM_VOTE(target, target);
+	hakios_rpmh_lock();
+	if (ddr_voted && active != ddr_is_active) {
+		if (ddr_rpmh_write(address, data, 2)) {
+			ddr_is_active = active;
+		}
+	}
+	hakios_rpmh_unlock();
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */
@@ -223,6 +259,7 @@ hakios_ddr_quiesce(void)
 		return;
 	}
 	ddr_voted = false;
+	ddr_is_active = false;
 	PE_parse_boot_argn("ddr_rest", &rest, sizeof(rest));
 	rest = MIN(rest, 0x3fff);
 	data[0] = data[1] = rest != 0 ? BCM_VOTE(rest, rest) : BCM_COMMIT;     /* 0: no request */

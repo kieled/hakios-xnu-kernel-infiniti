@@ -64,6 +64,8 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 
 #if defined(GENERIC_PSCI_SMP)
 
+#define PSCI_CPU_SUSPEND        0xC4000001u
+#define PSCI_FEATURES           0x8400000Au
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
@@ -127,6 +129,145 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 static const char *psci_error(int64_t status);
 
 /*
+ * PSCI standby retention deep idle (ported from melvincarroz/ios-hyper).
+ *
+ * Verified on OnePlus 15 (SM8850 / infiniti, dumps/phone.dts MEDIUM_OFF_C4 & LARGE_OFF_C4):
+ * arm,psci-suspend-param = <0x04> (standby retention, zero context loss; never cx-off and never
+ * halts UEFI Core 0). Taken only when the next timer is DEEP_IDLE_MIN_US away and the core's last
+ * wait was at least that long, so busy cores stay on low-latency WFI. Queries PSCI_FEATURES at
+ * boot and auto-disables permanently on any non-zero status from PSCI_CPU_SUSPEND.
+ *
+ * Boot-args: psci_idle=0 or deep_idle=0 (WFI only), deep_idle_state=N (default 0x04),
+ * deep_idle_us=N (default 2000).
+ */
+#define DEEP_IDLE_MIN_US        2000
+#define DEEP_IDLE_QUICK_US      10              /* quick-return threshold (us) indicating TF-A did not idle */
+#define DEEP_IDLE_QUICK_LIMIT   64              /* quick returns before trip-disabling deep idle on a CPU */
+#define PSCI_STATE_TYPE_POWERDOWN (1u << 30)    /* PSCI power_state StateType: 0 = standby/retention, 1 = powerdown */
+static uint32_t psci_smp_deep_on = 1, psci_smp_deep_state = 0x00000004u, psci_smp_deep_us = DEEP_IDLE_MIN_US;
+static uint32_t psci_smp_quick_wfi = 1;         /* boot-arg deep_idle_quick_wfi=1/0 */
+static uint64_t psci_smp_deep_min;              /* DEEP_IDLE_MIN_US in mach_absolute_time units; 0: not armed */
+static uint64_t psci_smp_quick_min;             /* DEEP_IDLE_QUICK_US in mach_absolute_time units */
+static uint64_t psci_smp_idle_len[MAX_CPUS];    /* each core's previous idle duration */
+static uint32_t psci_smp_deep_quick[MAX_CPUS];  /* per-CPU quick-return counter */
+static uint8_t  psci_smp_deep_disabled[MAX_CPUS]; /* per-CPU tripwire after DEEP_IDLE_QUICK_LIMIT quick returns */
+uint64_t psci_smp_deep_idles[MAX_CPUS];         /* retention waits taken, by cpu number */
+int64_t psci_smp_deep_status;                   /* firmware's first non-zero return (0: none) */
+
+void psci_smp_idle(uint64_t next_pop);
+void
+psci_smp_idle(uint64_t next_pop)
+{
+	int cpu = cpu_number();
+	uint64_t now = mach_absolute_time(), t1;
+
+	if (__atomic_load_n(&psci_smp_deep_on, __ATOMIC_RELAXED) && psci_smp_deep_min != 0 &&
+	    (psci_smp_deep_state & PSCI_STATE_TYPE_POWERDOWN) == 0 &&
+	    cpu >= 0 && cpu < MAX_CPUS && !psci_smp_deep_disabled[cpu] && next_pop > now &&
+	    next_pop - now >= psci_smp_deep_min && psci_smp_idle_len[cpu] >= psci_smp_deep_min) {
+		int64_t status = psci_call(PSCI_CPU_SUSPEND, psci_smp_deep_state, 0, 0);
+
+		if (status == 0) {
+			uint64_t after = mach_absolute_time();
+			uint64_t dt = after - now;
+
+			if (psci_smp_quick_min != 0 && dt < psci_smp_quick_min &&
+			    __builtin_arm_rsr64("ISR_EL1") == 0) {
+				/*
+				 * Returned immediately with nothing pending: TF-A did not enter retention.
+				 * Fall back to WFI so idle_thread never spins in an SMC loop, and disable
+				 * deep idle on this CPU after DEEP_IDLE_QUICK_LIMIT unrecovered quick returns.
+				 */
+				if (++psci_smp_deep_quick[cpu] >= DEEP_IDLE_QUICK_LIMIT) {
+					psci_smp_deep_disabled[cpu] = 1;
+				}
+				if (psci_smp_quick_wfi) {
+					__builtin_arm_dsb(DSB_SY);
+					__builtin_arm_wfi();
+				}
+				t1 = mach_absolute_time();
+			} else {
+				__atomic_store_n(&psci_smp_deep_idles[cpu], psci_smp_deep_idles[cpu] + 1, __ATOMIC_RELAXED);
+				if (dt >= psci_smp_deep_min) {
+					psci_smp_deep_quick[cpu] = 0;
+				}
+				t1 = after;
+			}
+		} else {
+			int64_t expected = 0;
+
+			__atomic_compare_exchange_n(&psci_smp_deep_status, &expected, status, false,
+			    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+			__atomic_store_n(&psci_smp_deep_on, 0, __ATOMIC_RELEASE);
+			__builtin_arm_dsb(DSB_SY);
+			__builtin_arm_wfi();
+			t1 = mach_absolute_time();
+		}
+	} else {
+		__builtin_arm_dsb(DSB_SY);
+		__builtin_arm_wfi();
+		t1 = mach_absolute_time();
+	}
+	if (cpu >= 0 && cpu < MAX_CPUS) {
+		psci_smp_idle_len[cpu] = t1 - now;
+	}
+}
+
+uint64_t
+psci_smp_deep_idle_total(void)
+{
+	uint64_t total = 0;
+
+	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+		total += __atomic_load_n(&psci_smp_deep_idles[cpu], __ATOMIC_RELAXED);
+	}
+	return total;
+}
+
+int64_t
+psci_smp_deep_idle_status(void)
+{
+	return __atomic_load_n(&psci_smp_deep_status, __ATOMIC_ACQUIRE);
+}
+
+static void
+psci_smp_deep_init(void)
+{
+	int64_t features;
+
+	(void)PE_parse_boot_argn("deep_idle", &psci_smp_deep_on, sizeof(psci_smp_deep_on));
+	(void)PE_parse_boot_argn("psci_idle", &psci_smp_deep_on, sizeof(psci_smp_deep_on));
+	(void)PE_parse_boot_argn("deep_idle_state", &psci_smp_deep_state, sizeof(psci_smp_deep_state));
+	(void)PE_parse_boot_argn("deep_idle_us", &psci_smp_deep_us, sizeof(psci_smp_deep_us));
+	(void)PE_parse_boot_argn("deep_idle_quick_wfi", &psci_smp_quick_wfi, sizeof(psci_smp_quick_wfi));
+	if (psci_smp_deep_state & PSCI_STATE_TYPE_POWERDOWN) {
+		char warn[140];
+
+		snprintf(warn, sizeof(warn),
+		    "hakios: deep idle refused power-down state %#x (bit 30 set; Core 0 retention invariant): disabling deep idle\n",
+		    psci_smp_deep_state);
+		loader_log_line(warn);
+		psci_smp_deep_state = 0x00000004u;
+		psci_smp_deep_on = 0;
+	}
+	features = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+	if (features < 0) {
+		psci_smp_deep_on = 0;
+	}
+	if (psci_smp_deep_on) {
+		nanoseconds_to_absolutetime((uint64_t)psci_smp_deep_us * NSEC_PER_USEC, &psci_smp_deep_min);
+		nanoseconds_to_absolutetime((uint64_t)DEEP_IDLE_QUICK_US * NSEC_PER_USEC, &psci_smp_quick_min);
+	}
+	{
+		char line[140];
+
+		snprintf(line, sizeof(line), "hakios: deep idle %s: CPU_SUSPEND features %lld, power_state %#x, from %u us idle\n",
+		    psci_smp_deep_on ? "ON" : "off", features, psci_smp_deep_state, psci_smp_deep_us);
+		loader_log_line(line);
+	}
+}
+
+/*
  * The whole phone restarted by its firmware: it comes up as it does from the power key, in Android. The
  * way out when the loader is no longer there to return to (its USB gone while the kernel runs on), which
  * loader_return() would only hang in. Returns only if the firmware refuses.
@@ -175,6 +316,7 @@ psci_smp_init(void)
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
 	}
+	psci_smp_deep_init();
 }
 
 /* A processor other than the boot processor says how far it has come. */

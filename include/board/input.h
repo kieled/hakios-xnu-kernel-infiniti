@@ -80,6 +80,11 @@ void hakios_ufs_report(const char *when); /* where reading the storage has spent
 bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
 int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes); /* for drivers */
 void hakios_battery_init(void);        /* boot-arg battery=1: Qualcomm UEFI charger state shared by xnuloader */
+void hakios_vbat_init(void);           /* boot-arg vbat=1: PMK8850 SPMI ADC5-Gen4 battery telemetry */
+#if !defined(FAKEKERNEL_H) && !defined(HAKIOS_MMIO_TEST)
+uint32_t hakios_thermal_guard(void);   /* thermal guard / Low Power Mode throttle steps (0..9) */
+#endif
+int hakios_scmi_perf_set_limits(unsigned domain, uint32_t max_level);
 int hakios_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known (or no longer) */
 bool hakios_battery_went_quiet(void);  /* its temperature was known in this run and is no longer reported */
 /* one transfer at a time through the PMIC arbiter for this system (bsd/dev/board/buttons.c) */
@@ -170,6 +175,8 @@ void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t b
 void hakios_gpu_report(const char *why);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
+uint64_t hakios_gpu_stuck_ms(void);
+void hakios_gpu_next_ring(uint32_t ring);
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */

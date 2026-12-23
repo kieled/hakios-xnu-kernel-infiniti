@@ -121,6 +121,14 @@ config BATTERY_FROM_LOADER
 	  What Qualcomm's UEFI reports of the battery, read by the loader and given to Darwin's power source
 	  (board/battery.c, battery=1). Any phone whose UEFI has those protocols.
 
+config QCOM_VBAT
+	bool "Battery voltage and USB-in telemetry via PMK8850 SPMI ADC5-Gen4"
+	default y
+	select QCOM_SPMI
+	help
+	  Reads PMK8850 vadc@9000 (pmih010x_vbat_sns_qbg, pmih010x_iin, pmh0101_vph_pwr)
+	  and read-only bus-1 USBIN_INT_RT_STS with 1S/2S pack normalization (board/vbat.c, vbat=1).
+
 config QCOM_THERMAL
 	bool "Temperatures (TSENS) and holding the processors and the panel back when hot"
 	default y
@@ -374,5 +382,13 @@ config PROFILER
 	default y
 	help
 	  Where the threads of the process hakios_prof=NAME are, sampled (board/cputop.c and the profiler it starts).
+
+config QCOM_SLEEP_STATS
+	bool "Read-only AOP/SMEM sleep stats and wakewho=1 timer profiler sysctls"
+	default y
+	select QCOM_SMEM
+	help
+	  Exposes kern.hakios.sleep_stats (AOP 0x0c3f0000 + SMEM 605..610, read-only)
+	  and kern.hakios.wakewho (board/sleep_stats.c, wakewho=1).
 
 endmenu

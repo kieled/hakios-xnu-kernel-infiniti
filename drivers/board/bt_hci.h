@@ -9,6 +9,12 @@
  * (frxncyyy/ios-denniz, piece 0721), both under the Apple Public Source License 2.0, from bluetoothd's own
  * code and the phones' logs. Darwin 27's bluetoothd opens the same things (com.apple.uart.sk.bluetooth,
  * "marconi-bt" or "bluetooth", transport-encoding, local-mac-address).
+ *
+ * Additional Darwin 27 HCI compatibility refinements credited to:
+ *   - lopro104/hakios_kernel_google_sunfish (0xfe3b 216-byte response length and 0xfe3b/0xfce2 sub-opcode echo)
+ *   - crrc123321/hakios-xnu-kernel-venus (zeroing deprecated Simultaneous_LE_Host on 0x0c6d)
+ *   - melvincarroz/ios-hyper (BT_Q_ADV_ADDR: synthesizing 0x2036 + 0x2035 before 0x2037/0x2039)
+ *   - hxfuxyy/iPadOS-nabu (BT_Q_SPLIT_IO: separate TX/RX worker threads in bt_host.c)
  */
 #ifndef BOARD_BT_HCI_H
 #define BOARD_BT_HCI_H
@@ -40,8 +46,13 @@
                                          * (0x2041, 0x2042): bt_translate */
 #define BT_Q_ADV_ADDRESS        0x80u   /* an advertising set's random address asked for before the set is made kept, and given it once it
                                          * is (bt_adv_*) */
+#define BT_Q_SPLIT_IO           0x100u  /* separate TX and RX worker threads in bt_host.c so RX never stalls behind A2DP TX */
+#define BT_Q_ADV_ADDR           0x200u  /* synthesize 0x2036 (+ kept 0x2035) before 0x2037/0x2039 for sets not yet created on controller */
+/* Note on QCA LE opcodes {0x2007, 0x2024, 0x2031, 0x2074, 0x207d} (audited against WCN7861 BT 5.4 logs):
+ * WCN7861 natively returns status=0x00 for all of these (0x2024/0x2031/0x2074/0x207d verified in bt2_settings_v3/t74.log;
+ * 0x2007 is standard BT 4.0 mandatory LE command). They are intentionally NOT masked so real PHY/DLE/HostFeature config runs. */
 #define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_DEBUG_LOG | \
-                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS)
+                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_SPLIT_IO | BT_Q_ADV_ADDR)
 
 /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
 static inline unsigned
@@ -185,7 +196,7 @@ static const struct bt_vendor_answer bt_vendor_answers[] = {
 	{ 0xfe2c, 0x0c,   1 },	/* _BCM_MatchTableExtFilterConfig */
 	{ 0xfe2c, 0x0d,   4 },	/* _BCM_AdvBufExtFilterConfig */
 	{ 0xfe2c, 0x0e,   1 },	/* _BCM_MatchTableExtFilterConfigV2 */
-	{ 0xfe3b,   -1, 212 },	/* _BCM_LEMetaGetLPCoreStatistics */
+	{ 0xfe3b,   -1, 216 },	/* _BCM_LEMetaGetLPCoreStatistics (216 bytes after status; sub-opcode echoed) */
 	{ 0xfe5d,   -1,  12 },	/* _BCM_HRBReadEnhancedTransmitPowerLevel */
 	{ 0xfe61,   -1,   5 },	/* _BCM_GetEssentialPowerDatabaseEntries */
 	{ 0xfe64,   -1,  16 },	/* _BCM_EnhancedReadPowerCapState */
@@ -261,14 +272,32 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 	 */
 	{
 		uint8_t sub = n >= 5 ? c[4] : 0;
+		bool echo = op == 0xfe2c || op == 0xfe3b || (op == 0xfce2 && (sub == 0x2c || sub == 0x13));
 
 		if (op == 0xfd1b) {
 			return bt_command_complete(event, room, op, 64, sub != 0 ? sub : 0x51);
 		}
-		/* (the answers of 0xfe2c, the advertising buffers and match tables, begin with the sub-command, which bluetoothd's
-		 * parsers check: "SubOpcode Incorrect", and the match table it sets up for a scan taken for failed) */
-		return bt_command_complete(event, room, op, bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1), op == 0xfe2c ? sub : -1);
+		/* 0xfe2c (match tables), 0xfe3b (LP core stats), and 0xfce2 subs 0x2c/0x13 echo their sub-opcode in byte 0
+		 * after status; bluetoothd's parsers reject responses with a mismatched sub-opcode ("SubOpcode Incorrect"). */
+		return bt_command_complete(event, room, op, bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1),
+		    echo && n >= 5 ? (int)sub : -1);
 	}
+}
+
+/*
+ * Sanitize host HCI commands in place before sending to a BT 5.2+ controller.
+ * Core Spec v5.2+ (Vol 4 Part E 7.3.79): Simultaneous_LE_Host (param[1]) in Write_LE_Host_Support (0x0c6d) is
+ * deprecated and reserved for future use (must be 0). Darwin still sends 1; zero it so WCN7861 never rejects it.
+ * Returns true if the command was modified.
+ */
+static inline bool
+bt_sanitize_host_cmd(uint8_t *c, unsigned n)
+{
+	if (n == 6 && c[0] == BT_H4_COMMAND && c[1] == 0x6d && c[2] == 0x0c && c[3] == 2 && c[5] != 0) {
+		c[5] = 0;
+		return true;
+	}
+	return false;
 }
 
 /*
@@ -533,10 +562,18 @@ bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
 struct bt_adv {
 	uint8_t address[BT_ADV_SETS][6];        /* the address each set waits to be given */
 	uint32_t kept;                          /* a bit a set whose address waits */
+	uint32_t made;                          /* a bit a set created on the controller via 0x2036 */
 	uint8_t asked[6];                       /* the address of the last 0x2035 bluetoothd sent */
 	uint8_t asked_set, made_set;            /* the sets of the last 0x2035 and 0x2036 bluetoothd sent */
 	bool giving;                            /* a 0x2035 of ours is at the controller: its answer is not bluetoothd's */
 	uint32_t given;                         /* how many addresses were given late */
+	/* BT_Q_ADV_ADDR (melvincarroz/ios-hyper): synthesize 0x2036 (+ kept 0x2035) before 0x2037/0x2039 */
+	uint8_t chain[2][32];                   /* synthesized 0x2036 and optional 0x2035 */
+	uint8_t chain_len[2];
+	uint8_t chain_n, chain_i;               /* > 0 while a synthesized chain is in flight */
+	uint8_t host[4 + 255];                  /* held host 0x2037/0x2039 waiting for chain completion */
+	unsigned host_len;
+	uint32_t synthesized;                   /* how many sets were synthesized before 0x2037/0x2039 */
 };
 
 /* A command bluetoothd sent the controller, seen on its way */
@@ -558,22 +595,95 @@ bt_adv_sent(struct bt_adv *a, const uint8_t *c, unsigned n)
 	case 0x203c:
 		if (n >= 4 + 1 && c[4] < BT_ADV_SETS) {
 			a->kept &= ~(1u << c[4]);
+			a->made &= ~(1u << c[4]);
 		}
 		break;
 	case 0x203d:
-	case 0x0c03:
 		a->kept = 0;
+		a->made = 0;
+		break;
+	case 0x0c03:
+		memset(a, 0, sizeof(*a));
 		break;
 	default:
 		break;
 	}
 }
 
+/*
+ * BT_Q_ADV_ADDR (melvincarroz/ios-hyper): when bluetoothd sends LE Set Extended Advertising Data (0x2037) or
+ * LE Set Extended Advertising Enable (0x2039, Enable=1, Num_Sets=1) for an advertising set handle that was never
+ * created via 0x2036 on the controller (because bluetoothd tried to configure it via Broadcom VSCs answered locally),
+ * hold the host command and synthesize 0x2036 (+ 0x2035 if a random address was kept for that set) first.
+ * Returns true if a chain was staged: caller must send a->chain[0] (length a->chain_len[0]) instead of c.
+ */
+static inline bool
+bt_adv_addr_before(struct bt_adv *a, const uint8_t *c, unsigned n)
+{
+	uint16_t op = bt_opcode(c, n);
+	uint8_t h;
+
+	if (a->chain_n != 0 || n > sizeof(a->host)) {
+		return false;
+	}
+	if (op == 0x2037 && n >= 5 && c[4] < BT_ADV_SETS) {
+		h = c[4];
+	} else if (op == 0x2039 && n >= 7 && c[4] == 1 && c[5] == 1 && c[6] < BT_ADV_SETS) {
+		h = c[6];
+	} else {
+		return false;
+	}
+	if (a->made & (1u << h)) {
+		return false;
+	}
+	/* 0x2036 LE_Set_Extended_Advertising_Parameters: legacy ADV_NONCONN_IND, 30-40 ms, ch 37/38/39, 1M PHY */
+	static const uint8_t tpl[29] = {
+		BT_H4_COMMAND, 0x36, 0x20, 25,
+		0,                      /* Advertising_Handle */
+		0x10, 0x00,             /* Legacy ADV_NONCONN_IND */
+		0x30, 0x00, 0x00,       /* Primary_Advertising_Interval_Min: 30 ms */
+		0x40, 0x00, 0x00,       /* Primary_Advertising_Interval_Max: 40 ms */
+		0x07,                   /* Primary_Advertising_Channel_Map: 37/38/39 */
+		0x00,                   /* Own_Address_Type: 1 (random) if kept, else 0 (public) */
+		0x00,                   /* Peer_Address_Type */
+		0, 0, 0, 0, 0, 0,       /* Peer_Address */
+		0x00,                   /* Advertising_Filter_Policy */
+		0x7f,                   /* Advertising_TX_Power: no preference */
+		0x01,                   /* Primary_Advertising_PHY: LE 1M */
+		0x00,                   /* Secondary_Advertising_Max_Skip */
+		0x01,                   /* Secondary_Advertising_PHY: LE 1M */
+		0x00,                   /* Advertising_SID */
+		0x00,                   /* Scan_Request_Notification_Enable */
+	};
+	memcpy(a->host, c, n);
+	a->host_len = n;
+	memcpy(a->chain[0], tpl, sizeof(tpl));
+	a->chain[0][4] = h;
+	a->chain[0][14] = (a->kept & (1u << h)) ? 1 : 0;
+	a->chain_len[0] = (uint8_t)sizeof(tpl);
+	if (a->kept & (1u << h)) {
+		a->chain[1][0] = BT_H4_COMMAND;
+		a->chain[1][1] = 0x35;
+		a->chain[1][2] = 0x20;
+		a->chain[1][3] = 7;
+		a->chain[1][4] = h;
+		memcpy(a->chain[1] + 5, a->address[h], 6);
+		a->chain_len[1] = 11;
+		a->chain_n = 2;
+	} else {
+		a->chain_n = 1;
+	}
+	a->chain_i = 0;
+	a->synthesized++;
+	return true;
+}
+
 #define BT_ADV_PASS             0       /* hand the packet on (it may have been changed) */
 #define BT_ADV_HOLD             1       /* keep it back: the command made into COMMAND goes to the controller first */
 #define BT_ADV_RELEASE          2       /* the answer to that command: not handed on; what was kept back is, now */
+#define BT_ADV_CHAIN_NEXT       3       /* synthetic chain CC eaten: send COMMAND (next chain cmd or held host cmd) */
 
-/* A packet from the controller: what is to be done with it; COMMAND (of ROOM) and *LENGTH the command to send for HOLD */
+/* A packet from the controller: what is to be done with it; COMMAND (of ROOM) and *LENGTH the command to send for HOLD/CHAIN_NEXT */
 static inline int
 bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsigned room, unsigned *length)
 {
@@ -583,6 +693,44 @@ bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsign
 		return BT_ADV_PASS;
 	}
 	op = (uint16_t)(p[4] | p[5] << 8);
+	if (a->chain_n > 0) {
+		uint16_t expect = (a->chain_i == 0) ? 0x2036 : 0x2035;
+
+		if (op == expect) {
+			uint8_t h = a->chain[0][4];
+
+			if (a->chain_i == 0 && p[6] == 0 && h < BT_ADV_SETS) {
+				a->made |= 1u << h;
+			} else if (a->chain_i == 1 && p[6] == 0 && h < BT_ADV_SETS) {
+				a->kept &= ~(1u << h);
+			}
+			a->chain_i++;
+			if (a->chain_i < a->chain_n) {
+				unsigned clen = a->chain_len[a->chain_i];
+
+				if (clen <= room) {
+					memcpy(command, a->chain[a->chain_i], clen);
+					*length = clen;
+					return BT_ADV_CHAIN_NEXT;
+				}
+			}
+			/* Chain complete: release the held host 0x2037/0x2039 command */
+			{
+				unsigned hlen = a->host_len;
+
+				a->chain_n = 0;
+				a->chain_i = 0;
+				a->host_len = 0;
+				if (hlen > 0 && hlen <= room) {
+					memcpy(command, a->host, hlen);
+					*length = hlen;
+					return BT_ADV_CHAIN_NEXT;
+				}
+			}
+			return BT_ADV_RELEASE;
+		}
+		return BT_ADV_PASS;
+	}
 	if (op == 0x2035 && a->giving) {
 		a->giving = false;
 		return BT_ADV_RELEASE;
@@ -593,21 +741,26 @@ bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsign
 		p[6] = 0;
 		return BT_ADV_PASS;
 	}
-	if (op == 0x2036 && a->made_set < BT_ADV_SETS && (a->kept & (1u << a->made_set))) {
-		a->kept &= ~(1u << a->made_set);
-		if (p[6] != 0 || room < 4 + 7) {
-			return BT_ADV_PASS;     /* (not made: what it was asked waits no more either) */
+	if (op == 0x2036 && a->made_set < BT_ADV_SETS) {
+		if (p[6] == 0) {
+			a->made |= 1u << a->made_set;
 		}
-		command[0] = BT_H4_COMMAND;
-		command[1] = 0x35;
-		command[2] = 0x20;
-		command[3] = 7;
-		command[4] = a->made_set;
-		memcpy(command + 5, a->address[a->made_set], 6);
-		*length = 4 + 7;
-		a->giving = true;
-		a->given++;
-		return BT_ADV_HOLD;
+		if (a->kept & (1u << a->made_set)) {
+			a->kept &= ~(1u << a->made_set);
+			if (p[6] != 0 || room < 4 + 7) {
+				return BT_ADV_PASS;     /* (not made: what it was asked waits no more either) */
+			}
+			command[0] = BT_H4_COMMAND;
+			command[1] = 0x35;
+			command[2] = 0x20;
+			command[3] = 7;
+			command[4] = a->made_set;
+			memcpy(command + 5, a->address[a->made_set], 6);
+			*length = 4 + 7;
+			a->giving = true;
+			a->given++;
+			return BT_ADV_HOLD;
+		}
 	}
 	return BT_ADV_PASS;
 }

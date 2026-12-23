@@ -288,7 +288,12 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
 	if (display) {
+		CFNumberRef report_interval = number(8000);
+
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
+		CFDictionarySetValue(properties, CFSTR("ReportInterval"), report_interval);
+		CFDictionarySetValue(properties, CFSTR("BatchInterval"), zero);
+		CFRelease(report_interval);
 	}
 	/* (the dictionary holds what it was given: these references are let go) */
 	CFRelease(name);

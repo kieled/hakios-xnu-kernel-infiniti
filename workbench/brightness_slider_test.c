@@ -236,11 +236,21 @@ static struct {
 	{ "hw.backlight.shown", 300, 0 },
 };
 
+static const char *als_name = "virtual";
+
 static int
 sysctlbyname(const char *name, void *old, size_t *old_size, void *new, size_t new_size)
 {
 	static const char bootargs[] = "debug=0x8 bl_trace=1", backend[] = "soft";
 
+	if (strcmp(name, "hw.backlight.als") == 0) {
+		if (als_name == NULL || old == NULL || *old_size < strlen(als_name) + 1) {
+			return -1;
+		}
+		memcpy(old, als_name, strlen(als_name) + 1);
+		*old_size = strlen(als_name) + 1;
+		return 0;
+	}
 	if (strcmp(name, "kern.bootargs") == 0 || strcmp(name, "hw.backlight.backend") == 0) {
 		const char *text = name[0] == 'k' ? bootargs : backend;
 
@@ -464,6 +474,27 @@ scenario_copy(void)
 	CHECK(numbers_made == 0, "%d numbers made and not released", numbers_made);
 }
 
+/* hardware ALS gate for auto-brightness polling timers: false for "virtual" or ENOENT, true for real ALS;
+ * manual brightness slider hooks still update hw.backlight.level when ALS is "virtual" */
+static void
+scenario_als_hardware(void)
+{
+	als_name = "virtual";
+	CHECK(!als_is_hardware(), "virtual ALS must disable auto-brightness polling timer");
+	set_level(0.73);
+	CHECK(*sysctl_value("hw.backlight.level") == 730, "manual slider still works with virtual ALS: %d",
+	    *sysctl_value("hw.backlight.level"));
+
+	als_name = NULL;
+	CHECK(!als_is_hardware(), "missing hw.backlight.als (ENOENT) must disable auto-brightness polling timer");
+
+	als_name = "";
+	CHECK(!als_is_hardware(), "empty hw.backlight.als must disable auto-brightness polling timer");
+
+	als_name = "ssc-als";
+	CHECK(als_is_hardware(), "real hardware ALS must enable auto-brightness polling timer");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -473,6 +504,7 @@ main(int argc, char **argv)
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },
 		{ "copy", scenario_copy },
+		{ "als_hardware", scenario_als_hardware },
 	};
 
 	if (argc < 2) {

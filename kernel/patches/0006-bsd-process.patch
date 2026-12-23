@@ -1088,7 +1088,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
 + * is refused here. exec_deny= (empty): nothing refused.
 + */
-+static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
++static TUNABLE_STR(exec_deny_names, 512, "exec_deny", "PerfPowerServices");
 +
 +static bool
 +exec_denied(struct image_params *imgp)
@@ -1158,7 +1158,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7318,119 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1223,10 +1223,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
 +		{
 +			extern void loader_log_line(const char *line);
-+			char line[160];
++			char line[560];
++			int n;
 +
-+			snprintf(line, sizeof(line), "exec: %.*s gets %s\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
++			n = snprintf(line, sizeof(line), "exec: %.*s gets %s\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
 +			    imgp->ip_ndp->ni_cnd.cn_nameptr, inject_env);
++			if (n >= (int)sizeof(line)) {
++				line[sizeof(line) - 2] = '\n';
++				line[sizeof(line) - 1] = '\0';
++			}
 +			loader_log_line(line);
 +		}
 +		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
@@ -1273,7 +1278,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7789,11 +8323,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1312,7 +1317,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9323,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

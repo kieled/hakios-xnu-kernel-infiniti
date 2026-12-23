@@ -58,12 +58,20 @@ static uint32_t tl_console = 2;         /* 2: not yet looked up */
 void
 hakios_tl(const char *format, ...)
 {
-	char line[192];
+	char line[640];
 	va_list list;
+	int n;
 
 	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
+	n = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
+	if (n >= (int)sizeof(line) && format != NULL) {
+		size_t flen = strlen(format);
+		if (flen > 0 && format[flen - 1] == '\n') {
+			line[sizeof(line) - 2] = '\n';
+			line[sizeof(line) - 1] = '\0';
+		}
+	}
 	loader_log_line(line);
 	if (tl_console == 2) {
 		uint32_t on = 0;
@@ -177,6 +185,9 @@ count_fingers(uint32_t type, uint32_t finger)
 }
 
 extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
+#if !defined(FAKEKERNEL_H)
+extern void hakios_gpu_boost(void) __attribute__((weak)); /* board/adreno.c */
+#endif
 
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
@@ -184,6 +195,11 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	struct hakios_touch *t;
 
 	hakios_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
+#if !defined(FAKEKERNEL_H)
+	if (hakios_gpu_boost) {
+		hakios_gpu_boost();     /* wake GPU from idle before the first frame renders (board/adreno.c) */
+	}
+#endif
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {

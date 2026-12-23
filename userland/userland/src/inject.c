@@ -858,22 +858,37 @@ struct service {
 	volatile int modes;             /* how many times it was set */
 };
 
+/* Cap per-key property logs so Darwin 27 queries do not exhaust backboardd's 40-line stderr cap. */
+#define HID_LOG_UNKNOWN_MAX     4
+#define HID_LOG_SET_MAX         4
+
 /* The properties of a service of ours; the event server asks for them one at a time. */
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
 {
 	static CFMutableSetRef asked;
-	CFTypeRef value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
+	CFTypeRef value;
 
+	if (key == NULL) {
+		return NULL;
+	}
+	value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
 	if (asked == NULL) {
 		asked = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
 	}
-	if (value == NULL && !CFSetContainsValue(asked, key) && CFSetGetCount(asked) < 40) {
-		char name[96] = "?";
+	if (value == NULL && !CFSetContainsValue(asked, key)) {
+		CFIndex n = CFSetGetCount(asked);
 
-		CFSetAddValue(asked, key);
-		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
-		say("hakios: input: the event server asks for property \"%s\", which we do not have\n", name);
+		if (n < HID_LOG_UNKNOWN_MAX) {
+			char name[96] = "?";
+
+			CFSetAddValue(asked, key);
+			CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+			say("hakios: input: the event server asks for property \"%s\", which we do not have\n", name);
+		} else if (n == HID_LOG_UNKNOWN_MAX) {
+			CFSetAddValue(asked, key);
+			say("hakios: input: suppressing further unknown HID property queries\n");
+		}
 	}
 	return value ? CFRetain(value) : NULL;
 }
@@ -936,15 +951,22 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
 	}
-	if (key != NULL && !CFSetContainsValue(told, key) && CFSetGetCount(told) < 24) {
-		CFSetAddValue(told, key);
-		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
-		description = value ? CFCopyDescription(value) : NULL;
-		if (description != NULL) {
-			CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
-			CFRelease(description);
+	if (key != NULL && !CFSetContainsValue(told, key)) {
+		CFIndex n = CFSetGetCount(told);
+
+		if (n < HID_LOG_SET_MAX) {
+			CFSetAddValue(told, key);
+			CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+			description = value ? CFCopyDescription(value) : NULL;
+			if (description != NULL) {
+				CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
+				CFRelease(description);
+			}
+			say("hakios: input: the event server sets \"%s\" = %s\n", name, text);
+		} else if (n == HID_LOG_SET_MAX) {
+			CFSetAddValue(told, key);
+			say("hakios: input: suppressing further HID property set logs\n");
 		}
-		say("hakios: input: the event server sets \"%s\" = %s\n", name, text);
 	}
 	return true;
 }
@@ -1006,13 +1028,19 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
 	CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
+	CFDictionarySetValue(properties, CFSTR("Authenticated"), kCFBooleanTrue);
 	CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
 	CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("HakiOS"));
 	CFDictionarySetValue(properties, CFSTR("Product"), name);
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
 	if (display) {
+		CFNumberRef report_interval = number(8000);
+
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
+		CFDictionarySetValue(properties, CFSTR("ReportInterval"), report_interval);
+		CFDictionarySetValue(properties, CFSTR("BatchInterval"), zero);
+		CFRelease(report_interval);
 	}
 	if (extra != NULL) {
 		CFIndex n = CFDictionaryGetCount(extra);

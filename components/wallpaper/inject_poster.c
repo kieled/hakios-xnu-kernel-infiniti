@@ -51,10 +51,28 @@ static coordinator_fn original_coordinator;
 static descriptor_fn original_static_descriptor, original_dynamic_descriptor;
 static create_descriptor_fn original_create_descriptor;
 
-static bool setting_up;                 /* inside +initialPosterConfigurationsWithModelCoordinatorProvider:role: */
-static bool replacing;                  /* Mercury was asked for: its descriptor is next */
-static id mercury_descriptor;           /* the descriptor identifier Mercury came with */
-static id default_wallpaper;            /* what the collections poster shows instead */
+static _Thread_local unsigned setting_up; /* > 0 inside +initialPosterConfigurationsWithModelCoordinatorProvider:role: on this thread */
+static _Thread_local bool replacing;      /* Mercury was asked for on this thread: its descriptor is next */
+static id mercury_descriptor;             /* the descriptor identifier Mercury came with (published via atomic CAS) */
+static id default_wallpaper;              /* what the collections poster shows instead (published via atomic CAS) */
+
+static id
+cache_once_cf(id *slot, id value)
+{
+	id existing = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+
+	if (existing != nil) {
+		return existing;
+	}
+	id retained = (id)CFRetain((CFTypeRef)value);
+	id expected = nil;
+
+	if (__atomic_compare_exchange_n(slot, &expected, retained, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return retained;
+	}
+	CFRelease((CFTypeRef)retained);
+	return expected;
+}
 
 static void
 say(const char *text)
@@ -80,14 +98,20 @@ send(id receiver, const char *selector)
 	return ((id (*)(id, SEL))objc_msgSend)(receiver, sel);
 }
 
+/* +[PBFInitialPosterHelper initialPosterConfigurationsWithModelCoordinatorProvider:role:] executes
+ * synchronously on the calling thread through coordinator/descriptor lookup, so _Thread_local state
+ * isolates concurrent requests without locking or deadlock risk (and preserves nesting). */
 static id
 initial_posters(id self, SEL selector, id provider, id role)
 {
+	bool was_replacing = replacing;
 	id result;
 
-	setting_up = true;
-	result = original_initial(self, selector, provider, role);
-	setting_up = replacing = false;
+	setting_up++;
+	replacing = false;
+	result = __atomic_load_n(&original_initial, __ATOMIC_ACQUIRE)(self, selector, provider, role);
+	setting_up--;
+	replacing = was_replacing;
 	return result;
 }
 
@@ -95,14 +119,12 @@ initial_posters(id self, SEL selector, id provider, id role)
 static id
 coordinator_for(id self, SEL selector, id extension, id *error)
 {
-	if (setting_up && same(extension, MERCURY)) {
+	if (setting_up > 0 && same(extension, MERCURY)) {
 		id bridge = send((id)objc_getClass("PBFWallpaperKitBridge"), "defaultBridge");
 		id wallpaper = bridge ? send(bridge, "defaultWallpaperIdentifier") : nil;
 
 		if (wallpaper != nil) {
-			if (default_wallpaper == nil) {
-				default_wallpaper = (id)CFRetain((CFTypeRef)wallpaper);
-			}
+			(void)cache_once_cf(&default_wallpaper, wallpaper);
 			replacing = true;
 			extension = (id)COLLECTIONS;
 			say("hakios: PosterBoard: the collections poster with the default wallpaper, not Mercury (Metal)\n");
@@ -110,38 +132,38 @@ coordinator_for(id self, SEL selector, id extension, id *error)
 			say("hakios: PosterBoard: no default wallpaper identifier; Mercury left as it was\n");
 		}
 	}
-	return original_coordinator(self, selector, extension, error);
+	return __atomic_load_n(&original_coordinator, __ATOMIC_ACQUIRE)(self, selector, extension, error);
 }
 
 /* Mercury's descriptor identifier, met right after its coordinator was asked for: the default wallpaper's */
 static id
 replaced_descriptor(id descriptor)
 {
-	if (!replacing || descriptor == nil || same(descriptor, (CFTypeRef)default_wallpaper)) {
+	id wallpaper = __atomic_load_n(&default_wallpaper, __ATOMIC_ACQUIRE);
+
+	if (!replacing || descriptor == nil || wallpaper == nil || same(descriptor, (CFTypeRef)wallpaper)) {
 		return descriptor;
 	}
-	if (mercury_descriptor == nil) {
-		mercury_descriptor = (id)CFRetain((CFTypeRef)descriptor);
-	}
-	return same(descriptor, (CFTypeRef)mercury_descriptor) ? default_wallpaper : descriptor;
+	id mercury = cache_once_cf(&mercury_descriptor, descriptor);
+	return same(descriptor, (CFTypeRef)mercury) ? wallpaper : descriptor;
 }
 
 static id
 static_descriptor(id self, SEL selector, id descriptor)
 {
-	return original_static_descriptor(self, selector, replaced_descriptor(descriptor));
+	return __atomic_load_n(&original_static_descriptor, __ATOMIC_ACQUIRE)(self, selector, replaced_descriptor(descriptor));
 }
 
 static id
 dynamic_descriptor(id self, SEL selector, id descriptor)
 {
-	return original_dynamic_descriptor(self, selector, replaced_descriptor(descriptor));
+	return __atomic_load_n(&original_dynamic_descriptor, __ATOMIC_ACQUIRE)(self, selector, replaced_descriptor(descriptor));
 }
 
 static id
 create_descriptor(id self, SEL selector, id descriptor, id role, id *error)
 {
-	return original_create_descriptor(self, selector, replaced_descriptor(descriptor), role, error);
+	return __atomic_load_n(&original_create_descriptor, __ATOMIC_ACQUIRE)(self, selector, replaced_descriptor(descriptor), role, error);
 }
 
 /* +[PBFInitialPosterHelper incomingPosterConfigurationForRole:templatePath:userInfo:]: the wallpaper it represents */
@@ -149,19 +171,25 @@ static id
 incoming_poster(id self, SEL selector, id role, id template_path, id user_info)
 {
 	CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, "PBFWallpaperKitBridgeWallpaperRepresentingIdentifierUserInfoKey");
+	id mercury = __atomic_load_n(&mercury_descriptor, __ATOMIC_ACQUIRE);
+	id wallpaper = __atomic_load_n(&default_wallpaper, __ATOMIC_ACQUIRE);
+	incoming_fn orig = __atomic_load_n(&original_incoming, __ATOMIC_ACQUIRE);
 
-	if (mercury_descriptor != nil && key != NULL && *key != NULL && user_info != nil &&
+	if (mercury != nil && wallpaper != nil && key != NULL && *key != NULL && user_info != nil &&
 	    CFGetTypeID((CFTypeRef)user_info) == CFDictionaryGetTypeID() &&
-	    same((id)CFDictionaryGetValue((CFDictionaryRef)user_info, *key), (CFTypeRef)mercury_descriptor)) {
+	    same((id)CFDictionaryGetValue((CFDictionaryRef)user_info, *key), (CFTypeRef)mercury)) {
 		CFMutableDictionaryRef info = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)user_info);
-		id result;
 
-		CFDictionarySetValue(info, *key, (CFTypeRef)default_wallpaper);
-		result = original_incoming(self, selector, role, template_path, (id)info);
-		CFRelease(info);
-		return result;
+		if (info != NULL) {
+			id result;
+
+			CFDictionarySetValue(info, *key, (CFTypeRef)wallpaper);
+			result = orig(self, selector, role, template_path, (id)info);
+			CFRelease(info);
+			return result;
+		}
 	}
-	return original_incoming(self, selector, role, template_path, user_info);
+	return orig(self, selector, role, template_path, user_info);
 }
 
 /*
@@ -677,11 +705,76 @@ poster_init(void)
 		say("hakios: PosterBoard: initial poster left alone\n");
 		return;
 	}
-	original_initial = (passthrough_fn)method_setImplementation(initial, (IMP)initial_posters);
-	original_incoming = (incoming_fn)method_setImplementation(incoming, (IMP)incoming_poster);
-	original_coordinator = (coordinator_fn)method_setImplementation(coordinator, (IMP)coordinator_for);
-	original_static_descriptor = (descriptor_fn)method_setImplementation(static_d, (IMP)static_descriptor);
-	original_dynamic_descriptor = (descriptor_fn)method_setImplementation(dynamic_d, (IMP)dynamic_descriptor);
-	original_create_descriptor = (create_descriptor_fn)method_setImplementation(create_d, (IMP)create_descriptor);
+	/* Publish each original IMP with release ordering BEFORE installing the hook so a concurrent caller
+	 * entering the hook can never read a NULL original pointer. */
+	__atomic_store_n(&original_initial, (passthrough_fn)method_getImplementation(initial), __ATOMIC_RELEASE);
+	__atomic_store_n(&original_incoming, (incoming_fn)method_getImplementation(incoming), __ATOMIC_RELEASE);
+	__atomic_store_n(&original_coordinator, (coordinator_fn)method_getImplementation(coordinator), __ATOMIC_RELEASE);
+	__atomic_store_n(&original_static_descriptor, (descriptor_fn)method_getImplementation(static_d), __ATOMIC_RELEASE);
+	__atomic_store_n(&original_dynamic_descriptor, (descriptor_fn)method_getImplementation(dynamic_d), __ATOMIC_RELEASE);
+	__atomic_store_n(&original_create_descriptor, (create_descriptor_fn)method_getImplementation(create_d), __ATOMIC_RELEASE);
+
+	method_setImplementation(initial, (IMP)initial_posters);
+	method_setImplementation(incoming, (IMP)incoming_poster);
+	method_setImplementation(coordinator, (IMP)coordinator_for);
+	method_setImplementation(static_d, (IMP)static_descriptor);
+	method_setImplementation(dynamic_d, (IMP)dynamic_descriptor);
+	method_setImplementation(create_d, (IMP)create_descriptor);
 	say("hakios: PosterBoard: a hero poster asked of Mercury becomes the collections poster\n");
 }
+
+/*
+ * HEIC written as PNG. Ported from lopro104/hakios_kernel_google_sunfish (components/wallpaper/inject_poster.c).
+ *
+ * PosterBoard saves some of its snapshots as HEIC; this phone has no HEVC encoder
+ * (CMPhotoCompressionSessionAddImage: kCMBaseObjectError_UnsupportedOperation, codec 'hvc1'), the write fails, and
+ * Settings > Wallpaper showed a grey card. An image destination asked for HEIC/HEIF is made a PNG one instead:
+ * CGImageSource finds the format from the bytes, whatever the file is called.
+ */
+typedef struct CGImageDestination *CGImageDestinationRef;
+typedef struct CGDataConsumer *CGDataConsumerRef;
+extern CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStringRef type, size_t count, CFDictionaryRef options);
+extern CGImageDestinationRef CGImageDestinationCreateWithData(CFMutableDataRef data, CFStringRef type, size_t count, CFDictionaryRef options);
+extern CGImageDestinationRef CGImageDestinationCreateWithDataConsumer(CGDataConsumerRef consumer, CFStringRef type, size_t count,
+    CFDictionaryRef options);
+
+static CFStringRef
+no_heic(CFStringRef type)
+{
+	static int said;
+
+	if (type != NULL && (CFEqual(type, CFSTR("public.heic")) || CFEqual(type, CFSTR("public.heics")) ||
+	    CFEqual(type, CFSTR("public.heif")) || CFEqual(type, CFSTR("public.avci")))) {
+		if (said++ < 4) {
+			say("hakios: PosterBoard: a HEIC image written as PNG (no HEVC encoder)\n");
+		}
+		return CFSTR("public.png");
+	}
+	return type;
+}
+
+static CGImageDestinationRef
+png_with_url(CFURLRef url, CFStringRef type, size_t count, CFDictionaryRef options)
+{
+	return CGImageDestinationCreateWithURL(url, no_heic(type), count, options);
+}
+
+static CGImageDestinationRef
+png_with_data(CFMutableDataRef data, CFStringRef type, size_t count, CFDictionaryRef options)
+{
+	return CGImageDestinationCreateWithData(data, no_heic(type), count, options);
+}
+
+static CGImageDestinationRef
+png_with_consumer(CGDataConsumerRef consumer, CFStringRef type, size_t count, CFDictionaryRef options)
+{
+	return CGImageDestinationCreateWithDataConsumer(consumer, no_heic(type), count, options);
+}
+
+__attribute__((used)) static struct {
+	const void *ours, *theirs;
+} interposed[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)png_with_url, (const void *)CGImageDestinationCreateWithURL },
+	{ (const void *)png_with_data, (const void *)CGImageDestinationCreateWithData },
+	{ (const void *)png_with_consumer, (const void *)CGImageDestinationCreateWithDataConsumer },
+};

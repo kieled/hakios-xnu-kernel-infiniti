@@ -26,6 +26,7 @@
  *    a run ends in order; this does not depend on them.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <libkern/OSCacheControl.h>
@@ -409,8 +410,22 @@ steps_start(void)
 {
 	dispatch_source_t timer;
 	uintptr_t slide = (uintptr_t)locationd_slide;
+	struct hakios_motion m;
+	size_t msize = sizeof(m);
+	char bootargs[1024] = "";
+	size_t bsize = sizeof(bootargs) - 1;
 
 	if (!locationd_found) {
+		return;
+	}
+	/* Skip the 1 Hz steps_tick() timer when the motion sysctl is absent (ENOENT) or sensors are off. */
+	if (sysctlbyname("kern.hakios.motion", &m, &msize, NULL, 0) != 0) {
+		note("#hklocd,steps,no motion sysctl,errno,%d,%d", errno, 0);
+		return;
+	}
+	if (sysctlbyname("kern.bootargs", bootargs, &bsize, NULL, 0) == 0 &&
+	    strstr(bootargs, "sensors=1") == NULL && access("/private/var/root/steps.test", F_OK) != 0) {
+		note("#hklocd,steps,sensors disabled,%d,%d", 0, 0);
 		return;
 	}
 	for (size_t i = 0; i < sizeof(step_marks) / sizeof(step_marks[0]); i++) {

@@ -19,7 +19,7 @@ STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
 STARTS(hakios_scmi_perf_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
 STARTS(hakios_ft5x06_init) STARTS(hakios_synaptics_init)
-STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
+STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init) STARTS(hakios_vbat_init)
 STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
 STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
 STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_speaker_tfa9865_init) STARTS(hakios_haptic_init) STARTS(hakios_haptic_qcom_hv_init)
@@ -73,19 +73,20 @@ times(const char *name)
 }
 
 static void
-all_once_with_drivers(const char *touch, const char *haptic, const char *speaker)
+all_once_with_drivers(const char *touch, const char *haptic, const char *speaker, bool expect_bt_wcn6750)
 {
 	static const char *const every[] = {
 		"hakios_bt_uart_init ", "hakios_input_init ", "hakios_board_init ", "hakios_scmi_perf_init ", "hakios_cpufreq_init ", "hakios_virtio_input_init ", "hakios_prof_start ",
-		"hakios_buttons_init ", "hakios_rtc_init ", "hakios_battery_init ", "hakios_ufs_init ", "hakios_net_init ", "hakios_adreno_init ",
+		"hakios_buttons_init ", "hakios_rtc_init ", "hakios_battery_init ", "hakios_vbat_init ", "hakios_ufs_init ", "hakios_net_init ", "hakios_adreno_init ",
 		"hakios_backlight_init ", "hakios_thermal_init ", "hakios_wifi_init ", "hakios_adsp_init ", "hakios_mpss_init ", "hakios_audio_init ",
 		"hakios_virtio_sound_init ", "hakios_imu_init ", "hakios_torch_init ", "hakios_camera_init ",
-		"hakios_virtio_blk_init ", "hakios_sparse_init ", "hakios_apfs_check_init ", "hakios_bt_wcn6750_init ", "hakios_hid_init ",
+		"hakios_virtio_blk_init ", "hakios_sparse_init ", "hakios_apfs_check_init ", "hakios_hid_init ",
 	};
 
 	for (unsigned i = 0; i < sizeof(every) / sizeof(every[0]); i++) {
 		CHECK(times(every[i]) == 1, "%sis started %u times", every[i], times(every[i]));
 	}
+	CHECK(times("hakios_bt_wcn6750_init ") == (expect_bt_wcn6750 ? 1u : 0u), "the WCN6750 BT driver: %s", started);
 	CHECK(times("hakios_fts_init ") == (strcmp(touch, "hakios_fts_init ") == 0), "the FT3658U's driver: %s", started);
 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
 	CHECK(times("hakios_ft5x06_init ") == (strcmp(touch, "hakios_ft5x06_init ") == 0), "the FT5x06 family's driver: %s", started);
@@ -100,13 +101,16 @@ all_once_with_drivers(const char *touch, const char *haptic, const char *speaker
 	before("hakios_board_init ", "hakios_cpufreq_init ");          /* the board before whoever asks what it has */
 	before("hakios_cpufreq_init ", "hakios_thermal_init ");        /* the clock tables before what holds them back */
 	before("hakios_buttons_init ", "hakios_wifi_init ");          /* the PMIC arbiter's lock before the others that use the bus */
+	before("hakios_buttons_init ", "hakios_vbat_init ");          /* SPMI lock before PMK8850 ADC5-Gen4 battery telemetry */
 	before("hakios_adsp_init ", "hakios_audio_init ");
 	before("hakios_adsp_init ", "hakios_mpss_init ");             /* the modem after the audio DSP, as drivers.c has it */
 	before("hakios_buttons_init ", "hakios_bt_uart_init ");
 	before("hakios_board_init ", "hakios_rtc_init ");            /* the board says where the clock is */
 	before("hakios_torch_init ", "hakios_bt_uart_init ");
 	before("hakios_camera_init ", "hakios_bt_uart_init ");
-	before("hakios_camera_init ", "hakios_bt_wcn6750_init ");     /* (the same RPMh and pins as the UART's driver) */
+	if (expect_bt_wcn6750) {
+		before("hakios_camera_init ", "hakios_bt_wcn6750_init ");     /* (the same RPMh and pins as the UART's driver) */
+	}
 	before("hakios_input_init ", "hakios_hid_init ");             /* the queue before the HID devices that feed it */
 	before("hakios_audio_init ", "hakios_virtio_sound_init ");    /* the device before its sinks */
 	before("hakios_virtio_blk_init ", "hakios_apfs_check_init "); /* the disk before what mounts it */
@@ -121,7 +125,7 @@ all_once_with_drivers(const char *touch, const char *haptic, const char *speaker
 static void
 all_once(const char *touch)
 {
-	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ");
+	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ", true);
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */
@@ -151,7 +155,7 @@ board_with_goodix(void)
 	board = "phone-video";
 	boot_args = "";
 	hakios_drivers_init();
-	all_once("hakios_goodix_init ");
+	all_once_with_drivers("hakios_goodix_init ", "hakios_haptic_init ", "hakios_speaker_init ", false);
 }
 
 /* a board without a touch controller: no touch driver, and that is said when one was asked for */
@@ -214,8 +218,18 @@ board_with_synaptics_and_hv_haptic(void)
 	use_override_features = true;
 	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV | HAKIOS_HAS_SPEAKER_TFA9865;
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ");
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", true);
 	CHECK(!logged("touch:"), "nothing is said of a board with Synaptics: %s", log_text);
+}
+
+static void
+board_infiniti(void)
+{
+	board = "infiniti";
+	boot_args = "touchscreen=1 haptic=5 bt=2";
+	hakios_drivers_init();
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", false);
+	CHECK(!logged("touch:"), "nothing is said of infiniti touch: %s", log_text);
 }
 
 int
@@ -224,6 +238,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "board_with_ft3658u", board_with_ft3658u }, { "board_with_goodix", board_with_goodix },
 		{ "board_with_ft5x06", board_with_ft5x06 }, { "board_with_synaptics_and_hv_haptic", board_with_synaptics_and_hv_haptic },
+		{ "board_infiniti", board_infiniti },
 		{ "board_without_touch", board_without_touch }, { "board_without_touch_looked_at", board_without_touch_looked_at }, { "board_without_touch_not_asked", board_without_touch_not_asked },
 		{ "board_without_touch_turned_off", board_without_touch_turned_off },
 		{ "unknown_board", unknown_board },

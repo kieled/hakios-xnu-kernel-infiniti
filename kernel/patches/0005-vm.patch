@@ -40,6 +40,22 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
  #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -441,7 +441,12 @@ extern void vm_compressor_kdp_teardown(void);
+ 
+ 
+ #if !XNU_TARGET_OS_OSX
++#if defined(__arm64__)
++/* Scale 16 KiB Apple Silicon's 28-page (448 KiB) reserve 4x on 4 KiB arm64. */
++#define COMPRESSOR_FREE_RESERVED_LIMIT          ((PAGE_SHIFT == 12) ? 112 : 28)
++#else /* defined(__arm64__) */
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
++#endif /* defined(__arm64__) */
+ #else /* !XNU_TARGET_OS_OSX */
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          128
+ #endif /* !XNU_TARGET_OS_OSX */
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
@@ -140,6 +156,26 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -263,9 +263,16 @@ TUNABLE_DEV_WRITEABLE(unsigned int, vm_page_max_speculative_age_q, "vm_page_max_
+ #endif  /* VM_PAGE_FREE_MIN */
+ 
+ #if !XNU_TARGET_OS_OSX
++#if defined(__arm64__)
++/* Scale 16 KiB Apple Silicon reserves 4x on 4 KiB arm64 so byte reserves match. */
++#define VM_PAGE_FREE_RESERVED_LIMIT     ((PAGE_SHIFT == 12) ? 400 : 100)
++#define VM_PAGE_FREE_MIN_LIMIT          ((PAGE_SHIFT == 12) ? 6000 : 1500)
++#define VM_PAGE_FREE_TARGET_LIMIT       ((PAGE_SHIFT == 12) ? 8000 : 2000)
++#else /* defined(__arm64__) */
+ #define VM_PAGE_FREE_RESERVED_LIMIT     100
+ #define VM_PAGE_FREE_MIN_LIMIT          1500
+ #define VM_PAGE_FREE_TARGET_LIMIT       2000
++#endif /* defined(__arm64__) */
+ #else /* !XNU_TARGET_OS_OSX */
+ #define VM_PAGE_FREE_RESERVED_LIMIT     1700
+ #define VM_PAGE_FREE_MIN_LIMIT          3500
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c

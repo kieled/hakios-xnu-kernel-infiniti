@@ -274,6 +274,116 @@ scan_translate_and_merge(void)
 	    "Core 2 alone forwarded after reset");
 }
 
+static void
+vsc_echo_and_fe3b(void)
+{
+	uint8_t event[300];
+	unsigned n;
+
+	/* 0xfe3b (_BCM_LEMetaGetLPCoreStatistics): 216 payload bytes (223 total) + sub-opcode echoed in byte 7 */
+	static const uint8_t fe3b[] = { 1, 0x3b, 0xfe, 1, 0x01 };
+	n = bt_answer_here(fe3b, sizeof(fe3b), BT_Q_DEFAULT, event, sizeof(event));
+	CHECK(n == 7 + 216 && event[0] == 4 && event[1] == 0x0e && event[2] == 4 + 216 &&
+	    event[4] == 0x3b && event[5] == 0xfe && event[6] == 0 && event[7] == 0x01 && event[8] == 0,
+	    "0xfe3b: 216 payload bytes with sub 0x01 echoed (n=%u, plen=%u, b7=%#x)", n, event[2], event[7]);
+
+	/* 0xfce2 sub 0x2c and 0x13: 16 payload bytes (23 total) + sub-opcode echoed in byte 7 */
+	static const uint8_t fce2_2c[] = { 1, 0xe2, 0xfc, 5, 0x2c, 0x01, 0x00, 0x00, 0x00 };
+	static const uint8_t fce2_13[] = { 1, 0xe2, 0xfc, 2, 0x13, 0x00 };
+	n = bt_answer_here(fce2_2c, sizeof(fce2_2c), BT_Q_DEFAULT, event, sizeof(event));
+	CHECK(n == 7 + 16 && event[6] == 0 && event[7] == 0x2c && event[8] == 0,
+	    "0xfce2/0x2c: 16 bytes with sub 0x2c echoed (n=%u, b7=%#x)", n, event[7]);
+	n = bt_answer_here(fce2_13, sizeof(fce2_13), BT_Q_DEFAULT, event, sizeof(event));
+	CHECK(n == 7 + 16 && event[6] == 0 && event[7] == 0x13 && event[8] == 0,
+	    "0xfce2/0x13: 16 bytes with sub 0x13 echoed (n=%u, b7=%#x)", n, event[7]);
+}
+
+static void
+sanitize_0c6d_and_qca_le(void)
+{
+	/* Write_LE_Host_Support (0x0c6d): zero deprecated Simultaneous_LE_Host (param[1]) */
+	uint8_t le_host_1[] = { 1, 0x6d, 0x0c, 2, 0x01, 0x01 };
+	uint8_t le_host_0[] = { 1, 0x6d, 0x0c, 2, 0x01, 0x00 };
+	uint8_t other_cmd[] = { 1, 0x03, 0x0c, 0 };
+
+	CHECK(bt_sanitize_host_cmd(le_host_1, sizeof(le_host_1)) && le_host_1[4] == 1 && le_host_1[5] == 0,
+	    "0x0c6d Simultaneous_LE_Host=1 zeroed");
+	CHECK(!bt_sanitize_host_cmd(le_host_0, sizeof(le_host_0)) && le_host_0[4] == 1 && le_host_0[5] == 0,
+	    "0x0c6d Simultaneous_LE_Host=0 unchanged");
+	CHECK(!bt_sanitize_host_cmd(other_cmd, sizeof(other_cmd)), "other opcodes untouched");
+
+	/* Audited QCA LE opcodes natively supported by WCN7861 (status=0x00 in logs): must NOT be masked */
+	static const uint16_t qca_le_ops[] = { 0x2007, 0x2024, 0x2031, 0x2074, 0x207d };
+	uint8_t event[32];
+
+	for (unsigned i = 0; i < sizeof(qca_le_ops) / sizeof(qca_le_ops[0]); i++) {
+		uint8_t cmd[] = { 1, (uint8_t)qca_le_ops[i], (uint8_t)(qca_le_ops[i] >> 8), 0 };
+		CHECK(bt_answer_here(cmd, sizeof(cmd), BT_Q_DEFAULT, event, sizeof(event)) == 0,
+		    "WCN7861 native LE opcode %#04x must pass to controller", qca_le_ops[i]);
+	}
+}
+
+static void
+adv_addr_synthesis(void)
+{
+	struct bt_adv a;
+	uint8_t cmd[4 + 255];
+	unsigned clen = 0;
+
+	memset(&a, 0, sizeof(a));
+
+	/* 1. 0x2035 for set 2 refused with 0x42 -> kept */
+	static const uint8_t set_addr[] = { 1, 0x35, 0x20, 7, 2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x44 };
+	uint8_t cc_2035_err[] = { 4, 0x0e, 4, 1, 0x35, 0x20, 0x42 };
+	bt_adv_sent(&a, set_addr, sizeof(set_addr));
+	CHECK(bt_adv_answer(&a, cc_2035_err, sizeof(cc_2035_err), cmd, sizeof(cmd), &clen) == BT_ADV_PASS &&
+	    cc_2035_err[6] == 0 && (a.kept & (1u << 2)), "0x2035 refusal rewritten to 0 and kept");
+
+	/* 2. 0x2037 for uncreated set 2 -> synthesizes 2-step chain: 0x2036 (random) + 0x2035 */
+	static const uint8_t adv_data[] = { 1, 0x37, 0x20, 6, 2, 0x03, 0x01, 0x02, 0x01, 0x06 };
+	CHECK(bt_adv_addr_before(&a, adv_data, sizeof(adv_data)), "0x2037 triggers chain synthesis");
+	CHECK(a.chain_n == 2 && a.chain_len[0] == 29 && a.chain[0][1] == 0x36 && a.chain[0][2] == 0x20 &&
+	    a.chain[0][4] == 2 && a.chain[0][14] == 1, "step 0 is 0x2036 handle 2 random addr");
+	CHECK(a.chain_len[1] == 11 && memcmp(a.chain[1], set_addr, 11) == 0, "step 1 is kept 0x2035");
+
+	/* Async LE report arriving mid-chain must pass through undisturbed */
+	uint8_t async_evt[] = { 4, 0x3e, 3, 0x0d, 0x00, 0x00 };
+	CHECK(bt_adv_answer(&a, async_evt, sizeof(async_evt), cmd, sizeof(cmd), &clen) == BT_ADV_PASS,
+	    "async event passes through while chain in flight");
+
+	/* CC for synthesized 0x2036 -> eaten, yields step 1 (0x2035) and marks set 2 made */
+	uint8_t cc_2036_ok[] = { 4, 0x0e, 5, 1, 0x36, 0x20, 0x00, 0x07 };
+	CHECK(bt_adv_answer(&a, cc_2036_ok, sizeof(cc_2036_ok), cmd, sizeof(cmd), &clen) == BT_ADV_CHAIN_NEXT &&
+	    clen == 11 && memcmp(cmd, set_addr, 11) == 0 && (a.made & (1u << 2)),
+	    "0x2036 CC advances to 0x2035 and sets made bit");
+
+	/* CC for synthesized 0x2035 -> eaten, yields held host 0x2037 and clears chain_n/kept */
+	uint8_t cc_2035_ok[] = { 4, 0x0e, 4, 1, 0x35, 0x20, 0x00 };
+	CHECK(bt_adv_answer(&a, cc_2035_ok, sizeof(cc_2035_ok), cmd, sizeof(cmd), &clen) == BT_ADV_CHAIN_NEXT &&
+	    clen == sizeof(adv_data) && memcmp(cmd, adv_data, sizeof(adv_data)) == 0 &&
+	    a.chain_n == 0 && !(a.kept & (1u << 2)), "0x2035 CC releases held 0x2037");
+
+	/* 3. Subsequent 0x2039 on already-made set 2 -> no synthesis needed */
+	static const uint8_t adv_en_2[] = { 1, 0x39, 0x20, 6, 1, 1, 2, 0, 0, 0 };
+	CHECK(!bt_adv_addr_before(&a, adv_en_2, sizeof(adv_en_2)), "already-made set 2 not re-synthesized");
+
+	/* 4. 0x2039 on uncreated set 3 with no kept address -> 1-step chain (0x2036 public addr) */
+	static const uint8_t adv_en_3[] = { 1, 0x39, 0x20, 6, 1, 1, 3, 0, 0, 0 };
+	CHECK(bt_adv_addr_before(&a, adv_en_3, sizeof(adv_en_3)) && a.chain_n == 1 &&
+	    a.chain[0][4] == 3 && a.chain[0][14] == 0, "uncreated set 3 gets 1-step public 0x2036");
+	CHECK(bt_adv_answer(&a, cc_2036_ok, sizeof(cc_2036_ok), cmd, sizeof(cmd), &clen) == BT_ADV_CHAIN_NEXT &&
+	    clen == sizeof(adv_en_3) && memcmp(cmd, adv_en_3, sizeof(adv_en_3)) == 0 &&
+	    a.chain_n == 0 && (a.made & (1u << 3)), "set 3 0x2036 CC releases held 0x2039");
+
+	/* 5. Remove set 3 (0x203c) and HCI_Reset (0x0c03) clear made bits */
+	static const uint8_t rm_3[] = { 1, 0x3c, 0x20, 1, 3 };
+	static const uint8_t hci_reset[] = { 1, 0x03, 0x0c, 0 };
+	bt_adv_sent(&a, rm_3, sizeof(rm_3));
+	CHECK(!(a.made & (1u << 3)) && (a.made & (1u << 2)), "0x203c clears only set 3 made bit");
+	bt_adv_sent(&a, hci_reset, sizeof(hci_reset));
+	CHECK(a.made == 0 && a.kept == 0 && a.chain_n == 0, "0x0c03 clears all adv state");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -281,6 +391,8 @@ main(int argc, char **argv)
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
 		{ "supported_commands", supported_commands }, { "scan_translate_and_merge", scan_translate_and_merge },
+		{ "vsc_echo_and_fe3b", vsc_echo_and_fe3b }, { "sanitize_0c6d_and_qca_le", sanitize_0c6d_and_qca_le },
+		{ "adv_addr_synthesis", adv_addr_synthesis },
 	};
 
 	if (argc < 2) {

@@ -93,6 +93,11 @@
 #define SPMI_SAYS_DROPPED       "the transfer was dropped"
 #define SPMI_SAYS_NOT_ONE       "a transfer is one to eight registers"
 
+/* Per-bus SPMI transfer locks (implemented in bsd/dev/board/buttons.c; hakios_spmi_lock() wraps bus 0). */
+#define HAKIOS_SPMI_BUSES       2
+void hakios_spmi_lock_bus(unsigned bus);
+void hakios_spmi_unlock_bus(unsigned bus);
+
 struct hakios_spmi {
 	vm_offset_t     core, cnfg;
 	vm_offset_t     map;            /* version 8: the table of channels; 0 for versions 5 and 7 */
@@ -101,6 +106,7 @@ struct hakios_spmi {
 	uint32_t        version;
 	uint32_t        channels;       /* how many to look through: the bus's own, counted from 0 */
 	uint32_t        first;          /* version 7/8 bus 1: the arbiter's number of the bus's channel 0; 0 otherwise */
+	uint32_t        bus;            /* SPMI bus index (0 or 1), for hakios_spmi_lock_bus() */
 };
 
 /* an arbiter mapped as version 7's (no table of channels apart, and the version says so) */
@@ -151,6 +157,7 @@ hakios_spmi_map_bus(struct hakios_spmi *arb, uint32_t bus)
 	arb->channels = 0;
 	arb->map = 0;
 	arb->first = 0;
+	arb->bus = bus;
 	if (board == NULL || board->spmi.core == 0 || board->spmi.cnfg == 0 || board->spmi.observer == 0) {
 		return false;
 	}

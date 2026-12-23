@@ -24,6 +24,13 @@ extern void             psci_smp_cpu_off(void) __dead2;
 extern void             psci_smp_stop_others(void);
 extern void             psci_smp_stop_here(void);
 
+/* Deep idle (standby retention 0x00000004 via PSCI_CPU_SUSPEND) & telemetry */
+extern void             psci_smp_idle(uint64_t next_pop);
+extern uint64_t         psci_smp_deep_idles[];
+extern int64_t          psci_smp_deep_status;
+extern uint64_t         psci_smp_deep_idle_total(void);
+extern int64_t          psci_smp_deep_idle_status(void);
+
 /* The system's sleep, on the boot processor (GenericARMCPU::quiesceCPU()); and a wake asked for, in mach_absolute_time() */
 extern void             psci_smp_cpu_sleep(void) __dead2;
 extern void             psci_smp_sleep_boot_cpu(void) __dead2;

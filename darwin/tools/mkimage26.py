@@ -113,6 +113,35 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
+# CoreImage, CoreUI, IconRendering, and lightweight UI framework .metallib libraries are also required under
+# METAL=1 (the slim --prune RAM-boot image without --metal's 2.6 GiB flash_resource()): without CoreImage's
+# ci_stdlib/ci_filters/ci_raw metallibs, iconservicesagent crashes with a NULL-pointer SIGSEGV when rendering
+# Settings (Preferences) icons on Metal, leaving icons as blank grey squares, and CoreUI/IconRendering/UI
+# frameworks load their own Metal shaders at runtime in Settings and system apps. Exclude Metal.framework's
+# 6 MB raytracing MTLBVHBuilder.metallib.
+METAL_PREFIXES = (
+    'System/Library/Frameworks/CoreImage.framework/',
+    'System/Library/Frameworks/ImageIO.framework/',
+    'System/Library/Frameworks/Metal.framework/',
+    'System/Library/PrivateFrameworks/CoreUI.framework/',
+    'System/Library/PrivateFrameworks/IconRendering.framework/',
+    'System/Library/PrivateFrameworks/DesignLibrary.framework/',
+    'System/Library/PrivateFrameworks/VectorKit.framework/',
+    'System/Library/PrivateFrameworks/WeatherUI.framework/',
+    'System/Library/PrivateFrameworks/WeatherMaps.framework/',
+    'System/Library/PrivateFrameworks/TextInputUI.framework/',
+    'System/Library/PrivateFrameworks/TextAnimationSupport.framework/',
+    'System/Library/PrivateFrameworks/ClockKitUI.framework/',
+    'System/Library/PrivateFrameworks/AppStoreKit.framework/',
+    'System/Library/PrivateFrameworks/MediaCoreUI.framework/',
+    'System/Library/PrivateFrameworks/MusicUI.framework/',
+    'System/Library/PrivateFrameworks/PassKitUI.framework/',
+    'System/Library/PrivateFrameworks/PassKitUIFoundation.framework/',
+    'System/Library/PrivateFrameworks/LocalAuthenticationPrivateUI.framework/',
+    'System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/',
+    'System/Library/PrivateFrameworks/CameraUI.framework/',
+    'System/Library/PrivateFrameworks/ChatKit.framework/',
+)
 # --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
 # nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
 # replayer)
@@ -244,7 +273,8 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
-    if os.environ.get('METAL'):
+    metal_env = bool(os.environ.get('METAL'))
+    if metal_env:
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')
     if jobs:
@@ -268,6 +298,8 @@ def selection(minimal):
             elif rel.startswith('private/var/'):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+                    (metal_env and rel.endswith('.metallib') and rel.startswith(METAL_PREFIXES) and
+                     rel != 'System/Library/Frameworks/Metal.framework/MTLBVHBuilder.metallib') or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))

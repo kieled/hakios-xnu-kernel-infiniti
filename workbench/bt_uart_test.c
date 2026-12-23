@@ -709,6 +709,20 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 /* the side Darwin talks to (board/bt_host.c): what it was handed, and an error to give back when asked to */
 static const struct board_bt_controller *handed;
 static int start_error;
+static unsigned host_quiesce_calls;
+static bool host_quiesce_saw_powered, host_quiesce_saw_returning;
+
+void
+hakios_bt_host_quiesce(void)
+{
+	host_quiesce_calls++;
+	if (en.reg[0x44] != 0) {
+		host_quiesce_saw_powered = true;
+	}
+	if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+		host_quiesce_saw_returning = true;
+	}
+}
 
 int
 board_bt_start(const struct board_bt_controller *controller)
@@ -938,6 +952,23 @@ irq_wake_thread(void *arg)
 	return NULL;
 }
 
+struct tx_quiesce_ctx {
+	const uint8_t *pkt;
+	unsigned len;
+	int rc;
+	bool done;
+};
+
+static void *
+tx_quiesce_thread(void *arg)
+{
+	struct tx_quiesce_ctx *ctx = (struct tx_quiesce_ctx *)arg;
+
+	ctx->rc = handed->send(ctx->pkt, ctx->len);
+	__atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
+	return NULL;
+}
+
 /* bt=2: handed to Darwin's side once it has answered, and its packets through the UART either way */
 static void
 darwins(void)
@@ -1022,7 +1053,7 @@ main(int argc, char **argv)
 	    "peri_ok", "peri_no_wakeup", "peri_bus1_power_source", "peri_keep_on",
 	    "peri_bt2_ok", "peri_bt2_baud_fail", "peri_bt2_already_patched", "peri_bt2_act_cs",
 	    "peri_bt2_act_fail", "peri_bt2_no_fw", "peri_bt2_ibs_log", "peri_bt2_ibs_guard",
-	    "peri_bt2_irq_kick", "peri_bt2_irq_wake", "peri_bt2_irq_fallback" };
+	    "peri_bt2_irq_kick", "peri_bt2_irq_wake", "peri_bt2_irq_fallback", "peri_bt2_quiesce_aborts_tx" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -1274,8 +1305,8 @@ main(int argc, char **argv)
 					CHECK(spi_attached && spi_intid == 32u + 587u &&
 					    __atomic_load_n(&spi_masked, __ATOMIC_ACQUIRE) && handed->kick != NULL,
 					    "GIC SPI 587 attached, masked, kick installed");
-					CHECK(engine[0x810 / 4] == 2u && !(engine[0x614 / 4] & (1u << 30)),
-					    "RX watermark 2 and M_IRQ bit 30 masked (%#x)", engine[0x614 / 4]);
+					CHECK(engine[0x810 / 4] == 2u && engine[0x614 / 4] == 0u,
+					    "RX watermark 2 and all M_IRQ masked during split I/O (%#x)", engine[0x614 / 4]);
 					if (!strcmp(scenario, "peri_bt2_irq_wake")) {
 						static const uint8_t evt[] = { 4, 0x0e, 4, 1, 0x03, 0x0c, 0 };
 						struct irq_wake_ctx wctx = {
@@ -1309,8 +1340,49 @@ main(int argc, char **argv)
 					    logged("GIC SPI 587 attach failed; falling back to polling"),
 					    "SPI attach failure falls back cleanly to polling: %s", log_text);
 				}
+				if (!strcmp(scenario, "peri_bt2_quiesce_aborts_tx")) {
+					uint8_t big[1024];
+					struct tx_quiesce_ctx qctx = { .pkt = big, .len = sizeof(big), .rc = 0, .done = false };
+					pthread_t tt;
+					unsigned starts_before;
+
+					memset(big, 0xaa, sizeof(big));
+					big[0] = 2;
+					big[1] = 0x01;
+					big[2] = 0x20;
+					big[3] = (uint8_t)(sizeof(big) - 5);
+					big[4] = (uint8_t)((sizeof(big) - 5) >> 8);
+					darwins_turn = true;
+					stuck_tx = true;
+					starts_before = tx_starts;
+					CHECK(pthread_create(&tt, NULL, tx_quiesce_thread, &qctx) == 0, "spawn stuck TX thread");
+					for (unsigned i = 0; i < 500 && __atomic_load_n(&tx_starts, __ATOMIC_ACQUIRE) == starts_before; i++) {
+						usleep(1000);
+					}
+					CHECK(__atomic_load_n(&tx_starts, __ATOMIC_ACQUIRE) == starts_before + 1,
+					    "stuck TX started before quiesce");
+					in_return = true;
+					hakios_bt_uart_quiesce();
+					in_return = false;
+					pthread_join(tt, NULL);
+					stuck_tx = false;
+					darwins_turn = false;
+					CHECK(__atomic_load_n(&qctx.done, __ATOMIC_ACQUIRE) && qctx.rc == EIO && m_cancels >= 1,
+					    "in-flight TX aborted promptly on quiesce (rc=%d cancels=%u)", qctx.rc, m_cancels);
+					CHECK(en.reg[0x44] == 0, "BT_EN lowered cleanly after TX lock acquired");
+					CHECK(!logged("skipping UART cleanup"), "did not hit TX lock timeout: %s", log_text);
+				}
 				unsigned count = rpmh_count;
+				unsigned starts_before = tx_starts;
 				quiesce();
+				CHECK(host_quiesce_calls >= 1 && host_quiesce_saw_powered && host_quiesce_saw_returning,
+				    "hakios_bt_host_quiesce called before power-down with returning=true (%u, pwr=%d, ret=%d)",
+				    host_quiesce_calls, host_quiesce_saw_powered, host_quiesce_saw_returning);
+				if (handed != NULL) {
+					static const uint8_t post_cmd[] = { 1, 0x03, 0x0c, 0 };
+					CHECK(handed->send(post_cmd, sizeof(post_cmd)) == EIO && tx_starts == starts_before,
+					    "send refused after quiesce without touching GENI TX");
+				}
 				if (peri_use_irq && !spi_attach_fail) {
 					CHECK(!spi_attached && spi_detaches == 1, "SPI detached at quiesce");
 				}

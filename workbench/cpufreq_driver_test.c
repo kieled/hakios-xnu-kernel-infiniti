@@ -142,6 +142,26 @@ hakios_thermal_step(uint32_t *of)
 	return fake_thermal_step;
 }
 
+static bool fake_ddr_active = true;
+static unsigned fake_ddr_calls, fake_ddr_active_calls, fake_ddr_idle_calls;
+void
+hakios_ddr_set_active(bool active)
+{
+	fake_ddr_active = active;
+	fake_ddr_calls++;
+	if (active) {
+		fake_ddr_active_calls++;
+	} else {
+		fake_ddr_idle_calls++;
+	}
+}
+
+static uint64_t fake_tb_total, fake_deep_total;
+static int64_t fake_deep_status;
+uint64_t hakios_tb_emulated_total(void) { return fake_tb_total; }
+uint64_t psci_smp_deep_idle_total(void) { return fake_deep_total; }
+int64_t psci_smp_deep_idle_status(void) { return fake_deep_status; }
+
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
@@ -610,10 +630,32 @@ scmi_governor_scales_and_caps(void)
 		gov_look(busy);
 	}
 	CHECK(fake_scmi_level[0] == 0, "idle drops to min level 0, got %u", fake_scmi_level[0]);
-	/* Heavy load jumps up to top level 27 */
+	/* Non-UI (moving == 0) >=90% busy ticks from L0 ramp smoothly (+4/tick) and reach cap on 4th tick */
 	busy[0] = 95;
 	gov_look(busy);
-	CHECK(fake_scmi_level[0] == 27, "busy jumps to top 27, got %u", fake_scmi_level[0]);
+	CHECK(fake_scmi_level[0] == 4, "1st non-UI busy tick from L0 steps +4 to 4, got %u", fake_scmi_level[0]);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 8, "2nd non-UI busy tick steps +4 to 8 (no snap to 27), got %u", fake_scmi_level[0]);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 12, "3rd non-UI busy tick steps +4 to 12, got %u", fake_scmi_level[0]);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 27, "4th consecutive non-UI busy tick reaches top 27, got %u", fake_scmi_level[0]);
+	/* UI-moving (moving != 0) >=90% busy ticks stay responsive: 2 ticks from L0 -> 14 -> 27 */
+	busy[0] = 0;
+	for (int i = 0; i < 6; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_scmi_level[0] == 0, "returned to L0 before UI ramp check, got %u", fake_scmi_level[0]);
+	gov_hint_pct = 0;
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	hakios_cpufreq_hint();
+	busy[0] = 95;
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 14, "1st UI-moving busy tick from L0 steps halfway to 14, got %u", fake_scmi_level[0]);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 27, "2nd UI-moving busy tick snaps to top 27, got %u", fake_scmi_level[0]);
+	gov_hint_pct = GOV_HINT_PCT;
+	os_atomic_store(&gov_hint_at, 0, relaxed);
 	/* Thermal step 5 caps ceiling to th_row(27, 11, 5) == 22 immediately */
 	fake_thermal_step = 5;
 	gov_look(busy);
@@ -633,6 +675,107 @@ scmi_governor_scales_and_caps(void)
 	CHECK(!hakios_cpufreq_scmi_gov_domain(0), "quiesce clears governed domain mask");
 }
 
+/* Per-cluster UI hint gating (Prime idle stays L0, <25% targets ~75%, >=25% capped <=sustained) + DDR idle scaling */
+static void
+scmi_prime_hint_and_ddr_scaling(void)
+{
+	uint32_t busy[32] = { 0 };
+
+	board = "phone-scmi";
+	fake_cores = 4;
+	fake_delay_divisor = 20;
+	fake_scmi_domains = 2;
+	fake_scmi_min[0] = 0; fake_scmi_found[0] = 11; fake_scmi_top[0] = 27; fake_scmi_khz[0] = 3628800; fake_scmi_level[0] = 27;
+	fake_scmi_min[1] = 0; fake_scmi_found[1] = 8;  fake_scmi_top[1] = 32; fake_scmi_khz[1] = 4396800; fake_scmi_level[1] = 32;
+	boot_args = "thermal=2 cpu_gov=0 park_small=0";
+	hakios_cpufreq_init();
+	boot_args = "thermal=2";
+	gov_start_scmi();
+	/* Configure domain 1 (Prime) on cores 2..3 (0..32) as on SM8850 */
+	gov[0].cores = 0x3;
+	gov[1].cores = 0xc;
+	gov[1].scmi = true;
+	gov[1].scmi_thermal_on = true;
+	gov[1].scmi_min = 0;
+	gov[1].scmi_found = 8;
+	gov[1].top = 32;
+	gov[1].rows = 33;
+	for (uint32_t r = 0; r <= 32; r++) {
+		gov[1].khz[r] = 732800u + (uint32_t)((uint64_t)(4396800u - 732800u) * r / 32u);
+	}
+	gov_hint_row(1, &gov[1]);
+	gov[1].row = 32;
+	gov_scmi_mask |= 1u << 1;
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+
+	CHECK(gov[1].hint_row <= 26, "Prime hint_row capped <= sustained L26 (got %u)", gov[1].hint_row);
+	/* Settle both clusters to L0 and test DDR 32-tick (~256 ms) idle hysteresis */
+	CHECK(DDR_IDLE_LOOKS == 32u && DDR_ACTIVE_BUSY == 50u,
+	    "DDR idle tuning: looks=%u active_busy=%u", DDR_IDLE_LOOKS, DDR_ACTIVE_BUSY);
+	/* Moderate background load (< DDR_ACTIVE_BUSY = 50%) with no UI movement still lets DDR drop to idle */
+	busy[0] = 40;
+	for (unsigned i = 0; i < DDR_IDLE_LOOKS - 1; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_ddr_active && fake_ddr_idle_calls == 0 && ddr_to_idle == 0 && ddr_lo_looks == 0,
+	    "DDR still active after 31 below-threshold looks");
+	gov_look(busy);
+	CHECK(!fake_ddr_active && fake_ddr_idle_calls == 1 && ddr_to_idle == 1 && ddr_lo_looks == 1,
+	    "DDR drops to idle after 32 looks at 40%% busy (to_idle=%u lo=%u)", ddr_to_idle, ddr_lo_looks);
+	/* Load >= DDR_ACTIVE_BUSY (50%) wakes DDR back to active immediately */
+	busy[0] = 50;
+	gov_look(busy);
+	CHECK(fake_ddr_active && fake_ddr_active_calls == 1 && ddr_to_active == 1,
+	    "DDR raises immediately at 50%% busy (to_active=%u)", ddr_to_active);
+	/* Re-settle both clusters to L0 and drop DDR to idle before UI hint test */
+	busy[0] = 0;
+	for (unsigned i = 0; i < DDR_IDLE_LOOKS; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0 && !fake_ddr_active && fake_ddr_idle_calls == 2,
+	    "both clusters idle at L0 and DDR idle: %u %u active=%d",
+	    fake_scmi_level[0], fake_scmi_level[1], fake_ddr_active);
+
+	/* UI movement hint with Prime idle (most < 10%): Cluster 0 boosts to 27, Prime stays L0, DDR raises immediately */
+	hakios_cpufreq_hint();
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 27, "Cluster 0 boosts on UI hint: %u", fake_scmi_level[0]);
+	CHECK(fake_scmi_level[1] == 0, "Prime stays idle L0 when most < 10%%: %u", fake_scmi_level[1]);
+	CHECK(fake_ddr_active && fake_ddr_active_calls == 2 && ddr_to_active == 2,
+	    "DDR raises immediately on UI hint (to_active=%u)", ddr_to_active);
+
+	/* Prime lightly loaded (15%, in 10..24%) during UI movement: targets ~75% (L24 <= sustained L26) */
+	busy[2] = 15;
+	hakios_cpufreq_hint();
+	gov_look(busy);
+	CHECK(fake_scmi_level[1] == 24, "Prime at 15%% during UI hint targets 75%% (L24), got %u", fake_scmi_level[1]);
+
+	/* Prime >=25% during UI movement: targets sustained-capped hint_row (<= L26, never L32) */
+	busy[2] = 30;
+	hakios_cpufreq_hint();
+	gov_look(busy);
+	CHECK(fake_scmi_level[1] == gov[1].hint_row && fake_scmi_level[1] <= 26,
+	    "Prime at 30%% during UI hint capped at sustained hint_row %u (got %u)", gov[1].hint_row, fake_scmi_level[1]);
+
+	/* bootcpu=6 topology (gov[0] E-cluster 0x3c, gov[1] Prime 0x03): non-UI burst ramps smoothly on both clusters */
+	gov[0].cores = 0x3cu;
+	gov[1].cores = 0x03u;
+	os_atomic_store(&gov_hint_at, 0, relaxed);
+	memset(busy, 0, sizeof(busy));
+	for (int i = 0; i < 6; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0, "bootcpu=6 both clusters idle at L0");
+	busy[0] = 95;   /* Prime cpu 0 (0x03) */
+	busy[2] = 95;   /* E-cluster cpu 2 (0x3c) */
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 4 && fake_scmi_level[1] == 4,
+	    "bootcpu=6 1st non-UI busy tick steps both clusters +4: E=%u P=%u", fake_scmi_level[0], fake_scmi_level[1]);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 8 && fake_scmi_level[1] == 8,
+	    "bootcpu=6 2nd non-UI busy tick steps both clusters to 8: E=%u P=%u", fake_scmi_level[0], fake_scmi_level[1]);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -643,6 +786,7 @@ main(int argc, char **argv)
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "scmi_governor_scales_and_caps", scmi_governor_scales_and_caps },
+		{ "scmi_prime_hint_and_ddr_scaling", scmi_prime_hint_and_ddr_scaling },
 		{ "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },

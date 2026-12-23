@@ -20,6 +20,10 @@ extern char log_text[];
 #define DSI_BASE        0x0ae94000u
 #define GCC_BASE        0x00100000u
 #define DISPCC_BASE     0x0af00000u
+#define DPU13_MDP_BASE  0x09800000u
+#define DPU13_CTL0_BASE (DPU13_MDP_BASE + 0x20000u)
+#define DPU13_DSPP0     (DPU13_MDP_BASE + 0x106000u)
+#define DPU13_DSPP1     (DPU13_MDP_BASE + 0x10e000u)
 
 struct dsi_model {
 	uint32_t version, ctrl, status, dma_ctrl, length, tpg, int_enables, int_status;
@@ -45,7 +49,14 @@ struct clock_model {
 	uint32_t gcc_disp_ahb, gdsc, ahb;
 	uint32_t gdsc_offset, ahb_offset;
 	bool ahb_stuck;                         /* the display registers' clock does not come on when asked */
+	unsigned clk_seq, gcc_off_seq, ahb_off_seq;
 } c;
+
+struct dpu13_colour_model {
+	bool active;
+	uint32_t ctl_flush, dspp_flush[2];
+	uint32_t pcc[2][16];
+} dpu13;
 
 static void
 model_error(const char *what)
@@ -158,6 +169,17 @@ hakios_test_rd(vm_offset_t a)
 	if (a == DISPCC_BASE + c.ahb_offset) {
 		return c.ahb;
 	}
+	if (dpu13.active) {
+		if (a == DPU13_CTL0_BASE + 0x18u) { return dpu13.ctl_flush; }
+		if (a == DPU13_CTL0_BASE + 0x13cu) { return dpu13.dspp_flush[0]; }
+		if (a == DPU13_CTL0_BASE + 0x140u) { return dpu13.dspp_flush[1]; }
+		if (a >= DPU13_DSPP0 + 0x1700u && a < DPU13_DSPP0 + 0x1740u) {
+			return dpu13.pcc[0][(a - (DPU13_DSPP0 + 0x1700u)) / 4u];
+		}
+		if (a >= DPU13_DSPP1 + 0x1700u && a < DPU13_DSPP1 + 0x1740u) {
+			return dpu13.pcc[1][(a - (DPU13_DSPP1 + 0x1700u)) / 4u];
+		}
+	}
 	model_error("read of a register the driver has no business with");
 	return 0;
 }
@@ -217,12 +239,33 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 		}
 	}
 	if (a == GCC_BASE + 0x27004) {
+		c.clk_seq++;
+		if ((c.gcc_disp_ahb & 1u) && !(v & 1u)) {
+			c.gcc_off_seq = c.clk_seq;
+		}
 		c.gcc_disp_ahb = v;
 		return;
 	}
 	if (a == DISPCC_BASE + c.ahb_offset) {
+		c.clk_seq++;
+		if ((c.ahb & 1u) && !(v & 1u)) {
+			c.ahb_off_seq = c.clk_seq;
+		}
 		c.ahb = v & 1 && !c.ahb_stuck ? v & ~0x80000000u : v | 0x80000000u;     /* on when asked */
 		return;
+	}
+	if (dpu13.active) {
+		if (a == DPU13_CTL0_BASE + 0x18u) { dpu13.ctl_flush = v; return; }
+		if (a == DPU13_CTL0_BASE + 0x13cu) { dpu13.dspp_flush[0] = v; return; }
+		if (a == DPU13_CTL0_BASE + 0x140u) { dpu13.dspp_flush[1] = v; return; }
+		if (a >= DPU13_DSPP0 + 0x1700u && a < DPU13_DSPP0 + 0x1740u) {
+			dpu13.pcc[0][(a - (DPU13_DSPP0 + 0x1700u)) / 4u] = v;
+			return;
+		}
+		if (a >= DPU13_DSPP1 + 0x1700u && a < DPU13_DSPP1 + 0x1740u) {
+			dpu13.pcc[1][(a - (DPU13_DSPP1 + 0x1700u)) / 4u] = v;
+			return;
+		}
 	}
 	model_error("write to a register the driver has no business with");
 }
@@ -924,6 +967,93 @@ soft_quiesce(void)
 	CHECK(m.sent_n == 0 && m.accesses == 0 && !logged("at the run's end"), "%u sent, %u accesses", m.sent_n, m.accesses);
 }
 
+/* DPU 13 colour matrix: serialized CTL_FLUSH preserves pipe bits, quiesce restores only clocks we enabled (even when backlight=0), and l10r unpack matches BGR10A2Unorm. */
+static void
+colour_ctl_flush_and_quiesce_clocks(void)
+{
+	static struct hakios_board dpu13_board;
+	const int64_t one = 1ll << 32;
+	const int64_t warm[9] = { one, 0, 0, 0, (one * 3) / 4, 0, 0, 0, one / 2 };
+	const int64_t warmer[9] = { one, 0, 0, 0, (one * 2) / 3, 0, 0, 0, one / 3 };
+
+	phone("phone-cmd", false);
+	boot_args = "";                         /* backlight=0: dcs_start does not run */
+	dpu13_board = *hakios_board();
+	dpu13_board.display.dpu_version = 13;
+	dpu13_board.display.ctl0 = DPU13_CTL0_BASE;
+	found = &dpu13_board;
+	looked = true;
+	dpu13.active = true;
+	dpu13.ctl_flush = 0x00000040u;          /* pre-existing pipe flush bit */
+
+	hakios_backlight_init();
+	CHECK(hakios_display_colour(warm), "DPU 13 colour matrix applied with backlight=0");
+	CHECK(dpu13.ctl_flush == (0x00000040u | DD_FLUSH_DSPP | DD_FLUSH_CTL),
+	    "CTL_FLUSH preserved pipe bit and ORed DSPP+CTL: %#x", dpu13.ctl_flush);
+	hakios_display_ctl_flush_or((volatile uint32_t *)(DPU13_CTL0_BASE + 0x18u), 0x80000000u);
+	CHECK(dpu13.ctl_flush == (0x80000040u | DD_FLUSH_DSPP | DD_FLUSH_CTL),
+	    "hakios_display_ctl_flush_or preserved existing bits: %#x", dpu13.ctl_flush);
+	CHECK((c.gcc_disp_ahb & 1u) != 0 && !(c.ahb & 0x80000000u), "both clocks turned on");
+
+	/* Quiesce restores both clocks we turned on, DISPCC before GCC */
+	hakios_backlight_quiesce();
+	CHECK((c.ahb & 1u) == 0 && (c.gcc_disp_ahb & 1u) == 0,
+	    "quiesce cleared both clocks we enabled (gcc=%#x ahb=%#x)", c.gcc_disp_ahb, c.ahb);
+	CHECK(c.ahb_off_seq > 0 && c.gcc_off_seq > c.ahb_off_seq,
+	    "DISPCC AHB disabled (%u) before GCC AHB (%u)", c.ahb_off_seq, c.gcc_off_seq);
+
+	/* Second pass: GCC already on, only DISPCC off -> quiesce disables only DISPCC */
+	c.gcc_disp_ahb |= 1u;
+	c.ahb = 0x80000000u;
+	c.gcc_off_seq = c.ahb_off_seq = 0;
+	dpu13.ctl_flush = 0;
+	CHECK(hakios_display_colour(warmer), "second colour matrix applied");
+	hakios_backlight_quiesce();
+	CHECK((c.ahb & 1u) == 0 && (c.gcc_disp_ahb & 1u) != 0 && c.gcc_off_seq == 0 && c.ahb_off_seq > 0,
+	    "quiesce restored only DISPCC clock we turned on (gcc=%#x ahb=%#x)", c.gcc_disp_ahb, c.ahb);
+	CHECK(m.errors == 0, "no model errors: %s", m.error);
+
+	/* Verify shared 'l10r' (BGR10A2Unorm) -> BGRA8 unpack used by MiniIOMobileFramebuffer */
+	CHECK(hakios_unpack_l10r_bgra8(0x00000000u) == 0x00000000u, "l10r black/transparent");
+	CHECK(hakios_unpack_l10r_bgra8(0xffffffffu) == 0xffffffffu, "l10r white/opaque");
+	CHECK(hakios_unpack_l10r_bgra8((3u << 30) | (1023u << 20)) == 0xffff0000u, "l10r pure red");
+	CHECK(hakios_unpack_l10r_bgra8((3u << 30) | (1023u << 10)) == 0xff00ff00u, "l10r pure green");
+	CHECK(hakios_unpack_l10r_bgra8((3u << 30) | 1023u) == 0xff0000ffu, "l10r pure blue");
+	CHECK(hakios_unpack_l10r_bgra8((1u << 30) | (512u << 20) | (512u << 10) | 512u) == 0x55808080u,
+	    "l10r mid-grey alpha=1/3: %#x", hakios_unpack_l10r_bgra8((1u << 30) | (512u << 20) | (512u << 10) | 512u));
+}
+
+static unsigned auto_sleeps;
+static void
+note_auto_sleep(void)
+{
+	__atomic_fetch_add(&auto_sleeps, 1, __ATOMIC_RELAXED);
+}
+
+/* Auto-brightness sleeps indefinitely once settled (no 20 Hz spin), and same-value sysctl writes skip bl_poke(). */
+static void
+auto_sleeps_and_dedups_writes(void)
+{
+	uint32_t pokes_before;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 bl_auto=1";
+	fake_before_wait = note_auto_sleep;
+	hakios_backlight_init();
+	EVENTUALLY(auto_sleeps >= 1, 5000, "auto-brightness thread entered indefinite sleep once settled");
+	settle();
+	/* Same-value sysctl writes must NOT increment pokes */
+	pokes_before = pokes;
+	set("auto", 1);
+	set("power", 1);
+	set("lux", 300000);
+	CHECK(pokes == pokes_before, "redundant sysctl writes skipped bl_poke (%u vs %u)", pokes, pokes_before);
+	/* New ALS reading wakes bl_thread from indefinite sleep and moves panel */
+	hakios_als_report(0, "test-als");
+	EVENTUALLY(get("shown") == 60, 8000, "ALS report woke settled auto thread to 60 (got %u)", get("shown"));
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -941,6 +1071,8 @@ main(int argc, char **argv)
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
+		{ "colour_ctl_flush_and_quiesce_clocks", colour_ctl_flush_and_quiesce_clocks },
+		{ "auto_sleeps_and_dedups_writes", auto_sleeps_and_dedups_writes },
 	};
 
 	if (argc < 2) {

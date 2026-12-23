@@ -221,7 +221,7 @@ void
 hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink)
 {
 	lck_mtx_lock(&audio_lock);
-	audio_sink = sink;
+	__atomic_store_n(&audio_sink, sink, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&audio_lock);
 	printf("hakios-audio: sound goes to %s\n", name);
 }
@@ -241,6 +241,33 @@ audio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 static int
 audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
+	if (__atomic_load_n(&audio_sink, __ATOMIC_ACQUIRE) == NULL &&
+	    (rec_base == NULL || rec_fed || rec_mic || rec_frames >= rec_frames_max)) {
+		user_ssize_t bytes = uio_resid(uio);
+
+		if (bytes >= HAKIOS_AUDIO_FRAME) {
+			uint32_t count = (uint32_t)(bytes / HAKIOS_AUDIO_FRAME);
+			user_ssize_t consumed = (user_ssize_t)count * HAKIOS_AUDIO_FRAME;
+			uint64_t deadline;
+
+			uio_setresid(uio, bytes - consumed);
+			lck_mtx_lock(&audio_lock);
+			stretch_last = mach_absolute_time();
+			if (stretch_frames == 0) {
+				stretch_first = stretch_last;
+			}
+			stretch_frames += count;
+			stretch_latest = count;
+			if (!report_armed && report_call != NULL) {
+				report_armed = true;
+				clock_interval_to_deadline(2 * QUIET_MS, NSEC_PER_MSEC, &deadline);
+				thread_call_enter_delayed(report_call, deadline);
+			}
+			lck_mtx_unlock(&audio_lock);
+		}
+		return 0;
+	}
+
 	int16_t frames[CHUNK_FRAMES * HAKIOS_AUDIO_CHANNELS];
 	int error = 0;
 

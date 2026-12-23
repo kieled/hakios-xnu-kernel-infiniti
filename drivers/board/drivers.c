@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_vbat_init(void);             /* bsd/dev/board/vbat.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -109,6 +110,9 @@ hakios_drivers_init(void)
 	if (CONFIG_BATTERY_FROM_LOADER) {
 		hakios_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
 	}
+	if (CONFIG_QCOM_VBAT) {
+		hakios_vbat_init();  /* boot-arg vbat=1: PMK8850 ADC5-Gen4 battery telemetry (after SPMI lock) */
+	}
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */
 	}
@@ -169,7 +173,7 @@ hakios_drivers_init(void)
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
 	}
-	if (CONFIG_BT_WCN6750) {
+	if (CONFIG_BT_WCN6750 && !hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN_UART)) {
 		hakios_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
 	}
 

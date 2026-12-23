@@ -202,8 +202,11 @@ static int failures;
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
 static int64_t cpu_on_answer = PSCI_CPU_ON_SUCCESS;
+static int64_t psci_features_answer = -1;
+static int64_t cpu_suspend_answer = 0;
 static uint64_t cpu_on_target, cpu_on_entry, cpu_on_context;
-static unsigned cpu_on_calls, hvc_calls, smc_calls;
+static unsigned cpu_on_calls, cpu_suspend_calls, hvc_calls, smc_calls;
+static uint64_t cpu_suspend_state;
 static void (*on_cpu_on)(uint64_t target);      /* what the started core does, before CPU_ON comes back */
 static jmp_buf core_gone;                       /* where CPU_OFF takes a core the test plays */
 
@@ -216,6 +219,12 @@ firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 		smc_calls++;
 	}
 	switch (function) {
+	case PSCI_FEATURES:
+		return (uint64_t)psci_features_answer;
+	case PSCI_CPU_SUSPEND:
+		cpu_suspend_calls++;
+		cpu_suspend_state = arg1;
+		return (uint64_t)cpu_suspend_answer;
 	case PSCI_CPU_ON:
 		cpu_on_calls++;
 		cpu_on_target = arg1;
@@ -274,7 +283,7 @@ refused_start_not_counted(void)
 	CHECK(cpu_on_calls == 1 && cpu_on_target == 0x100, "CPU_ON for MPIDR 0x%llx", (unsigned long long)cpu_on_target);
 	CHECK(cpu_on_entry == (uint64_t)(uintptr_t)LowResetVectorBase && cpu_on_context == 0, "entry 0x%llx",
 	    (unsigned long long)cpu_on_entry);
-	CHECK(hvc_calls == 1 && smc_calls == 0, "HVC %u, SMC %u", hvc_calls, smc_calls);
+	CHECK(hvc_calls == 2 && smc_calls == 0, "HVC %u (PSCI_FEATURES + CPU_ON), SMC %u", hvc_calls, smc_calls);
 	CHECK(psci_smp_started == 0, "not counted: 0x%x", psci_smp_started);
 	CHECK(psci_smp_cpu_stage[1] == 0, "stage %u", psci_smp_cpu_stage[1]);
 	CHECK(logged("already on"), "said why");
@@ -393,6 +402,69 @@ ending_core_takes_device_interrupts(void)
 	CHECK(cpu_data[1].cpu_sleep_token == 0, "no sleep said: 0x%x", cpu_data[1].cpu_sleep_token);
 }
 
+/* deep_idle_state with StateType bit 30 (power-down) must be rejected; standby (bit 30 clear) is accepted. */
+static void
+deep_idle_rejects_powerdown(void)
+{
+	psci_features_answer = 0;
+	boot_args = "deep_idle=1 deep_idle_state=0x40000004";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_on == 0, "power-down deep_idle_state rejected (on=%u)", psci_smp_deep_on);
+	CHECK(psci_smp_deep_state == 0x00000004u, "state reset to safe standby (%#x)", psci_smp_deep_state);
+	CHECK(logged("deep idle refused power-down state 0x40000004"), "logged refusal");
+
+	/* Defense-in-depth in psci_smp_idle(): even if forced on with bit 30 set, PSCI_CPU_SUSPEND is never called */
+	psci_smp_deep_on = 1;
+	psci_smp_deep_min = 1000 * NSEC_PER_USEC;
+	psci_smp_deep_state = 0x40000004u;
+	psci_smp_idle_len[0] = psci_smp_idle_len[1] = 10 * NSEC_PER_MSEC;
+	this_cpu = 0;
+	psci_smp_idle(now_ns + 10 * NSEC_PER_MSEC);
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 10 * NSEC_PER_MSEC);
+	this_cpu = 0;
+	CHECK(cpu_suspend_calls == 0, "PSCI_CPU_SUSPEND never invoked for power-down state (%u)", cpu_suspend_calls);
+
+	/* Valid standby state (bit 30 clear) is accepted and enters PSCI_CPU_SUSPEND on non-boot CPU */
+	boot_args = "deep_idle=1 deep_idle_state=0x00000004";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_on == 1 && psci_smp_deep_state == 0x00000004u, "standby state enabled");
+	psci_smp_idle_len[1] = 10 * NSEC_PER_MSEC;
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 10 * NSEC_PER_MSEC);
+	this_cpu = 0;
+	CHECK(cpu_suspend_calls == 1 && cpu_suspend_state == 0x00000004u,
+	    "standby PSCI_CPU_SUSPEND called with 0x4 (calls=%u state=%#llx)",
+	    cpu_suspend_calls, (unsigned long long)cpu_suspend_state);
+	CHECK(psci_smp_deep_idle_total() == 1 && psci_smp_deep_idle_status() == 0,
+	    "deep idle counter=1 status=0 (got %llu, %lld)",
+	    (unsigned long long)psci_smp_deep_idle_total(), (long long)psci_smp_deep_idle_status());
+
+	/* Second CPU increments total across CPUs; non-zero PSCI error disables deep idle and records status */
+	psci_smp_idle_len[2] = 10 * NSEC_PER_MSEC;
+	this_cpu = 2;
+	psci_smp_idle(now_ns + 10 * NSEC_PER_MSEC);
+	CHECK(psci_smp_deep_idle_total() == 2 && psci_smp_deep_idle_status() == 0,
+	    "multi-CPU deep idle total=2 (got %llu)", (unsigned long long)psci_smp_deep_idle_total());
+
+	cpu_suspend_answer = -2;                /* INVALID_PARAMETERS */
+	psci_smp_idle_len[1] = 10 * NSEC_PER_MSEC;
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 10 * NSEC_PER_MSEC);
+	CHECK(psci_smp_deep_on == 0 && psci_smp_deep_idle_status() == -2,
+	    "error disables deep idle and records status -2 (on=%u status=%lld)",
+	    psci_smp_deep_on, (long long)psci_smp_deep_idle_status());
+	CHECK(psci_smp_deep_idle_total() == 2, "failed call did not increment total (got %llu)",
+	    (unsigned long long)psci_smp_deep_idle_total());
+	/* Subsequent calls stay on WFI and never invoke PSCI_CPU_SUSPEND again */
+	unsigned calls_after_err = cpu_suspend_calls;
+	psci_smp_idle_len[1] = 10 * NSEC_PER_MSEC;
+	psci_smp_idle(now_ns + 10 * NSEC_PER_MSEC);
+	this_cpu = 0;
+	CHECK(cpu_suspend_calls == calls_after_err, "no further PSCI_CPU_SUSPEND after disable (%u vs %u)",
+	    cpu_suspend_calls, calls_after_err);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -402,6 +474,7 @@ main(int argc, char **argv)
 		{ "late_fault_of_another_core", late_fault_of_another_core },
 		{ "sleeping_core_leaves_device_interrupts", sleeping_core_leaves_device_interrupts },
 		{ "ending_core_takes_device_interrupts", ending_core_takes_device_interrupts },
+		{ "deep_idle_rejects_powerdown", deep_idle_rejects_powerdown },
 	};
 
 	if (argc < 2) {

@@ -70,11 +70,16 @@ static uint64_t read_at;                /* mach_absolute_time() of the read */
 static const char *
 rtc_read(uint8_t reg, uint8_t *bytes, uint32_t n)
 {
-	const char *problem;
+	const char *problem = NULL;
 
-	hakios_spmi_lock();
-	problem = hakios_spmi_read(hakios_spmi_observer(&arb, channel), reg, bytes, n);
-	hakios_spmi_unlock();
+	for (int tries = 0; tries < 3; tries++) {
+		hakios_spmi_lock_bus(arb.bus);
+		problem = hakios_spmi_read(hakios_spmi_observer(&arb, channel), reg, bytes, n);
+		hakios_spmi_unlock_bus(arb.bus);
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
 	return problem;
 }
 

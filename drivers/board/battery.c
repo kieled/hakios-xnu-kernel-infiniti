@@ -103,6 +103,7 @@ battery_snapshot(struct loader_battery *out)
 }
 
 static int battery_source_dsp;
+static bool battery_dsp_has_temp;       /* true when the reporting source supplies real temperature (not HAKIOS_BATTERY_TEMP_UNKNOWN) */
 
 /*
  * When the source in use last said something new (mach_absolute_time): the loader's cache when its polls or its
@@ -158,6 +159,13 @@ battery_quiet(void)
  */
 #define BATTERY_COLDEST_C       (-40)
 #define BATTERY_HOTTEST_C       100
+/*
+ * Sentinel temperature_hundredths value (matches VBAT_TEMP_UNKNOWN in vbat_core.h) indicating that
+ * the reporting source does not measure temperature (e.g. SPMI VBAT ADC). When passed to
+ * hakios_battery_report(), battery_temperature_c is left untouched at the last real temperature
+ * (such as UEFI's reading) rather than overwritten with a fabricated default.
+ */
+#define HAKIOS_BATTERY_TEMP_UNKNOWN INT32_MIN
 static bool battery_temperature_was_known;      /* a temperature that can be was taken in this run */
 
 static int
@@ -281,7 +289,9 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 static void
 battery_tell_ios(const struct loader_battery *sample)
 {
-	const int mv = (sample->flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample->voltage_mv : -1;
+	/* Dual-cell (2S) packs report ~6.8-9.0 V from UEFI; normalize to per-cell mV for SOC & telemetry */
+	const int raw_mv = (sample->flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample->voltage_mv : -1;
+	const int mv = raw_mv > 5500 ? raw_mv / 2 : raw_mv;
 	const int external = (sample->flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
 	/* (a current that cannot be is none: battery_core.h, BAT_MOST_MA) */
 	const int ma = sample->current_ma >= -BAT_MOST_MA && sample->current_ma <= BAT_MOST_MA ? sample->current_ma : 0;
@@ -346,11 +356,16 @@ battery_poll(void)
 	loader_sequence = sample.sequence;
 	if (battery_source_dsp && fresh && battery_silent_at(mach_absolute_time())) {
 		battery_source_dsp = 0;
+		battery_dsp_has_temp = false;
 		battery_dsp_gave_way = taken_over = true;
 		/* (what is shown goes on from the DSP's last figure, not from the cache's of before the DSP spoke) */
 		battery_shown_tenths = battery_soc_percent * 10;
 	}
 	if (battery_source_dsp) {
+		/* Voltage-only sources (e.g. vbat.c) pass HAKIOS_BATTERY_TEMP_UNKNOWN; keep cell temp live from UEFI cache. */
+		if (!battery_dsp_has_temp && fresh) {
+			battery_temperature_c = battery_plausible_c(sample.temperature_c);
+		}
 		lck_mtx_unlock(&battery_report_lock);
 		return;
 	}
@@ -360,7 +375,8 @@ battery_poll(void)
 	}
 	/* (under the lock, with the look above: see battery_report_lock) */
 	battery_soc_percent = sample.soc_percent;
-	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
+	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ?
+	    (sample.voltage_mv > 5500 ? sample.voltage_mv / 2 : sample.voltage_mv) : -1;
 	battery_current_ma = sample.current_ma;
 	battery_temperature_c = battery_plausible_c(sample.temperature_c);
 	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
@@ -399,21 +415,36 @@ void
 hakios_battery_report(const struct hakios_battery_state *b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
+	int shown_tenths = (b->percent_hundredths + 5) / 10;
 	const int hundredths = b->temperature_hundredths;
 	struct hakios_battery_state told = *b;  /* what is handed on: the DSP's, and how long the charge lasts */
+	int tl_shown, tl_mv, tl_ma, tl_temp, tl_ext;
 	bool back;
+
+	shown_tenths = shown_tenths < 0 ? 0 : shown_tenths > 1000 ? 1000 : shown_tenths;
+	if (battery_shown_override <= 100) {
+		shown_tenths = (int)battery_shown_override * 10;
+	}
 
 	/* (under the lock, as the loader's readings: see battery_report_lock) */
 	lck_mtx_lock(&battery_report_lock);
 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	battery_shown_tenths = shown_tenths;
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
 	/*
 	 * (looked at before it is rounded: near the int's end, adding to it went past. Rounded half away from 0: C's division
-	 * goes toward 0, and + 50 made -1.00 C 0 C, -40.00 C -39 C)
+	 * goes toward 0, and + 50 made -1.00 C 0 C, -40.00 C -39 C).
+	 * HAKIOS_BATTERY_TEMP_UNKNOWN: source does not measure temperature (e.g. vbat.c); keep last real temperature.
 	 */
-	battery_temperature_c = hundredths >= BATTERY_COLDEST_C * 100 && hundredths <= BATTERY_HOTTEST_C * 100 ?
-	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
+	if (hundredths == HAKIOS_BATTERY_TEMP_UNKNOWN) {
+		battery_dsp_has_temp = false;
+		told.temperature_hundredths = battery_temperature_c * 100;
+	} else {
+		battery_dsp_has_temp = true;
+		battery_temperature_c = hundredths >= BATTERY_COLDEST_C * 100 && hundredths <= BATTERY_HOTTEST_C * 100 ?
+		    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
+	}
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
@@ -436,7 +467,23 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_updates++;
 	battery_time_tell(&told);
 	HakiosBatteryReport(&told, sizeof(told));
+	tl_shown = battery_shown_tenths;
+	tl_mv = battery_voltage_mv;
+	tl_ma = battery_current_ma;
+	tl_temp = battery_temperature_c;
+	tl_ext = battery_charger_present;
 	lck_mtx_unlock(&battery_report_lock);
+	{
+		static uint64_t last_tl_ns;
+		uint64_t now_ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		if (last_tl_ns == 0 || now_ns < last_tl_ns || now_ns - last_tl_ns >= NSEC_PER_SEC) {
+			last_tl_ns = now_ns;
+			hakios_tl("tl: b at %llu shown %d mv %d ma %d c %d external %d\n", now_ns / 1000, tl_shown,
+			    tl_mv, tl_ma, tl_temp, tl_ext);
+		}
+	}
 	if (back) {
 		printf("battery: the audio DSP's battery manager speaks again: its readings are passed on again\n");
 	}

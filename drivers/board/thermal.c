@@ -42,7 +42,11 @@
  *
  * Adding a device: the TSENS controllers ("tsens_tm_physical") and the frequency block ("cpufreq-hw") in its
  * SoC's file, the floors in its board file. GPU frequency is not touched here: the GPU's speed belongs to
- * its GMU (bsd/dev/board/adreno.c, boot-arg adreno_speed); hakios_thermal_step() tells it how far to go.
+ * its GMU (bsd/dev/board/adreno.c, boot-arg adreno_speed); hakios_thermal_step() and hakios_thermal_guard()
+ * tell it how far to go.
+ *
+ * Thermal guard, prime-core parking, and Low Power Mode (sysctl kern.hakios.low_power) ported from
+ * melvincarroz/ios-hyper.
  */
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -70,6 +74,7 @@ extern int hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uin
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
 extern uint32_t hakios_scmi_perf_now(unsigned domain);
 extern bool hakios_cpufreq_scmi_gov_domain(unsigned domain);
+uint32_t hakios_thermal_guard(void);
 
 #define say hakios_say
 
@@ -95,7 +100,7 @@ static struct th_policy in_force = { 700, 620, 950 };
  * from cooking itself, and a critical of 150 C would be none (silicon's junction limit is about 125 C). */
 #define TH_THRESHOLD_MOST       1250
 static vm_offset_t tsens[TH_CONTROLLERS], epss[TH_DOMAINS];
-static uint32_t top_row[TH_DOMAINS], floor_row[TH_DOMAINS], row_now[TH_DOMAINS];
+static uint32_t top_row[TH_DOMAINS], floor_row[TH_DOMAINS], scmi_min_row[TH_DOMAINS], row_now[TH_DOMAINS];
 static unsigned groups;                         /* how many groups of cores the board has */
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
@@ -194,11 +199,34 @@ tell_look(int32_t t, unsigned which)
 		aa += (size_t)snprintf(asked + aa, sizeof(asked) - aa, "%s%u", d ? "," : "", row_mhz(d, rd(epss[d] + layout->perf_state)));
 	}
 	if (scmi && aa == 0) {
+		uint32_t g = hakios_thermal_guard();
+
 		for (unsigned d = 0; d < groups; d++) {
 			uint32_t cur = hakios_scmi_perf_now(d);
+			uint32_t cap = row_now[d];
 
-			if (cur != UINT32_MAX) {
-				aa += (size_t)snprintf(asked + aa, sizeof(asked) - aa, "%sL%u", d ? "," : "", cur);
+			if (g != 0 && top_row[d] > scmi_min_row[d]) {
+				uint32_t span = top_row[d] - scmi_min_row[d];
+				uint32_t drop = span * MIN(g, 9u) / 9u;
+				uint32_t gcap = top_row[d] > scmi_min_row[d] + drop ? top_row[d] - drop : scmi_min_row[d];
+
+				if (gcap < cap) {
+					cap = gcap;
+				}
+			}
+			if (al + 8 < sizeof(limits)) {
+				int n = snprintf(limits + al, sizeof(limits) - al, "%sL%u", d ? "," : "", cap);
+
+				if (n > 0) {
+					al += MIN((size_t)n, sizeof(limits) - 1 - al);
+				}
+			}
+			if (cur != UINT32_MAX && aa + 8 < sizeof(asked)) {
+				int n = snprintf(asked + aa, sizeof(asked) - aa, "%sL%u", d ? "," : "", cur);
+
+				if (n > 0) {
+					aa += MIN((size_t)n, sizeof(asked) - 1 - aa);
+				}
 			}
 		}
 	}
@@ -262,6 +290,128 @@ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to
 
 static int poke;
 
+/*
+ * Thermal guard & Low Power Mode (ported from melvincarroz/ios-hyper):
+ *   - Independent 0..9 step guard (default 82/74/100 C, boot-args th_guard=1, th_gtrip, th_gclear)
+ *     that caps GPU/SCMI ceilings and parks prime cores (when park_small=0) at step >= 2 for at
+ *     least TH_GUARD_PARK_S (20 s).
+ *   - Low Power Mode (sysctl kern.hakios.low_power, written by components/power/sb_lowpower.c):
+ *     forces at least low_power_steps (default 3) and parks prime cores while enabled.
+ */
+#define TH_GUARD_MOST           9u
+#define TH_GUARD_PARK           2u
+#define TH_GUARD_PARK_S         20u
+static struct th_policy guard_policy = { 820, 740, 1000 };
+static uint32_t guard_on = 1;                   /* boot-arg th_guard (default 1) */
+static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
+static bool guard_may_park, guard_parked;
+static uint64_t guard_parked_at;
+
+static uint32_t low_power_steps = 3;            /* boot-arg low_power_steps (default 3) */
+static volatile uint32_t low_power;
+static bool low_power_was;
+
+#if !defined(FAKEKERNEL_H)
+extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+#else
+static inline void
+sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores __unused)
+{
+}
+#endif
+
+/* how far the guard (or Low Power Mode) holds back now: 0 (not at all) to 9 */
+uint32_t hakios_thermal_guard(void);
+uint32_t
+hakios_thermal_guard(void)
+{
+	return low_power ? MAX(guard, MIN(low_power_steps, TH_GUARD_MOST)) : guard;
+}
+
+/* park or unpark prime cores (those without l2_access_penalty) via scheduler recommended-core mask */
+static void
+guard_park(bool park)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t small = 0, all = 0;
+
+	if (topology == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+		uint32_t bit = 1u << i;
+
+		all |= bit;
+		small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
+	}
+	if (!guard_may_park || small == 0 || small == all || park == guard_parked) {
+		return;
+	}
+	sched_perfcontrol_update_recommended_cores(park ? small : all);
+	guard_parked = park;
+	say("thermal: the guard: the prime cores (%#x) %s\n", all & ~small, park ? "parked" : "back");
+}
+
+static void
+guard_unpark_when_due(void)
+{
+	uint64_t ns = 0;
+
+	if (!guard_parked || low_power) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
+	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
+		guard_park(false);
+	}
+}
+
+static void
+low_power_look(void)
+{
+	bool on = low_power != 0;
+
+	if (on == low_power_was) {
+		return;
+	}
+	low_power_was = on;
+	say("thermal: Low Power Mode %s: the processors and the GPU held back %u steps at least\n", on ? "on" : "off",
+	    on ? MIN(low_power_steps, TH_GUARD_MOST) : 0);
+	if (on) {
+		guard_park(true);
+	} else if (guard == 0) {
+		guard_park(false);
+	}
+}
+
+static void
+guard_look(int32_t t, unsigned silent)
+{
+	uint32_t next;
+
+	low_power_look();
+	if (!guard_on) {
+		return;
+	}
+	next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
+	if (next == 0 && guard == 0) {
+		guard_unpark_when_due();
+	}
+	if (next == guard || (silent != 0 && next < guard)) {
+		return;
+	}
+	guard = next;
+	say("thermal: the guard: %d tenths C: step %u of %u\n", t, next, TH_GUARD_MOST);
+	if (next >= TH_GUARD_PARK) {
+		if (!guard_parked) {
+			guard_parked_at = mach_absolute_time();
+		}
+		guard_park(true);
+	} else if (next == 0) {
+		guard_unpark_when_due();
+	}
+}
+
 static void
 th_thread(__unused void *argument, __unused wait_result_t result)
 {
@@ -274,6 +424,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 
 		hottest = t;
 		tell_look(t, which);
+		guard_look(t, silent);
 		if (mode >= 2) {
 			/*
 			 * applied at every look, not only when the step changes: apply() writes only the groups that are not
@@ -370,6 +521,30 @@ SYSCTL_PROC(_hw_thermal, OID_AUTO, clear, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
 SYSCTL_PROC(_hw_thermal, OID_AUTO, critical, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &policy.critical, 0,
     sysctl_threshold, "I", "all the way at once, tenths of a degree");
 
+/* kern.hakios.low_power: 1 while iOS's Low Power Mode is on; SpringBoard's (not root) to say, and root's */
+SYSCTL_DECL(_kern_hakios);
+static int
+sysctl_low_power SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int32_t value = (int32_t)low_power;
+	int changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	low_power = (uint32_t)value;
+	wakeup(&poke);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, low_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_low_power, "I", "iOS Low Power Mode");
+
 /* ---- start and end ------------------------------------------------------------------------------- */
 
 void
@@ -396,16 +571,15 @@ hakios_thermal_init(void)
 		 * min_lvl as the thermal floor so most > 0 and CPU, GPU, and backlight thermal throttling still engage. */
 		for (groups = 0; groups < TH_DOMAINS && hakios_scmi_perf_domain(groups, &found, &top); groups++) {
 			uint32_t floor = found;
+			uint32_t min_lvl = found;
+			bool has_gov = hakios_scmi_perf_gov_domain(groups, &min_lvl, NULL, NULL, NULL) != 0;
 
-			if (top == found) {
-				uint32_t min_lvl = found;
-
-				if (hakios_scmi_perf_gov_domain(groups, &min_lvl, NULL, NULL, NULL) && min_lvl < top) {
-					floor = min_lvl;
-				}
+			if (top == found && has_gov && min_lvl < top) {
+				floor = min_lvl;
 			}
 			top_row[groups] = row_now[groups] = top;
 			floor_row[groups] = floor;
+			scmi_min_row[groups] = has_gov ? min_lvl : floor;
 		}
 		scmi = groups > 0;
 		if (!scmi) {
@@ -455,6 +629,28 @@ hakios_thermal_init(void)
 		if (mode >= 2) {
 			most = top_row[d] - floor_row[d] > most ? top_row[d] - floor_row[d] : most;
 		}
+	}
+	{
+		uint32_t park_small = 1;
+
+		/* (with cpufreq.c's park_small on, cpufreq owns the scheduler's recommended-core mask) */
+		(void)PE_parse_boot_argn("park_small", &park_small, sizeof(park_small));
+		(void)PE_parse_boot_argn("th_guard", &guard_on, sizeof(guard_on));
+		(void)PE_parse_boot_argn("low_power_steps", &low_power_steps, sizeof(low_power_steps));
+		guard_may_park = park_small == 0;
+		{
+			uint32_t gtrip = (uint32_t)guard_policy.trip, gclear = (uint32_t)guard_policy.clear;
+
+			(void)PE_parse_boot_argn("th_gtrip", &gtrip, sizeof(gtrip));
+			(void)PE_parse_boot_argn("th_gclear", &gclear, sizeof(gclear));
+			if (gclear < gtrip && gtrip < (uint32_t)guard_policy.critical && gclear >= 400) {
+				guard_policy.trip = (int32_t)gtrip;
+				guard_policy.clear = (int32_t)gclear;
+			}
+		}
+		say("thermal: the guard is %s: from %d C, given back at %d C, all at %d C; GPU/SCMI ceiling%s\n",
+		    guard_on ? "on" : "off (th_guard=0)", guard_policy.trip / 10, guard_policy.clear / 10,
+		    guard_policy.critical / 10, guard_may_park ? " and prime cores" : "");
 	}
 	{
 		char tops[48], floors[48];

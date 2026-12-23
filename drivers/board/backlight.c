@@ -71,6 +71,7 @@
 
 #include "kernel.h"
 #include "backlight_core.h"
+#include "colour_core.h"
 #include "board.h"
 #include "log.h"
 
@@ -587,7 +588,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			behind = !apply((now + 512) >> 10);
 		}
 		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
-		if (now == goal << 10 && by_hand && (!behind || broken)) {
+		if (now == goal << 10 && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
 			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
@@ -658,7 +659,7 @@ static int
 sysctl_level SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg2)
-	uint32_t value = *(volatile uint32_t *)arg1;
+	uint32_t old = *(volatile uint32_t *)arg1, value = old;
 	int changed = 0;
 	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
 
@@ -667,22 +668,40 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	}
 	if (arg1 == &user_level) {
 		value = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
-		user_level = value;
 		if (automatic) {
 			/* by hand while automatic: the curve moves by the difference */
-			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
+			int32_t next_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
+
+			if (value == old && next_offset == auto_offset) {
+				return 0;
+			}
+			user_level = value;
+			auto_offset = next_offset;
+		} else {
+			if (value == old) {
+				return 0;
+			}
+			user_level = value;
 		}
 	} else if (arg1 == &automatic) {
 		value = value != 0;
-		if (value != automatic) {
-			auto_offset = 0;
+		if (value == old) {
+			return 0;
 		}
+		auto_offset = 0;
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
+		value = value > 2 ? 1 : value;
+		if (value == old) {
+			return 0;
+		}
+		power = value;
 	} else if (arg1 == &ambient_mlx) {
-		ambient_mlx = value;
 		ambient_source = "virtual";
+		if (value == old) {
+			return 0;
+		}
+		ambient_mlx = value;
 	}
 	bl_poke();
 	return 0;
@@ -762,13 +781,235 @@ hakios_backlight_init(void)
  * Tried also when the backend stopped for the run: a dark panel is worse than one more command the controller may not
  * send, and a send has its own limits of time.
  */
+static vm_offset_t colour_gcc, colour_dispcc;
+static uint32_t colour_gcc_cbcr_off, colour_dispcc_cbcr_off;
+static bool colour_gcc_cbcr_ours, colour_dispcc_cbcr_ours;
+
 void
 hakios_backlight_quiesce(void)
 {
-	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
-		return;
+	if (profile.backend == BL_DCS && profile.raw_restore != 0) {
+		if (dcs_send(profile.raw_restore)) {
+			say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
+		}
 	}
-	if (dcs_send(profile.raw_restore)) {
-		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
+	if (colour_dispcc_cbcr_ours && colour_dispcc != 0) {
+		wr(colour_dispcc + colour_dispcc_cbcr_off, rd(colour_dispcc + colour_dispcc_cbcr_off) & ~CBCR_ENABLE);
+		colour_dispcc_cbcr_ours = false;
 	}
+	if (colour_gcc_cbcr_ours && colour_gcc != 0) {
+		wr(colour_gcc + colour_gcc_cbcr_off, rd(colour_gcc + colour_gcc_cbcr_off) & ~CBCR_ENABLE);
+		colour_gcc_cbcr_ours = false;
+	}
+}
+
+/*
+ * ---- Night Shift and True Tone (DPU 13 DSPP 0/1 PCC) --------------------------------------------
+ * Ported from melvincarroz/ios-hyper (drivers/board/backlight.c), generalized for SM8850 DPU 13
+ * boards via hakios_board()->display (ctl0, dpu_version >= 13).
+ *
+ * iOS gives the display a colour matrix (MiniIOMobileFramebuffer.cpp, IOMobileFramebufferSetMatrix).
+ * The display multiplies every pixel by it on its way to the panel, after the two mixers: the PCC
+ * of DSPP 0 and 1 (SM8850 phone.dts: qcom,sde-ctl-off = <0x20000>, qcom,sde-dspp-off = <0x106000
+ * 0x10e000>, qcom,sde-dspp-pcc = <0x1700 0x60000>; Linux dpu_13_0_kaanapali.h, dpu_hw_dspp.c,
+ * dpu_hw_ctl.c), so it costs the processors and the GPU nothing, and screenshots do not have it.
+ * The arithmetic is board/colour_core.h's. Nothing is written until iOS asks for a non-neutral
+ * colour matrix.
+ *
+ * Boot-arg display_colour=0: disable hardware PCC (Night Shift / True Tone matrices ignored).
+ */
+#define DD_CTL0_OFF             0x20000u        /* ctl0 offset from mdss_mdp@0x09800000 */
+#define DD_DSPP0_OFF            0x106000u       /* DSPP 0 offset from mdss_mdp@0x09800000 */
+#define DD_DSPP1_OFF            0x10e000u       /* DSPP 1 offset from mdss_mdp@0x09800000 */
+#define DD_PCC                  0x1700u         /* in each DSPP: +0x00 = 0 off / 1 on */
+/*
+ * Column by column: what red gives to red, green and blue, then green, then blue (Qualcomm SDE:
+ * +0x10, +0x1c and +0x28 for the input channel, 4 bytes per output channel).
+ */
+#define DD_PCC_FROM_TO(in, out) (0x10u + 12u * (in) + 4u * (out))
+#define DD_CTL_FLUSH            0x18u
+#define DD_CTL_DSPP_FLUSH(n)    (0x13cu + 4u * (n))
+#define DD_DSPP_PCC             (1u << 4)
+#define DD_FLUSH_DSPP           (1u << 29)      /* CTL_FLUSH: DSPP sub-block flush pending */
+#define DD_FLUSH_CTL            (1u << 17)      /* CTL_FLUSH: active CTL trigger */
+
+static LCK_MTX_DECLARE(colour_lock, &bl_lock_group);
+static LCK_SPIN_DECLARE(ctl_flush_lock, &bl_lock_group);
+
+void
+hakios_display_ctl_flush_or(volatile uint32_t *ctl_flush_reg, uint32_t bits)
+{
+	bool lock = ml_get_interrupts_enabled();
+
+	if (lock) {
+		lck_spin_lock(&ctl_flush_lock);
+	}
+	wr((vm_offset_t)ctl_flush_reg, rd((vm_offset_t)ctl_flush_reg) | bits);
+	if (lock) {
+		lck_spin_unlock(&ctl_flush_lock);
+	}
+}
+
+/*
+ * Check display block power and AHB clock before touching DPU 13 DSPP/CTL registers.
+ * Works even when backlight=0 (dcs_start() did not run) by lazily mapping GCC/DISPCC from board->clocks.
+ */
+static bool
+colour_clocks_reachable(const struct hakios_board *board)
+{
+	static vm_offset_t c_gcc, c_dispcc;
+	vm_offset_t g = gcc != 0 ? gcc : c_gcc;
+	vm_offset_t d = dispcc != 0 ? dispcc : c_dispcc;
+	uint32_t gcc_cbcr = board->clocks.gcc_disp_ahb_cbcr;
+	uint32_t gdscr = board->clocks.dispcc_mdss_gdscr;
+	uint32_t ahb_cbcr = board->clocks.dispcc_mdss_ahb_cbcr;
+	uint32_t found, clock;
+	bool enabled_gcc = false, enabled_dispcc = false;
+
+	if (board->clocks.gcc == 0 || board->clocks.dispcc == 0 || gcc_cbcr == 0 || gdscr == 0 || ahb_cbcr == 0) {
+		return false;
+	}
+	if (g == 0) {
+		c_gcc = ml_io_map(board->clocks.gcc, 0x80000);
+		g = c_gcc;
+	}
+	if (d == 0) {
+		c_dispcc = ml_io_map(board->clocks.dispcc, 0x20000);
+		d = c_dispcc;
+	}
+	if (g == 0 || d == 0) {
+		return false;
+	}
+	found = rd(g + gcc_cbcr);
+	if (!(found & CBCR_ENABLE)) {
+		wr(g + gcc_cbcr, found | CBCR_ENABLE);
+		delay(10000);
+		if (!(rd(g + gcc_cbcr) & CBCR_ENABLE)) {
+			wr(g + gcc_cbcr, found);
+			return false;
+		}
+		enabled_gcc = true;
+	}
+	if (!(rd(d + gdscr) & GDSC_POWER_ON)) {
+		if (enabled_gcc) {
+			wr(g + gcc_cbcr, found);
+		}
+		return false;
+	}
+	clock = rd(d + ahb_cbcr);
+	if (clock & CBCR_OFF) {
+		wr(d + ahb_cbcr, clock | CBCR_ENABLE);
+		delay(10000);
+		if (rd(d + ahb_cbcr) & CBCR_OFF) {
+			wr(d + ahb_cbcr, clock);
+			if (enabled_gcc) {
+				wr(g + gcc_cbcr, found);
+			}
+			return false;
+		}
+		enabled_dispcc = true;
+	}
+	if (enabled_gcc) {
+		colour_gcc = g;
+		colour_gcc_cbcr_off = gcc_cbcr;
+		colour_gcc_cbcr_ours = true;
+	}
+	if (enabled_dispcc) {
+		colour_dispcc = d;
+		colour_dispcc_cbcr_off = ahb_cbcr;
+		colour_dispcc_cbcr_ours = true;
+	}
+	return true;
+}
+
+bool hakios_display_colour(const int64_t matrix[9]);
+bool
+hakios_display_colour(const int64_t matrix[9])
+{
+	static uint32_t on = ~0u;
+	static bool shown, stuck;
+	static uint32_t set[9], asked, changed;
+	static uint64_t last;
+	static vm_offset_t ctl0, dspp[2];
+	const struct hakios_board *board = hakios_board();
+	uint32_t pcc[9];
+	bool neutral;
+
+	lck_mtx_lock(&colour_lock);
+	if (on == ~0u) {
+		on = 1;
+		(void)PE_parse_boot_argn("display_colour", &on, sizeof(on));
+		if (board == NULL || board->display.dpu_version < 13 || board->display.ctl0 < DD_CTL0_OFF) {
+			on = 0;
+		}
+	}
+	asked++;
+	if (!colour_matrix(matrix, pcc, &neutral)) {
+		if (asked <= 8) {
+			say("colour: not a matrix for this display:");
+			for (unsigned i = 0; i < 9; i++) {
+				say(" %llx", (unsigned long long)matrix[i]);
+			}
+			say("\n");
+		}
+		goto no;
+	}
+	if (!on || stuck || (neutral && !shown)) {
+		goto no;
+	}
+	if (neutral == !shown && (neutral || memcmp(pcc, set, sizeof(set)) == 0)) {
+		lck_mtx_unlock(&colour_lock);
+		return true;
+	}
+	if (!colour_clocks_reachable(board)) {
+		goto no;
+	}
+	if (ctl0 == 0) {
+		uint32_t mdp_base = board->display.ctl0 - DD_CTL0_OFF;
+
+		ctl0 = ml_io_map(board->display.ctl0, 0x1000);
+		dspp[0] = ml_io_map(mdp_base + DD_DSPP0_OFF, 0x2000);
+		dspp[1] = ml_io_map(mdp_base + DD_DSPP1_OFF, 0x2000);
+		if (ctl0 == 0 || dspp[0] == 0 || dspp[1] == 0) {
+			ctl0 = 0;
+			goto no;
+		}
+	}
+	/* (the one before never taken, a tenth of a second and more after it: no more of them this run, the pictures go first) */
+	if (changed != 0 && (rd(ctl0 + DD_CTL_FLUSH) & DD_FLUSH_DSPP) != 0 && now_us() - last > 100000) {
+		stuck = true;
+		say("colour: the display did not take change %u (flush %#x): left alone from here on\n", changed,
+		    rd(ctl0 + DD_CTL_FLUSH));
+		goto no;
+	}
+	if (changed == 0) {
+		say("colour: the mixers' colour blocks as they were: %#x and %#x (0: off), first numbers %#x and %#x\n",
+		    rd(dspp[0] + DD_PCC), rd(dspp[1] + DD_PCC), rd(dspp[0] + DD_PCC + 0x10), rd(dspp[1] + DD_PCC + 0x10));
+	}
+	for (unsigned half = 0; half < 2; half++) {
+		vm_offset_t block = dspp[half] + DD_PCC;
+
+		for (unsigned i = 0; i < 9 && !neutral; i++) {
+			wr(block + DD_PCC_FROM_TO(i % 3, i / 3), pcc[i]);
+		}
+		wr(block, neutral ? 0u : 1u);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	/* taken at the start of the next frame the display sends the panel; preserve any pending pipe flush bits */
+	wr(ctl0 + DD_CTL_DSPP_FLUSH(0), DD_DSPP_PCC);
+	wr(ctl0 + DD_CTL_DSPP_FLUSH(1), DD_DSPP_PCC);
+	hakios_display_ctl_flush_or((volatile uint32_t *)(ctl0 + DD_CTL_FLUSH), DD_FLUSH_DSPP | DD_FLUSH_CTL);
+	last = now_us();
+	shown = !neutral;
+	memcpy(set, pcc, sizeof(set));
+	changed++;
+	if (changed <= 4 || (changed & 63) == 0 || neutral) {
+		say("colour: change %u (asked %u times): %s; of 32768: red %u %u %u, green %u %u %u, blue %u %u %u\n", changed, asked,
+		    neutral ? "off" : "on", pcc[0], pcc[1], pcc[2], pcc[3], pcc[4], pcc[5], pcc[6], pcc[7], pcc[8]);
+	}
+	lck_mtx_unlock(&colour_lock);
+	return true;
+no:
+	lck_mtx_unlock(&colour_lock);
+	return false;
 }

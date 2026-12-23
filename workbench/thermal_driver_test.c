@@ -375,11 +375,15 @@ scmi_heat_and_cool(void)
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	CHECK(get("most") == 9, "the second domain from its top 12 to 3: %u", get("most"));
+	WAIT_FOR(strstr(tl_lines, "limit L10,L12 asked L10,L12") != NULL, 1000);
+	CHECK(strstr(tl_lines, "limit L10,L12 asked L10,L12") != NULL, "SCMI tl: h prints actual row caps: %.200s", tl_lines);
 	usleep(300000);
 	CHECK(get("step") == 0 && scmi_asked == 0 && writes == 0, "cool: nothing asked");
 	scmi_phone(720);
 	WAIT_FOR(get("step") == 5 && scmi_level[0] == 2 && scmi_level[1] == 3, 4000);
 	CHECK(scmi_level[0] == 2 && scmi_level[1] == 3, "hot: each at the level it was found at: %u %u", scmi_level[0], scmi_level[1]);
+	WAIT_FOR(strstr(tl_lines, "limit L2,L3") != NULL, 1000);
+	CHECK(strstr(tl_lines, "limit L2,L3") != NULL, "SCMI tl: h prints throttled caps L2,L3: %.200s", tl_lines);
 	scmi_phone(550);
 	WAIT_FOR(get("step") == 0 && scmi_level[0] == 10 && scmi_level[1] == 12, 4000);
 	CHECK(scmi_level[0] == 10 && scmi_level[1] == 12, "cool again: at their tops: %u %u", scmi_level[0], scmi_level[1]);
@@ -823,6 +827,28 @@ scmi_boot_at_top_still_throttles(void)
 	CHECK(cap < 1000, "backlight dims when hot even if all domains booted at ceiling: %u", cap);
 }
 
+/* guard > 0 telemetry in tell_look() must use scmi_min (matching scmi_perf.c:hakios_scmi_perf_gov_set),
+ * NOT boot-level floor_row, so tl: h limit matches the real SCMI guard cap */
+static void
+scmi_guard_telemetry_matches_min(void)
+{
+	phone(500);
+	board = "phone-scmi";
+	scmi_domains = 2;
+	scmi_min[0] = 0; scmi_found[0] = 11; scmi_top[0] = 27; scmi_can_scale[0] = true; scmi_level[0] = 18;
+	scmi_min[1] = 0; scmi_found[1] = 8;  scmi_top[1] = 32; scmi_can_scale[1] = true; scmi_level[1] = 22;
+	fake_scmi_gov_mask = 0x3u;
+	boot_args = "thermal=2 th_period_ms=100 low_power_steps=3";
+	hakios_thermal_init();
+	/* Low Power Mode forces guard = 3:
+	 *   domain 0: 27 - (27 - 0) * 3 / 9 = 18 (L18, not found-based 27 - 16*3/9 = L22)
+	 *   domain 1: 32 - (32 - 0) * 3 / 9 = 22 (L22, not found-based 32 - 24*3/9 = L24) */
+	low_power = 1;
+	WAIT_FOR(strstr(tl_lines, "limit L18,L22") != NULL, 2000);
+	CHECK(strstr(tl_lines, "limit L18,L22") != NULL,
+	    "guard=3 tl: h prints scmi_min-based cap L18,L22: %.300s", tl_lines);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -836,6 +862,7 @@ main(int argc, char **argv)
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "scmi_defers_to_governor", scmi_defers_to_governor },
 		{ "scmi_boot_at_top_still_throttles", scmi_boot_at_top_still_throttles },
+		{ "scmi_guard_telemetry_matches_min", scmi_guard_telemetry_matches_min },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
 	};

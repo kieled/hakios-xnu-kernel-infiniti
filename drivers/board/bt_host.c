@@ -15,6 +15,8 @@
  *
  * After HakiOS's MediaTek port (hakios-mt6768: redwood_btsk.c, redwood_mtkbt_skel.c) and the OnePlus Nord 2 port of
  * iOS built on it (frxncyyy/ios-denniz, piece 0721), both Apple Public Source License 2.0, as is this file.
+ * Split TX/RX worker threads (BT_Q_SPLIT_IO) adapted from hxfuxyy/iPadOS-nabu; 0x0c6d sanitization from
+ * crrc123321/hakios-xnu-kernel-venus; BT_Q_ADV_ADDR chain synthesis from melvincarroz/ios-hyper.
  *
  * bt_quirks=BITS: what is answered or changed (board/bt_hci.h, default BT_Q_DEFAULT).
  *
@@ -25,6 +27,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
@@ -43,7 +46,10 @@
 #include <sys/board/bt.h>
 #include <skywalk/os_skywalk_private.h>
 
+#include "board.h"
 #include "bt_hci.h"
+
+extern kern_return_t thread_terminate(thread_t thread);
 #include "bt_queue.h"
 #include "log.h"
 
@@ -116,6 +122,14 @@ trace_packet(char way, const uint8_t *p, unsigned n)
 
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
 static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
+static LCK_MTX_DECLARE(bt_io_lock, &bt_host_lck_grp);
+static LCK_MTX_DECLARE(bt_send_lock, &bt_host_lck_grp);
+static bool split_io;           /* true when BT_Q_SPLIT_IO runs TX on its own worker thread */
+static bool tx_stop;            /* true when TX worker must stop before controller teardown */
+static bool host_stopping;      /* true when both TX and RX workers must stop (quiesce) */
+static bool tx_worker_active;   /* true while split TX worker thread is alive */
+static bool rx_worker_active;   /* true while carry() RX worker thread is alive */
+static int worker_stop_event;
 
 /* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
  * bluetoothd not in the channel yet (a ring): board/bt_queue.h, under bt_host_lock */
@@ -123,6 +137,39 @@ static uint8_t tx_bytes[16384], rx_bytes[32768];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
+
+static void
+tx_wake(void)
+{
+	if (__atomic_load_n(&split_io, __ATOMIC_ACQUIRE)) {
+		thread_wakeup((event_t)&tx_line);
+	} else {
+		const struct board_bt_controller *ctrl = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+
+		if (ctrl != NULL && ctrl->kick != NULL) {
+			ctrl->kick();
+		}
+	}
+}
+
+static int
+controller_send_serialized(const uint8_t *h4, unsigned length)
+{
+	const struct board_bt_controller *ctrl;
+	int (*send_fn)(const uint8_t *, unsigned);
+	int err;
+
+	lck_mtx_lock(&bt_send_lock);
+	ctrl = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+	if (__atomic_load_n(&tx_stop, __ATOMIC_ACQUIRE) || ctrl == NULL || ctrl->send == NULL) {
+		lck_mtx_unlock(&bt_send_lock);
+		return EIO;
+	}
+	send_fn = ctrl->send;
+	err = send_fn(h4, length);
+	lck_mtx_unlock(&bt_send_lock);
+	return err;
+}
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
 
@@ -269,8 +316,8 @@ pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 		kern_channel_advance_slot(ring, last);
 	}
 	(void)kern_channel_reclaim(ring);
-	if (last != NULL && controller != NULL && controller->kick != NULL) {
-		controller->kick();     /* (the thread, waiting for the controller, takes what came) */
+	if (last != NULL) {
+		tx_wake();      /* (the TX worker or RX wait takes what came) */
 	}
 	return 0;
 }
@@ -520,8 +567,8 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 	}
 	lck_mtx_unlock(&bt_host_lock);
 	mbuf_freem(m);
-	if (error == 0 && controller != NULL && controller->kick != NULL) {
-		controller->kick();
+	if (error == 0) {
+		tx_wake();
 	}
 	return error;
 }
@@ -703,9 +750,250 @@ static uint32_t translations;
 
 /* advertising sets' addresses given late (bt_adv_*), and the answer kept back meanwhile */
 static struct bt_adv adv;
-static uint8_t adv_command[16], adv_held[64];
+static uint8_t adv_command[4 + 255], adv_held[64];
 static unsigned adv_held_length;
+static uint64_t adv_chain_since;
 static struct bt_scan_merge scan_merge;
+
+/*
+ * Drain host TX packets from tx_line and send to controller (or answer locally).
+ * Lock discipline: bt_host_lock, bt_io_lock, and bt_send_lock are NEVER nested.
+ * When blocking=true (BT_Q_SPLIT_IO worker), sleeps on &tx_line when idle or waiting for a synthetic adv chain.
+ */
+static void
+carry_tx(bool blocking)
+{
+	for (;;) {
+		unsigned have;
+		uint8_t first;
+		int n, length;
+		uint8_t send_buf[300];
+		unsigned send_len = 0;
+		bool send_raw = false;
+		unsigned trans_slot = 0;
+		bool trans_update_scan = false;
+		bool send_local_answer = false;
+		unsigned local_answer_len = 0;
+
+		if (__atomic_load_n(&tx_stop, __ATOMIC_ACQUIRE)) {
+			return;
+		}
+
+		/* If a synthesized BT_Q_ADV_ADDR chain is in flight, wait up to 1 s before pulling next TX packet */
+		lck_mtx_lock(&bt_io_lock);
+		if (adv.chain_n > 0) {
+			uint64_t elapsed_ns = 0;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - adv_chain_since, &elapsed_ns);
+			if (elapsed_ns >= NSEC_PER_SEC) {
+				say("bt: adv chain timed out after 1 s; resetting\n");
+				adv.chain_n = 0;
+				adv.chain_i = 0;
+				adv.host_len = 0;
+			} else {
+				lck_mtx_unlock(&bt_io_lock);
+				if (!blocking) {
+					return;
+				}
+				{
+					uint64_t dl;
+
+					clock_interval_to_deadline(50, NSEC_PER_MSEC, &dl);
+					lck_mtx_lock(&bt_host_lock);
+					if (__atomic_load_n(&tx_stop, __ATOMIC_ACQUIRE)) {
+						lck_mtx_unlock(&bt_host_lock);
+						return;
+					}
+					(void)lck_mtx_sleep_deadline(&bt_host_lock, LCK_SLEEP_DEFAULT, (event_t)&tx_line,
+					    THREAD_UNINT, dl);
+					lck_mtx_unlock(&bt_host_lock);
+				}
+				continue;
+			}
+		}
+		lck_mtx_unlock(&bt_io_lock);
+
+		lck_mtx_lock(&bt_host_lock);
+		if (__atomic_load_n(&tx_stop, __ATOMIC_ACQUIRE)) {
+			lck_mtx_unlock(&bt_host_lock);
+			return;
+		}
+		have = tx_line.count;
+		first = tx_bytes[0];
+		n = bt_line_take(&tx_line, to_controller, sizeof(to_controller), &tx_dropped);
+		if (n != 0 && tx_waiting && tx_ring != NULL) {
+			tx_waiting = false;             /* room again: bluetoothd is told, and its next sync takes what waits */
+			(void)kern_channel_notify(tx_ring, 0);
+		}
+		if (n == 0 && blocking) {
+			if (__atomic_load_n(&tx_stop, __ATOMIC_ACQUIRE)) {
+				lck_mtx_unlock(&bt_host_lock);
+				return;
+			}
+			(void)lck_mtx_sleep(&bt_host_lock, LCK_SLEEP_DEFAULT, (event_t)&tx_line, THREAD_UNINT);
+			lck_mtx_unlock(&bt_host_lock);
+			continue;
+		}
+		lck_mtx_unlock(&bt_host_lock);
+		if (n < 0) {
+			say("bt: %u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
+		}
+		if (n <= 0) {
+			if (!blocking) {
+				return;
+			}
+			continue;
+		}
+
+		/* Sanitize BT 5.2+ Write_LE_Host_Support (0x0c6d) Simultaneous_LE_Host before logging/sending */
+		(void)bt_sanitize_host_cmd(to_controller, (unsigned)n);
+
+		lck_mtx_lock(&bt_io_lock);
+		trace_packet('>', to_controller, (unsigned)n);
+		{
+			uint16_t raw_op = bt_opcode(to_controller, (unsigned)n);
+			if (raw_op == 0x0c03 || raw_op == 0x2041 || raw_op == 0x2042) {
+				bt_scan_merge_reset(&scan_merge);
+				for (unsigned i = 0; i < PENDING; i++) {
+					pending[i].has_scan_state = false;
+				}
+			}
+		}
+		{
+			uint16_t asked = 0;
+			unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
+
+			if (t > 0) {
+				struct bt_scan_merge next_scan = scan_merge;
+				bool update_scan = false;
+
+				if (asked == 0xfe37) {
+					t = bt_scan_merge_apply(&scan_merge, to_controller, (unsigned)n,
+					    translated, t, sizeof(translated), &next_scan);
+					if (t == 0) {
+						length = (int)bt_command_complete(answer, sizeof(answer), asked, 0, -1);
+						if (length > 0) {
+							answered_here++;
+							trace_packet('=', answer, (unsigned)length);
+							send_local_answer = true;
+							local_answer_len = (unsigned)length;
+						}
+						lck_mtx_unlock(&bt_io_lock);
+						if (send_local_answer) {
+							deliver(answer, local_answer_len);
+						}
+						continue;
+					}
+					update_scan = true;
+				} else if (asked == 0xfe29) {
+					bt_scan_merge_reset(&scan_merge);
+					for (unsigned i = 0; i < PENDING; i++) {
+						pending[i].has_scan_state = false;
+					}
+				}
+				unsigned slot = 0;
+
+				while (slot < PENDING && pending[slot].sent != 0) {
+					slot++;
+				}
+				if (slot == PENDING) {
+					slot = translations % PENDING;  /* (an answer never came: the oldest given up) */
+					if (pending[slot].has_scan_state) {
+						bt_scan_merge_reset(&scan_merge);
+					}
+				}
+				pending[slot].sent = (uint16_t)(translated[1] | translated[2] << 8);
+				pending[slot].asked = asked;
+				pending[slot].has_scan_state = update_scan;
+				if (update_scan) {
+					pending[slot].scan_state = next_scan;
+				}
+				if (translations++ < 4) {
+					say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
+				}
+				trace_packet('~', translated, t);
+				memcpy(send_buf, translated, t);
+				send_len = t;
+				trans_slot = slot;
+				trans_update_scan = update_scan;
+				lck_mtx_unlock(&bt_io_lock);
+
+				if (controller_send_serialized(send_buf, send_len) == 0) {
+					lck_mtx_lock(&bt_io_lock);
+					sent++;
+					lck_mtx_unlock(&bt_io_lock);
+				} else {
+					lck_mtx_lock(&bt_io_lock);
+					pending[trans_slot].sent = 0;
+					pending[trans_slot].has_scan_state = false;
+					if (trans_update_scan) {
+						bt_scan_merge_reset(&scan_merge);
+					}
+					lck_mtx_unlock(&bt_io_lock);
+				}
+				continue;
+			}
+		}
+		if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
+			answered_here++;
+			trace_packet('=', answer, (unsigned)length);
+			lck_mtx_unlock(&bt_io_lock);
+			deliver(answer, (unsigned)length);
+			continue;
+		}
+		/* BT_Q_ADV_ADDR: synthesize 0x2036 (+ kept 0x2035) before 0x2037/0x2039 when set wasn't created yet */
+		if ((quirks & BT_Q_ADV_ADDR) && bt_adv_addr_before(&adv, to_controller, (unsigned)n)) {
+			adv_chain_since = mach_absolute_time();
+			send_len = adv.chain_len[0];
+			memcpy(send_buf, adv.chain[0], send_len);
+			if (adv.synthesized <= 8) {
+				say("bt: advertising set %u synthesized (0x2036%s) before 0x%04x\n",
+				    adv.chain[0][4], adv.chain_n > 1 ? "+0x2035" : "", bt_opcode(to_controller, (unsigned)n));
+			}
+			trace_packet('~', send_buf, send_len);
+			lck_mtx_unlock(&bt_io_lock);
+			if (controller_send_serialized(send_buf, send_len) == 0) {
+				lck_mtx_lock(&bt_io_lock);
+				sent++;
+				lck_mtx_unlock(&bt_io_lock);
+			} else {
+				lck_mtx_lock(&bt_io_lock);
+				adv.chain_n = 0;
+				adv.chain_i = 0;
+				adv.host_len = 0;
+				lck_mtx_unlock(&bt_io_lock);
+				lck_mtx_lock(&bt_host_lock);
+				tx_dropped += (unsigned)n;
+				lck_mtx_unlock(&bt_host_lock);
+			}
+			continue;
+		}
+		send_raw = true;
+		lck_mtx_unlock(&bt_io_lock);
+
+		if (send_raw && controller_send_serialized(to_controller, (unsigned)n) == 0) {
+			lck_mtx_lock(&bt_io_lock);
+			sent++;
+			if (quirks & (BT_Q_ADV_ADDRESS | BT_Q_ADV_ADDR)) {
+				bt_adv_sent(&adv, to_controller, (unsigned)n);
+			}
+			lck_mtx_unlock(&bt_io_lock);
+		} else if (send_raw) {
+			lck_mtx_lock(&bt_host_lock);
+			tx_dropped += (unsigned)n;
+			lck_mtx_unlock(&bt_host_lock);
+		}
+	}
+}
+
+static void
+tx_worker(__unused void *parameter, __unused wait_result_t result)
+{
+	carry_tx(true);
+	__atomic_store_n(&tx_worker_active, false, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&worker_stop_event);
+	thread_terminate(current_thread());
+}
 
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
@@ -714,132 +1002,58 @@ carry(__unused void *parameter, __unused wait_result_t result)
 	uint32_t said_sent = 0, said_received = 0;
 
 	for (;;) {
+		const struct board_bt_controller *ctrl;
 		int length;
 		uint64_t now = mach_absolute_time(), ns;
 
+		if (__atomic_load_n(&host_stopping, __ATOMIC_ACQUIRE)) {
+			break;
+		}
 		/* what has gone each way, now and then while it moves (every 10 s at most) */
 		absolutetime_to_nanoseconds(now - said_at, &ns);
-		if (ns >= 10 * NSEC_PER_SEC && (sent != said_sent || received != said_received)) {
-			say("bt: %u packets to the controller, %u from it, %u answered here; dropped %u bytes to it, %u packets from it; "
-			    "channel %s\n", sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? "open" : "closed");
-			said_at = now;
-			said_sent = sent;
-			said_received = received;
+		if (ns >= 10 * NSEC_PER_SEC) {
+			uint32_t cur_sent, cur_received, cur_answered;
+
+			lck_mtx_lock(&bt_io_lock);
+			cur_sent = sent;
+			cur_received = received;
+			cur_answered = answered_here;
+			lck_mtx_unlock(&bt_io_lock);
+			if (cur_sent != said_sent || cur_received != said_received) {
+				say("bt: %u packets to the controller, %u from it, %u answered here; dropped %u bytes to it, %u packets from it; "
+				    "channel %s\n", cur_sent, cur_received, cur_answered, tx_dropped, rx_dropped,
+				    channel_open ? "open" : "closed");
+				said_at = now;
+				said_sent = cur_sent;
+				said_received = cur_received;
+			}
 		}
 
-		/* what bluetoothd wrote: whole packets, to the controller or answered here */
-		for (;;) {
-			unsigned have;
-			uint8_t first;
-			int n;
-
-			lck_mtx_lock(&bt_host_lock);
-			have = tx_line.count;
-			first = tx_bytes[0];
-			n = bt_line_take(&tx_line, to_controller, sizeof(to_controller), &tx_dropped);
-			if (n != 0 && tx_waiting && tx_ring != NULL) {
-				tx_waiting = false;             /* room again: bluetoothd is told, and its next sync takes what waits */
-				(void)kern_channel_notify(tx_ring, 0);
-			}
-			lck_mtx_unlock(&bt_host_lock);
-			if (n < 0) {
-				say("bt: %u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
-			}
-			if (n <= 0) {
-				break;
-			}
-			trace_packet('>', to_controller, (unsigned)n);
-			{
-				uint16_t raw_op = bt_opcode(to_controller, (unsigned)n);
-				if (raw_op == 0x0c03 || raw_op == 0x2041 || raw_op == 0x2042) {
-					bt_scan_merge_reset(&scan_merge);
-					for (unsigned i = 0; i < PENDING; i++) {
-						pending[i].has_scan_state = false;
-					}
-				}
-			}
-			{
-				uint16_t asked = 0;
-				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
-
-				if (t > 0) {
-					struct bt_scan_merge next_scan = scan_merge;
-					bool update_scan = false;
-
-					if (asked == 0xfe37) {
-						t = bt_scan_merge_apply(&scan_merge, to_controller, (unsigned)n,
-						    translated, t, sizeof(translated), &next_scan);
-						if (t == 0) {
-							length = (int)bt_command_complete(answer, sizeof(answer), asked, 0, -1);
-							if (length > 0) {
-								answered_here++;
-								trace_packet('=', answer, (unsigned)length);
-								deliver(answer, (unsigned)length);
-							}
-							continue;
-						}
-						update_scan = true;
-					} else if (asked == 0xfe29) {
-						bt_scan_merge_reset(&scan_merge);
-						for (unsigned i = 0; i < PENDING; i++) {
-							pending[i].has_scan_state = false;
-						}
-					}
-					unsigned slot = 0;
-
-					while (slot < PENDING && pending[slot].sent != 0) {
-						slot++;
-					}
-					if (slot == PENDING) {
-						slot = translations % PENDING;  /* (an answer never came: the oldest given up) */
-						if (pending[slot].has_scan_state) {
-							bt_scan_merge_reset(&scan_merge);
-						}
-					}
-					pending[slot].sent = (uint16_t)(translated[1] | translated[2] << 8);
-					pending[slot].asked = asked;
-					pending[slot].has_scan_state = update_scan;
-					if (update_scan) {
-						pending[slot].scan_state = next_scan;
-					}
-					if (translations++ < 4) {
-						say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
-					}
-					trace_packet('~', translated, t);
-					if (controller->send(translated, t) == 0) {
-						sent++;
-					} else {
-						pending[slot].sent = 0;
-						pending[slot].has_scan_state = false;
-						if (update_scan) {
-							bt_scan_merge_reset(&scan_merge);
-						}
-					}
-					continue;
-				}
-			}
-			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
-				answered_here++;
-				trace_packet('=', answer, (unsigned)length);
-				deliver(answer, (unsigned)length);
-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
-				sent++;
-				if (quirks & BT_Q_ADV_ADDRESS) {
-					bt_adv_sent(&adv, to_controller, (unsigned)n);
-				}
-			} else {
-				lck_mtx_lock(&bt_host_lock);
-				tx_dropped += (unsigned)n;
-				lck_mtx_unlock(&bt_host_lock);
-			}
+		/* Single-threaded fallback when BT_Q_SPLIT_IO is disabled */
+		if (!__atomic_load_n(&split_io, __ATOMIC_ACQUIRE)) {
+			carry_tx(false);
 		}
-		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting: an LE scan
-		 * in a busy place has the controller send reports back to back, and a command to stop it would wait behind them.
-		 * The first is waited for up to a second -- the UART's interrupt, or bluetoothd's write (kick), ends the wait --
-		 * the rest not at all; 5 ms each with a controller that cannot be kicked (its receive is a poll) */
-		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller),
-		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
+
+		ctrl = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+		if (ctrl == NULL || __atomic_load_n(&host_stopping, __ATOMIC_ACQUIRE)) {
+			break;
+		}
+
+		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting when
+		 * single-threaded. With BT_Q_SPLIT_IO enabled, TX runs independently so RX drains continuously without
+		 * stalling behind A2DP ACL streaming. */
+		for (unsigned k = 0; k < 8 && !__atomic_load_n(&host_stopping, __ATOMIC_ACQUIRE) &&
+		    (length = ctrl->receive(from_controller, sizeof(from_controller),
+		    ctrl->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
 		    k++) {
+			int adv_action = BT_ADV_PASS;
+			unsigned adv_cmd_len = 0;
+			uint8_t local_adv_cmd[4 + 255];
+			uint8_t local_adv_held[64];
+			unsigned local_adv_held_len = 0;
+			bool wake_tx = false;
+
+			lck_mtx_lock(&bt_io_lock);
 			received++;
 			trace_packet('<', from_controller, (unsigned)length);
 			for (unsigned slot = 0; slot < PENDING; slot++) {
@@ -857,43 +1071,144 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					break;
 				}
 			}
-			if (quirks & BT_Q_ADV_ADDRESS) {
-				unsigned c = 0;
-				int what = bt_adv_answer(&adv, from_controller, (unsigned)length, adv_command, sizeof(adv_command), &c);
+			if (quirks & (BT_Q_ADV_ADDRESS | BT_Q_ADV_ADDR)) {
+				adv_action = bt_adv_answer(&adv, from_controller, (unsigned)length, adv_command, sizeof(adv_command),
+				    &adv_cmd_len);
 
-				if (what == BT_ADV_HOLD && (unsigned)length <= sizeof(adv_held)) {
+				if (adv_action == BT_ADV_CHAIN_NEXT && adv_cmd_len > 0 && adv_cmd_len <= sizeof(local_adv_cmd)) {
+					memcpy(local_adv_cmd, adv_command, adv_cmd_len);
+					trace_packet('~', local_adv_cmd, adv_cmd_len);
+					if (adv.chain_n == 0) {
+						wake_tx = true;
+					}
+					lck_mtx_unlock(&bt_io_lock);
+					if (controller_send_serialized(local_adv_cmd, adv_cmd_len) == 0) {
+						lck_mtx_lock(&bt_io_lock);
+						sent++;
+						lck_mtx_unlock(&bt_io_lock);
+					} else {
+						lck_mtx_lock(&bt_io_lock);
+						adv.chain_n = 0;
+						adv.chain_i = 0;
+						adv.host_len = 0;
+						lck_mtx_unlock(&bt_io_lock);
+						wake_tx = true;
+					}
+					if (wake_tx && __atomic_load_n(&split_io, __ATOMIC_ACQUIRE)) {
+						thread_wakeup((event_t)&tx_line);
+					}
+					continue;
+				} else if (adv_action == BT_ADV_HOLD && (unsigned)length <= sizeof(adv_held) &&
+				    adv_cmd_len <= sizeof(local_adv_cmd)) {
 					memcpy(adv_held, from_controller, (unsigned)length);
 					adv_held_length = (unsigned)length;
+					memcpy(local_adv_cmd, adv_command, adv_cmd_len);
 					if (adv.given <= 8) {
 						say("bt: advertising set %u made: given the random address bluetoothd asked for before\n",
 						    adv_command[4]);
 					}
-					trace_packet('~', adv_command, c);
-					if (controller->send(adv_command, c) == 0) {
+					trace_packet('~', local_adv_cmd, adv_cmd_len);
+					lck_mtx_unlock(&bt_io_lock);
+					if (controller_send_serialized(local_adv_cmd, adv_cmd_len) == 0) {
+						lck_mtx_lock(&bt_io_lock);
 						sent++;
+						lck_mtx_unlock(&bt_io_lock);
 						continue;
 					}
+					lck_mtx_lock(&bt_io_lock);
 					adv.giving = false;     /* (not sent: bluetoothd has its answer now) */
 					adv_held_length = 0;
-				} else if (what == BT_ADV_HOLD) {
+				} else if (adv_action == BT_ADV_HOLD) {
 					adv.giving = false;
-				} else if (what == BT_ADV_RELEASE) {
+				} else if (adv_action == BT_ADV_RELEASE) {
 					if (from_controller[6] != 0) {
 						say("bt: advertising set %u refused its address: status %#x\n", adv_command[4],
 						    from_controller[6]);
 					}
 					if (adv_held_length != 0) {
-						deliver(adv_held, adv_held_length);
+						memcpy(local_adv_held, adv_held, adv_held_length);
+						local_adv_held_len = adv_held_length;
 						adv_held_length = 0;
+					}
+					lck_mtx_unlock(&bt_io_lock);
+					if (local_adv_held_len != 0) {
+						deliver(local_adv_held, local_adv_held_len);
 					}
 					continue;
 				}
 			}
-			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
+			length = (int)bt_rewrite(from_controller, (unsigned)length, quirks);
+			lck_mtx_unlock(&bt_io_lock);
+			if (length > 0) {
 				deliver(from_controller, (unsigned)length);
 			}
 		}
 	}
+	__atomic_store_n(&rx_worker_active, false, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&worker_stop_event);
+	thread_terminate(current_thread());
+}
+
+static void
+bt_host_stop_workers(bool stop_rx)
+{
+	const struct board_bt_controller *ctrl = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+	bool tx_busy = false, rx_busy = false;
+
+	if (!ml_get_interrupts_enabled()) {
+		__atomic_store_n(&tx_stop, true, __ATOMIC_RELEASE);
+		if (stop_rx) {
+			__atomic_store_n(&host_stopping, true, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&controller, NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&split_io, false, __ATOMIC_RELEASE);
+		return;
+	}
+	lck_mtx_lock(&bt_host_lock);
+	__atomic_store_n(&tx_stop, true, __ATOMIC_RELEASE);
+	if (stop_rx) {
+		__atomic_store_n(&host_stopping, true, __ATOMIC_RELEASE);
+	}
+	thread_wakeup((event_t)&tx_line);
+	lck_mtx_unlock(&bt_host_lock);
+	if (stop_rx && ctrl != NULL && ctrl->kick != NULL) {
+		ctrl->kick();
+	}
+	for (unsigned i = 0; i < 2000; i++) {
+		tx_busy = __atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE);
+		rx_busy = stop_rx && __atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE);
+
+		if (!tx_busy && !rx_busy) {
+			break;
+		}
+		thread_wakeup((event_t)&tx_line);
+		if (rx_busy && ctrl != NULL && ctrl->kick != NULL) {
+			ctrl->kick();
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	tx_busy = __atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE);
+	rx_busy = stop_rx && __atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE);
+	if (tx_busy || rx_busy) {
+		say("bt: worker still active after 2000 ms at quiesce (tx=%d rx=%d); leaving controller intact\n",
+		    tx_busy ? 1 : 0, rx_busy ? 1 : 0);
+		return;
+	}
+	lck_mtx_lock(&bt_send_lock);
+	__atomic_store_n(&controller, NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&split_io, false, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&bt_send_lock);
+}
+
+void
+hakios_bt_host_quiesce(void)
+{
+	if (__atomic_load_n(&controller, __ATOMIC_ACQUIRE) == NULL &&
+	    !__atomic_load_n(&tx_worker_active, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&rx_worker_active, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	bt_host_stop_workers(true);
 }
 
 /*
@@ -908,7 +1223,7 @@ board_bt_start(const struct board_bt_controller *given)
 	thread_t thread;
 	int error;
 
-	if (controller != NULL) {
+	if (__atomic_load_n(&controller, __ATOMIC_ACQUIRE) != NULL) {
 		return EBUSY;
 	}
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
@@ -932,9 +1247,28 @@ board_bt_start(const struct board_bt_controller *given)
 		nodes_remove();
 		return error;
 	}
-	controller = given;
+	__atomic_store_n(&tx_stop, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&host_stopping, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&tx_worker_active, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&rx_worker_active, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&controller, given, __ATOMIC_RELEASE);
+	split_io = (quirks & BT_Q_SPLIT_IO) != 0;
+	if (split_io) {
+		thread_t tx_thread;
+
+		__atomic_store_n(&tx_worker_active, true, __ATOMIC_RELEASE);
+		if (kernel_thread_start(tx_worker, NULL, &tx_thread) == KERN_SUCCESS) {
+			thread_deallocate(tx_thread);
+		} else {
+			__atomic_store_n(&tx_worker_active, false, __ATOMIC_RELEASE);
+			say("bt: split TX worker thread failed; falling back to single-threaded I/O\n");
+			split_io = false;
+		}
+	}
+	__atomic_store_n(&rx_worker_active, true, __ATOMIC_RELEASE);
 	if (kernel_thread_start(carry, NULL, &thread) != KERN_SUCCESS) {
-		controller = NULL;
+		__atomic_store_n(&rx_worker_active, false, __ATOMIC_RELEASE);
+		bt_host_stop_workers(false);
 		board_bt_unpublish();
 		(void)ctl_deregister(control);
 		control = NULL;
@@ -944,6 +1278,6 @@ board_bt_start(const struct board_bt_controller *given)
 	}
 	thread_deallocate(thread);
 	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
-	    "(bt_quirks=%#x)\n", controller->name, quirks);
+	    "(bt_quirks=%#x, split_io=%d)\n", given->name, quirks, split_io ? 1 : 0);
 	return 0;
 }

@@ -20,10 +20,13 @@ uint32_t hakios_test_rd(vm_offset_t address) { return spmi_model_rd(address); }
 void hakios_test_wr(vm_offset_t address, uint32_t value) { spmi_model_wr(address, value); }
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 
-/* the one lock of the bus is the buttons' driver's (bsd/dev/board/buttons.c): here, that it is taken and given back */
+/* the per-bus locks of the arbiter are the buttons' driver's (bsd/dev/board/buttons.c): here, that each is taken and given back */
 static int bus_held;
-void hakios_spmi_lock(void) { bus_held++; }
-void hakios_spmi_unlock(void) { bus_held--; }
+static unsigned last_bus_locked;
+void hakios_spmi_lock_bus(unsigned bus) { last_bus_locked = bus; bus_held++; }
+void hakios_spmi_unlock_bus(unsigned bus) { (void)bus; bus_held--; }
+void hakios_spmi_lock(void) { hakios_spmi_lock_bus(0); }
+void hakios_spmi_unlock(void) { hakios_spmi_unlock_bus(0); }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -220,6 +223,7 @@ second_bus(void)
 	hakios_rtc_init();
 	CHECK(rtc_seconds(&seconds) == 0 && seconds <= 8, "read: %llu", (unsigned long long)seconds);
 	CHECK(logged("rtc: the PMY300's RTC (slave 1, registers 0x6100, channel 6"), "where the board says: %s", log_text);
+	CHECK(last_bus_locked == 1, "second bus took bus 1 lock (%u)", last_bus_locked);
 	CHECK(spmi.past_the_table == 0, "%u reads of the first bus's part of the tables", spmi.past_the_table);
 	no_write();
 }
@@ -322,6 +326,21 @@ dropped(void)
 	no_write();
 }
 
+/* transient drops (fewer than 3 in a row) are retried and succeed */
+static void
+dropped_retry(void)
+{
+	uint64_t seconds;
+
+	phone("phone-cmd");
+	spmi.drop_reads = 2;
+	hakios_rtc_init();
+	CHECK(rtc_seconds(&seconds) == 0 && seconds - 1234567890 <= 1, "hw.rtc_seconds recovered after dropped reads: %llu",
+	    (unsigned long long)seconds);
+	CHECK(last_bus_locked == 0, "bus 0 lock used (%u)", last_bus_locked);
+	no_write();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -330,7 +349,7 @@ main(int argc, char **argv)
 		{ "another_wiring", another_wiring }, { "second_bus", second_bus }, { "board_without_a_clock", board_without_a_clock },
 		{ "unknown_board", unknown_board }, { "off_when_told", off_when_told }, { "stopped", stopped },
 		{ "not_the_clock", not_the_clock }, { "nobody_there", nobody_there }, { "no_channel", no_channel },
-		{ "dropped", dropped },
+		{ "dropped", dropped }, { "dropped_retry", dropped_retry },
 	};
 
 	if (argc < 2) {

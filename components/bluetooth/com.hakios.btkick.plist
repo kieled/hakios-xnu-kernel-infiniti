@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Adapted from melvincarroz/ios-hyper (components/bluetooth/com.ioshyper.btkick.plist). -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.btkick</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/bluetool</string>
+		<string>kick</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+</dict>
+</plist>

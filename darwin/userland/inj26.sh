@@ -42,7 +42,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
 $DYN -fobjc-arc -c -o "$O/inject_shader_hud.o" "$RN/userland/inject_shader_hud.m"
-$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreGraphics -framework UIKit -framework QuartzCore -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" "$O/inject_shader_hud.o" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/heic_vt.c"
+$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreGraphics -framework UIKit -framework QuartzCore -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" "$O/inject_shader_hud.o" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/heic_vt.c" "$RN/../components/power/sb_lowpower.c" "$RN/../components/bluetooth/sb_bluetooth.c"
 # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
 # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c,
@@ -81,7 +81,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework Cor
 # ... and a tweak to check that path with (components/tweaks/tweak_test.c: Settings, hooked through ElleKit)
 $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/hakios-tweaktest.dylib -lobjc -o "$O/hakios-tweaktest.dylib" "$RN/../components/tweaks/tweak_test.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhakios-console.dylib" "$RN/userland/console_log.c"
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -framework ImageIO -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 # (WALLPAPER_PNG=FILE: that picture built into it, shown over the poster: inject_wallpaper.m's own_picture)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc \
 	${WALLPAPER_PNG:+-Wl,-sectcreate,__DATA,__hakios_wall,"$WALLPAPER_PNG"} -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
@@ -107,6 +107,8 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# 19.2 MHz CoreAudio / CoreHaptics / AVFAudio timebase fix (components/audio/inject_timebase.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-timebase.dylib -o "$O/libhakios-timebase.dylib" "$RN/../components/audio/inject_timebase.c"
 # Weather's saved state written in the order it is read (WeatherCore's AppConfiguration and five pieces of
 # Weather's forecasts), so it reads back at launch with the city's sky (24B119 only: darwin/userland/inject_weather.c
 # checks every word first and leaves another build alone)
@@ -121,6 +123,23 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# bluetoothd: "NO CONTROLLER" XPC deadlock stub (components/bluetooth/inject_bt.m; omits 115200 mono SBC hack)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-bt.dylib \
+	-framework CoreFoundation -framework Foundation -lobjc \
+	-o "$O/libhakios-bt.dylib" "$RN/../components/bluetooth/inject_bt.m"
+# CoreBluetooth synchronous XPC guard for bt=0 boots (components/bluetooth/inject_nobt.c; clean no-op on bt=2)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-nobt.dylib \
+	-framework CoreFoundation -framework IOKit -lobjc \
+	-o "$O/libhakios-nobt.dylib" "$RN/../components/bluetooth/inject_nobt.c"
+# CoreAudio BT HAL plug-in redirector -> /hakios/lib/HAL/BTAudioHALPlugin.driver (components/audio/audio_bt_loader.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-audio-bt.dylib \
+	-o "$O/libhakios-audio-bt.dylib" "$RN/../components/audio/audio_bt_loader.c"
+# Standalone bluetool / btkick executable (components/bluetooth/bluetool.c)
+$DYN -fblocks -framework CoreFoundation -framework IOKit \
+	-o "$O/bluetool" "$RN/../components/bluetooth/bluetool.c"
+pac_strip "$O/bluetool"
+"$LDID" -S "$O/bluetool"
+echo "  bluetool: $(file -b "$O/bluetool" | cut -c1-60)"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

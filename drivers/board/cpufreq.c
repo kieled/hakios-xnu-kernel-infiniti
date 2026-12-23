@@ -42,6 +42,41 @@ extern int hakios_scmi_perf_gov_domain(unsigned domain, uint32_t *min_level, uin
 extern int hakios_scmi_perf_gov_set(unsigned domain, uint32_t level);
 extern uint32_t hakios_thermal_step(uint32_t *of);
 
+#if !defined(FAKEKERNEL_H)
+/* Weak fallbacks for non-DDR / non-PSCI / non-tb24 configs; overridden by strong definitions when linked */
+void hakios_ddr_set_active(bool active);
+__attribute__((weak)) void
+hakios_ddr_set_active(bool active __unused)
+{
+}
+
+uint64_t hakios_tb_emulated_total(void);
+__attribute__((weak)) uint64_t
+hakios_tb_emulated_total(void)
+{
+	return 0;
+}
+
+uint64_t psci_smp_deep_idle_total(void);
+__attribute__((weak)) uint64_t
+psci_smp_deep_idle_total(void)
+{
+	return 0;
+}
+
+int64_t psci_smp_deep_idle_status(void);
+__attribute__((weak)) int64_t
+psci_smp_deep_idle_status(void)
+{
+	return 0;
+}
+#else
+extern void hakios_ddr_set_active(bool active);
+extern uint64_t hakios_tb_emulated_total(void);
+extern uint64_t psci_smp_deep_idle_total(void);
+extern int64_t psci_smp_deep_idle_status(void);
+#endif
+
 /* (the loader's log as well: this runs early, and the kernel's own log of a run keeps only its end) */
 #define tell hakios_say
 
@@ -506,7 +541,7 @@ static struct gov_group {
 	bool scmi_unknown;              /* last SCMI set failed/timed out: force rewrite even if row == g->row */
 	uint32_t scmi_min;              /* lowest SCMI level (idle floor) */
 	uint32_t scmi_found;            /* boot SCMI level (thermal=2 floor) */
-	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
+	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most, up_looks;
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
@@ -515,22 +550,30 @@ static struct gov_group {
 static bool gov_on;
 static uint32_t gov_scmi_mask;
 
+/* Dynamic DDR bandwidth scaling hysteresis: ~256 ms idle (32 * 8 ms) before dropping to DDR_IDLE */
+#define DDR_IDLE_LOOKS          32u
+#define DDR_ACTIVE_BUSY         50u
+static bool ddr_active = true;
+static uint32_t ddr_idle_looks;
+static uint32_t ddr_to_active, ddr_to_idle, ddr_lo_looks;
+
 bool
 hakios_cpufreq_scmi_gov_domain(unsigned domain)
 {
 	return domain < CPUFREQ_GROUPS && (gov_scmi_mask & (1u << domain)) != 0;
 }
 
-/* the lowest row of G at gov_hint_pct of its top speed or more */
+/* the lowest row of G at gov_hint_pct of its top speed or more (SCMI Prime d>0 capped <= sustained ~80%) */
 static void
-gov_hint_row(struct gov_group *g)
+gov_hint_row(uint32_t d, struct gov_group *g)
 {
-	const uint32_t pct = MIN(gov_hint_pct, 100u);
+	const uint32_t raw_pct = MIN(gov_hint_pct, 100u);
+	const uint32_t pct = (g->scmi && d > 0) ? MIN(raw_pct, 80u) : raw_pct;
 	const uint32_t start = g->scmi ? g->scmi_min : 0u;
 
 	for (g->hint_row = start; g->hint_row < g->top && g->khz[g->hint_row] < g->khz[g->top] / 100 * pct; g->hint_row++) {
 	}
-	g->hint_pct = pct;
+	g->hint_pct = raw_pct;
 }
 
 static void
@@ -596,7 +639,7 @@ gov_start(void)
 		}
 		g->top = g->rows - 1;
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
-		gov_hint_row(g);
+		gov_hint_row(d, g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
 		gov_on = true;
@@ -659,7 +702,7 @@ gov_start_scmi(void)
 				g->khz[r] = min_khz + (uint32_t)((uint64_t)(max_khz - min_khz) * (r - min_lvl) / (top - min_lvl));
 			}
 		}
-		gov_hint_row(g);
+		gov_hint_row(d, g);
 		g->row = top;
 		gov_on = true;
 		gov_scmi_mask |= 1u << d;
@@ -682,6 +725,7 @@ gov_look(const uint32_t *busy)
 {
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+	uint32_t any_busy = 0;
 
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -703,18 +747,68 @@ gov_look(const uint32_t *busy)
 				most = MAX(most, busy[i]);
 			}
 		}
+		any_busy = MAX(any_busy, most);
 		/* what the busiest core did, at the speed it had, with room to spare */
 		need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
 		for (want = floor_lvl; want < cap && g->khz[want] < need; want++) {
 		}
+		/*
+		 * High-load (>= GOV_UP_BUSY) ramp:
+		 *   - SCMI without UI movement (moving == 0): ramp smoothly in bounded steps (at most +4 rows
+		 *     or halfway toward cap per 8 ms tick) and require 4 consecutive busy ticks (~32 ms)
+		 *     before hitting full cap, so brief non-UI bursts don't snap L0 -> L27 (3628 MHz) and
+		 *     spike SoC temperature before the 1 Hz thermal limiter reacts.
+		 *   - UI movement (moving != 0) or EPSS: responsive ramp — 1st tick from floor_lvl steps
+		 *     halfway up, 2nd consecutive tick (or any tick above floor_lvl) jumps to cap.
+		 */
 		if (most >= GOV_UP_BUSY) {
-			want = cap;
+			if (g->up_looks < 4u) {
+				g->up_looks++;
+			}
+			if (g->scmi && !moving && g->up_looks < 4u) {
+				if (g->row < cap) {
+					uint32_t step = MIN(4u, (cap - g->row + 1u) / 2u);
+					uint32_t target = g->row + (step ? step : 1u);
+
+					want = MIN(target, cap);
+				} else {
+					want = cap;
+				}
+			} else if (g->row <= floor_lvl && g->up_looks < 2u) {
+				uint32_t mid = floor_lvl + (cap - floor_lvl + 1) / 2;
+
+				if (want < mid) {
+					want = mid;
+				}
+			} else {
+				want = cap;
+			}
+		} else {
+			g->up_looks = 0;
 		}
 		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
-			gov_hint_row(g);
+			gov_hint_row(d, g);
 		}
-		if (moving && want < g->hint_row) {
-			want = g->hint_row;
+		if (moving) {
+			if (g->scmi && d > 0) {
+				/* Prime cluster: skip UI hint when idle (<10%), target ~75% when lightly loaded (<25%), else sustained-capped hint_row */
+				if (most >= 25u) {
+					if (want < g->hint_row) {
+						want = g->hint_row;
+					}
+				} else if (most >= 10u) {
+					uint32_t light = floor_lvl + (g->top - floor_lvl) * 75u / 100u;
+
+					if (light > g->hint_row) {
+						light = g->hint_row;
+					}
+					if (want < light) {
+						want = light;
+					}
+				}
+			} else if (want < g->hint_row) {
+				want = g->hint_row;
+			}
 		}
 		if (want > cap) {
 			want = cap;
@@ -737,6 +831,25 @@ gov_look(const uint32_t *busy)
 			}
 		}
 		g->looks_at[g->row]++;
+	}
+	/* Dynamic DDR bandwidth scaling: instant raise on UI movement or >=50% load, ~256 ms idle hysteresis before drop */
+	if (moving || any_busy >= DDR_ACTIVE_BUSY) {
+		ddr_idle_looks = 0;
+		if (!ddr_active) {
+			ddr_active = true;
+			ddr_to_active++;
+			hakios_ddr_set_active(true);
+		}
+	} else if (ddr_active) {
+		if (++ddr_idle_looks >= DDR_IDLE_LOOKS) {
+			ddr_active = false;
+			ddr_idle_looks = 0;
+			ddr_to_idle++;
+			hakios_ddr_set_active(false);
+		}
+	}
+	if (!ddr_active) {
+		ddr_lo_looks++;
 	}
 }
 
@@ -820,34 +933,59 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 		}
 		if (now - said >= ten) {
-			char rows[96] = "";
+			char rows[256] = "";
 			size_t at = 0;
 
 			/* (and how many looks each governed group spent at each row, its top last: "g1 0:12 7:30 ...") */
-			for (uint32_t d = 0; gov_on && d < CPUFREQ_GROUPS && at < sizeof(rows) - 16; d++) {
+			for (uint32_t d = 0; gov_on && d < CPUFREQ_GROUPS; d++) {
 				if (gov[d].base == 0 && !gov[d].scmi) {
 					continue;
 				}
-				at += (size_t)snprintf(rows + at, sizeof(rows) - at, " g%u", d);
-				for (uint32_t r = 0; r < gov[d].rows && at < sizeof(rows) - 12; r++) {
-					if (gov[d].looks_at[r] != 0) {
-						at += (size_t)snprintf(rows + at, sizeof(rows) - at, " %u:%llu", r, gov[d].looks_at[r]);
+				if (at + 16 < sizeof(rows)) {
+					int n = snprintf(rows + at, sizeof(rows) - at, " g%u", d);
+					if (n > 0) {
+						at += MIN((size_t)n, sizeof(rows) - 1 - at);
+					}
+				}
+				for (uint32_t r = 0; r < gov[d].rows; r++) {
+					if (gov[d].looks_at[r] != 0 && at + 12 < sizeof(rows)) {
+						int n = snprintf(rows + at, sizeof(rows) - at, " %u:%llu", r, gov[d].looks_at[r]);
+						if (n > 0) {
+							at += MIN((size_t)n, sizeof(rows) - 1 - at);
+						}
 					}
 				}
 				memset(gov[d].looks_at, 0, sizeof(gov[d].looks_at));
 			}
 			/* (and how often programs read the timer themselves: each one a trap to the EL0 vector's 24 MHz answer, locore.s) */
-			extern uint64_t hakios_tb_emulated;
-			static uint64_t tb_said;
-			uint64_t tb_now = hakios_tb_emulated, tb_ns;
+			static uint64_t tb_said, deep_said;
+			static bool deep_err_said;
+			uint64_t tb_now = hakios_tb_emulated_total(), deep_now = psci_smp_deep_idle_total(), tb_ns;
+			int64_t deep_err = psci_smp_deep_idle_status();
+			char deep_buf[32];
 
+			if (deep_err != 0 && !deep_err_said) {
+				deep_err_said = true;
+				tell("psci: deep idle disabled at runtime after PSCI_CPU_SUSPEND returned %lld\n", (long long)deep_err);
+			}
 			absolutetime_to_nanoseconds(now - said, &tb_ns);
+			if (deep_err != 0) {
+				snprintf(deep_buf, sizeof(deep_buf), "deep OFF(%lld)", (long long)deep_err);
+			} else {
+				uint64_t deep_rate = tb_ns >= 1000000 ? (deep_now - deep_said) * 1000ull / (tb_ns / 1000000ull) : 0ull;
+				snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s", deep_rate);
+			}
 			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s; "
-			    "timer reads trapped: %llu/s\n",
+			    "timer reads trapped: %llu/s; %s; ddr %s %u/%u idle %u\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
-			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull);
+			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull, deep_buf,
+			    ddr_active ? "hi" : "lo", ddr_to_active, ddr_to_idle, ddr_lo_looks);
 			tb_said = tb_now;
+			deep_said = deep_now;
 			gov_hinted = 0;
+			ddr_to_active = 0;
+			ddr_to_idle = 0;
+			ddr_lo_looks = 0;
 			memset(&park_stat, 0, sizeof(park_stat));
 			said = now;
 		}

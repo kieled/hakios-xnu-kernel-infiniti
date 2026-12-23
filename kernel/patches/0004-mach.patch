@@ -184,6 +184,24 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  ipc_sec_policy_config_t*
  ipc_sec_policy_config_get(ipc_sec_policy_t p)
  {
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,11 +200,11 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+ static inline bool
 diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
 --- a/osfmk/ipc/mach_port.c
 +++ b/osfmk/ipc/mach_port.c
@@ -365,6 +383,55 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 +extern bool sched_slow_secondaries;
 +
  #endif  /* _KERN_SCHED_H_ */
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1401,7 +1401,26 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+-	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++	pset_id_t preferred_pset_id = sched_boot_pset->pset_id;
++#if CONFIG_SCHED_EDGE
++	/*
++	 * Without an Apple CLPC kext to dynamically assign per-bucket preferred psets,
++	 * route BG/UT buckets to E-cores and interactive/default/fixpri buckets to P-cores
++	 * when those pset types exist, falling back to sched_boot_pset on homogeneous systems.
++	 */
++	{
++		pset_type_t want_type = (bucket == TH_BUCKET_SHARE_BG || bucket == TH_BUCKET_SHARE_UT)
++		    ? PSET_AMP_E : PSET_AMP_P;
++		for (pset_id_t pset_id = 0; pset_id < sched_num_psets && pset_id < MAX_PSETS; pset_id++) {
++			processor_set_t pset = pset_array[pset_id];
++			if (pset != PROCESSOR_SET_NULL && pset->pset_type == want_type) {
++				preferred_pset_id = pset->pset_id;
++				break;
++			}
++		}
++	}
++#endif /* CONFIG_SCHED_EDGE */
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, preferred_pset_id, relaxed);
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -6352,13 +6371,16 @@ sched_edge_cpu_init_completed(void)
+ 	sched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];
+ 	sched_clutch_edge free_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+ 	sched_clutch_edge no_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
++	sched_clutch_edge p_to_e_spill = (sched_clutch_edge){.sce_migration_weight = 24, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
++#if HAS_MCORE
+ 	sched_clutch_edge weighted_spill = (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
++#endif /* HAS_MCORE */
+ 	/* P -> P */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
+ 	/* E -> E */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
+ 	/* P -> E */
+-	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = p_to_e_spill;
+ 	/* E -> P */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
+ #if HAS_MCORE
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
@@ -572,6 +639,202 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread_call.c b/osfmk/kern/thread_call.c
+--- a/osfmk/kern/thread_call.c
++++ b/osfmk/kern/thread_call.c
+@@ -2025,6 +2025,13 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
+ 		if (call->tc_soft_deadline > now) {
+ 			break;
+ 		}
++#if defined(GENERIC_PSCI_SMP)
++		{
++			extern void hakios_wake_note_call(void *func, void *param0);
++
++			hakios_wake_note_call((void *)call->tc_func, (void *)call->tc_param0);
++		}
++#endif
+ 
+ 		/*
+ 		 * Don't do too much work in one timer interrupt.
+diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
+--- a/osfmk/kern/timer_call.c
++++ b/osfmk/kern/timer_call.c
+@@ -157,6 +157,151 @@ typedef struct {
+ 	uint64_t        scan_pauses;    /* num scans exceeding time limit */
+ } timer_longterm_t;
+ 
++#if defined(GENERIC_PSCI_SMP)
++/*
++ * hakios (ported from lopro104/hakios_kernel_google_sunfish): boot-arg wakewho=1 (off by default),
++ * a diagnostic of what keeps waking idle cores (bsd/dev/board/sleep_stats.c, kern.hakios.wakewho):
++ * per core, the timer callouts that ran most, by function and first argument; for a thread's wait
++ * timeout, the thread's id, whether it is a kernel thread, what it waits on and where it continues.
++ * Unslid addresses. Approximate (a full table drops its least counted entry for a new one).
++ */
++#define HAKIOS_WAKE_SLOTS       12
++struct hakios_wake {
++	uintptr_t func, param0, event, cont, pc[8];
++	uint64_t tid, count;
++	bool kernel;
++};
++static TUNABLE(uint32_t, hakios_wakewho, "wakewho", 0);
++static struct hakios_wake hakios_wakes[MAX_CPUS][HAKIOS_WAKE_SLOTS];
++
++static void
++hakios_wake_note(timer_call_func_t func, timer_call_param_t param0)
++{
++	const int cpu = cpu_number();
++	struct hakios_wake *t, *least;
++
++	if (cpu < 0 || cpu >= MAX_CPUS) {
++		return;
++	}
++	t = hakios_wakes[cpu];
++	least = &t[0];
++	for (int i = 0; i < HAKIOS_WAKE_SLOTS; i++) {
++		if (t[i].func == (uintptr_t)func && t[i].param0 == (uintptr_t)param0) {
++			/* (a thread's slot is its thread structure: one that ended and was used again is another thread, counted anew) */
++			if (func != thread_timer_expire || param0 == NULL || thread_tid((thread_t)param0) == t[i].tid) {
++				t[i].count++;
++				return;
++			}
++			least = &t[i];
++			break;
++		}
++		if (t[i].count < least->count) {
++			least = &t[i];
++		}
++	}
++	least->func = (uintptr_t)func;
++	least->param0 = (uintptr_t)param0;
++	least->count = 1;
++	least->event = least->cont = least->tid = 0;
++	least->kernel = false;
++	if (func == thread_timer_expire && param0 != NULL) {
++		thread_t th = (thread_t)param0;
++
++		least->event = (uintptr_t)th->wait_event;
++		least->cont = (uintptr_t)th->continuation;
++		least->tid = thread_tid(th);
++		least->kernel = get_threadtask(th) == kernel_task;
++		/* where it sleeps: its saved frame chain, within its own kernel stack */
++		{
++			const arm_kernel_context_t *ctx = (const arm_kernel_context_t *)th->machine.kstackptr;
++			const uintptr_t lo = th->kernel_stack, hi = th->kernel_stack + kernel_stack_size;
++			uintptr_t fp, lr;
++			int n = 0;
++
++			memset(least->pc, 0, sizeof(least->pc));
++			if (ctx != NULL && lo != 0 && (uintptr_t)ctx >= lo && (uintptr_t)ctx < hi) {
++				fp = (uintptr_t)ctx->ss.fp;
++				lr = (uintptr_t)ctx->ss.lr;
++				while (n < 8) {
++#if __has_feature(ptrauth_calls)
++					lr = (uintptr_t)ptrauth_strip((void *)lr, ptrauth_key_return_address);
++#endif
++					least->pc[n++] = lr;
++					if (fp < lo || fp + 16 > hi || (fp & 7) != 0) {
++						break;
++					}
++					lr = ((const uintptr_t *)fp)[1];
++					fp = ((const uintptr_t *)fp)[0];
++				}
++			}
++		}
++	}
++}
++
++/* a timer interrupt with nothing due: noted as func 1, its argument how early, as a power of two of ticks */
++void hakios_wake_nothing(uint64_t early);
++void
++hakios_wake_nothing(uint64_t early)
++{
++	if (__improbable(hakios_wakewho)) {
++		uintptr_t log2 = 0;
++
++		while (early > 1 && log2 < 63) {
++			early >>= 1;
++			log2++;
++		}
++		hakios_wake_note((timer_call_func_t)(uintptr_t)1, (timer_call_param_t)log2);
++	}
++}
++
++/* a thread call whose delay ran out in thread_call_delayed_timer: noted by its own function (wakewho=1 only) */
++void hakios_wake_note_call(void *func, void *param0);
++void
++hakios_wake_note_call(void *func, void *param0)
++{
++	if (__improbable(hakios_wakewho)) {
++		hakios_wake_note((timer_call_func_t)func, (timer_call_param_t)param0);
++	}
++}
++
++size_t hakios_wakewho_print(char *out, size_t size);
++size_t
++hakios_wakewho_print(char *out, size_t size)
++{
++	size_t at = 0;
++
++	if (!hakios_wakewho) {
++		return (size_t)snprintf(out, size, "boot-arg wakewho=1 to count\n");
++	}
++	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS && at < size; cpu++) {
++		for (int i = 0; i < HAKIOS_WAKE_SLOTS && at < size; i++) {
++			const struct hakios_wake *w = &hakios_wakes[cpu][i];
++
++			if (w->count == 0) {
++				continue;
++			}
++			at += (size_t)snprintf(out + at, size - at, "cpu%d %llu func %#lx", cpu, w->count,
++			    (unsigned long)VM_KERNEL_UNSLIDE(w->func));
++			if (at < size && w->tid != 0) {
++				at += (size_t)snprintf(out + at, size - at, " thread %llu%s event %#lx cont %#lx", w->tid,
++				    w->kernel ? " (kernel)" : "", (unsigned long)VM_KERNEL_UNSLIDE(w->event),
++				    (unsigned long)VM_KERNEL_UNSLIDE(w->cont));
++				for (int k = 0; k < 8 && w->pc[k] != 0 && at < size; k++) {
++					at += (size_t)snprintf(out + at, size - at, "%s%#lx", k ? "," : " pcs ",
++					    (unsigned long)VM_KERNEL_UNSLIDE(w->pc[k]));
++				}
++			} else if (at < size) {
++				at += (size_t)snprintf(out + at, size - at, " arg %#lx", (unsigned long)VM_KERNEL_UNSLIDE(w->param0));
++			}
++			if (at < size) {
++				at += (size_t)snprintf(out + at, size - at, "\n");
++			}
++		}
++	}
++	return at < size ? at : size;
++}
++#endif /* GENERIC_PSCI_SMP */
++
+ timer_longterm_t                timer_longterm = {
+ 	.scan_limit = TIMER_LONGTERM_SCAN_LIMIT,
+ 	.scan_interval = TIMER_LONGTERM_SCAN_INTERVAL,
+@@ -1028,6 +1173,11 @@ timer_queue_expire_with_options(
+ 			 */
+ 			uint64_t *ttdp = &current_processor()->timer_call_ttd;
+ 			*ttdp = call->tc_ttd;
++#if defined(GENERIC_PSCI_SMP)
++			if (__improbable(hakios_wakewho)) {
++				hakios_wake_note(func, param0);
++			}
++#endif
+ 			(*func)(param0, param1);
+ 			*ttdp = 0;
+ #if CONFIG_DTRACE
+@@ -2129,6 +2279,11 @@ running_timers_expire(processor_t processor, uint64_t now)
+ 		}
+ 
+ 		expired = true;
++#if defined(GENERIC_PSCI_SMP)
++		if (__improbable(hakios_wakewho)) {
++			hakios_wake_note(call->tc_func, (timer_call_param_t)(uintptr_t)(0x100 + i));   /* running timer i */
++		}
++#endif
+ 		timer_call_trace_expire_entry(call);
+ 		call->tc_func(call->tc_param0, call->tc_param1);
+ 		timer_call_trace_expire_return(call);
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

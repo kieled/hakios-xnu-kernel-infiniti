@@ -68,8 +68,8 @@ v8_mapped(void)
 {
 	version_8();
 	spmi.says_channels = 1000 + 1;
-	CHECK(hakios_spmi_map(&arb) && arb.version == 0x80000000 && arb.channels == 1000 && arb.map != 0, "taken: %#x, %u channels",
-	    arb.version, arb.channels);
+	CHECK(hakios_spmi_map(&arb) && arb.version == 0x80000000 && arb.channels == 1000 && arb.map != 0 && arb.bus == 0,
+	    "taken: %#x, %u channels, bus %u", arb.version, arb.channels, arb.bus);
 	CHECK(SPMI_ID_OF(hakios_spmi_channel_map(&arb, 9)) == chip.id && hakios_spmi_channel_map(&arb, 30) == 0,
 	    "the table apart says whose a channel is: %#x", hakios_spmi_channel_map(&arb, 9));
 	CHECK(hakios_spmi_channel_owner(&arb, 5) == 1 && hakios_spmi_channel_owner(&arb, 9) == 0, "... and its cnfg who writes through it");
@@ -458,7 +458,7 @@ v8_bus1(void)
 	spmi_channel(24 + 9, &chip, 3);
 	spmi.owner_bus1[9] = 0;
 	spmi.owner_bus1[5] = 2;
-	CHECK(hakios_spmi_map_bus(&arb, 1) && arb.first == 24 && arb.channels == 40, "bus 1 mapped with cnfg_bus1");
+	CHECK(hakios_spmi_map_bus(&arb, 1) && arb.first == 24 && arb.channels == 40 && arb.bus == 1, "bus 1 mapped with cnfg_bus1");
 	CHECK(SPMI_ID_OF(hakios_spmi_channel_map(&arb, 9)) == chip.id, "bus 1 channel map offset by bus 0 count");
 	CHECK(hakios_spmi_channel_owner(&arb, 9) == 0 && hakios_spmi_channel_owner(&arb, 5) == 2,
 	    "owners read from cnfg_bus1: %u, %u", hakios_spmi_channel_owner(&arb, 9), hakios_spmi_channel_owner(&arb, 5));

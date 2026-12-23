@@ -482,4 +482,28 @@ extern const unsigned hakios_feature_count;
 /* Says in the log which board this is and what it has; called once while the system starts. */
 void hakios_board_init(void);
 
+/* DPU 13 DSPP PCC hardware colour matrix (drivers/board/backlight.c; Night Shift / True Tone). */
+bool hakios_display_colour(const int64_t matrix[9]);
+
+/* Serialize CTL_FLUSH read-modify-write between DSPP PCC (backlight.c) and pipe flip (MiniIOMobileFramebuffer.cpp). */
+void hakios_display_ctl_flush_or(volatile uint32_t *ctl_flush_reg, uint32_t bits);
+
+/* True while bt_uart.c is pulsing BT_EN or downloading Peri/BT firmware (shared WCN7861 Wi-Fi coex). */
+bool hakios_bt_uart_busy(void);
+
+/* Stop bt_host.c TX/RX workers and clear controller before UART teardown/quiesce. */
+void hakios_bt_host_quiesce(void);
+
+/* Unpack Apple 'l10r' (MTLPixelFormatBGR10A2Unorm: B10[9:0], G10[19:10], R10[29:20], A2[31:30]) to 8-bit BGRA. */
+static inline uint32_t
+hakios_unpack_l10r_bgra8(uint32_t p)
+{
+	uint32_t b = ((p & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t g = (((p >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t r = (((p >> 20) & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t a = ((p >> 30) & 0x3u) * 85u;
+
+	return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
 #endif /* _HAKIOS_BOARD_H */

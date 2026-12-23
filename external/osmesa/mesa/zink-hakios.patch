@@ -1,0 +1,92 @@
+hakios: zink in OSMesa for apps' OpenGL ES on the Adreno (2026-11-13): OSMesa links zink, whose
+Vulkan is Turnip loaded by path (no loader on redwood), vkGetDeviceProcAddr asked of the instance.
+GALLIUM_DRIVER=zink picks it; without it OSMesa stays on softpipe.
+
+diff -ruN a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+--- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h	2026-11-13 19:48:48.516840837 +0100
++++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h	2026-11-13 19:48:48.517556637 +0100
+@@ -29,6 +29,10 @@
+ #include "d3d12/d3d12_public.h"
+ #endif
+ 
++#ifdef GALLIUM_ZINK
++#include "zink/zink_public.h"
++#endif
++
+ static inline struct pipe_screen *
+ sw_screen_create_named(struct sw_winsys *winsys, const char *driver)
+ {
+diff -ruN a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+--- a/src/gallium/drivers/zink/zink_screen.c	2026-11-13 19:48:48.520359537 +0100
++++ b/src/gallium/drivers/zink/zink_screen.c	2026-11-13 19:48:48.521413037 +0100
+@@ -72,7 +72,8 @@
+ #else
+ #include <unistd.h>
+ #if DETECT_OS_APPLE
+-#define VK_LIBNAME "libvulkan.1.dylib"
++/* hakios: no Vulkan loader; Turnip itself (ZINK_VULKAN_LIB names another) */
++#define VK_LIBNAME "/hakios/lib/libvulkan_freedreno.dylib"
+ #elif DETECT_OS_ANDROID
+ #define VK_LIBNAME "libvulkan.so"
+ #else
+@@ -3308,7 +3309,7 @@
+ 
+    u_trace_state_init();
+ 
+-   screen->loader_lib = util_dl_open(VK_LIBNAME);
++   screen->loader_lib = util_dl_open(getenv("ZINK_VULKAN_LIB") ? getenv("ZINK_VULKAN_LIB") : VK_LIBNAME);
+    if (!screen->loader_lib) {
+       if (!screen->driver_name_is_inferred)
+          mesa_loge("ZINK: failed to load "VK_LIBNAME);
+@@ -3317,8 +3318,8 @@
+ 
+    screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+    screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
+-   if (!screen->vk_GetInstanceProcAddr ||
+-       !screen->vk_GetDeviceProcAddr) {
++   /* a driver without a loader may export only vkGetInstanceProcAddr: the other is asked of the instance */
++   if (!screen->vk_GetInstanceProcAddr) {
+       if (!screen->driver_name_is_inferred)
+          mesa_loge("ZINK: failed to get proc address");
+       goto fail;
+@@ -3345,6 +3346,12 @@
+    screen->instance = instance;
+    screen->instance_info = &instance_info;
+    simple_mtx_unlock(&instance_lock);
++   if (!screen->vk_GetDeviceProcAddr)
++      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)screen->vk_GetInstanceProcAddr(instance, "vkGetDeviceProcAddr");
++   if (!screen->vk_GetDeviceProcAddr) {
++      mesa_loge("ZINK: no vkGetDeviceProcAddr");
++      goto fail;
++   }
+ 
+    if (zink_debug & ZINK_DEBUG_VALIDATION) {
+       if (!screen->instance_info->have_layer_KHRONOS_validation &&
+diff -ruN a/src/gallium/targets/osmesa/meson.build b/src/gallium/targets/osmesa/meson.build
+--- a/src/gallium/targets/osmesa/meson.build	2026-11-13 19:48:48.514202337 +0100
++++ b/src/gallium/targets/osmesa/meson.build	2026-11-13 19:48:48.516011837 +0100
+@@ -39,7 +39,7 @@
+   ],
+   dependencies : [
+     dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
+-    driver_freedreno, idep_xmlconfig, dep_libdrm,
++    driver_freedreno, driver_zink, idep_xmlconfig, dep_libdrm,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+diff -ruN a/src/gallium/targets/osmesa/osmesa_target.c b/src/gallium/targets/osmesa/osmesa_target.c
+--- a/src/gallium/targets/osmesa/osmesa_target.c	2026-11-13 19:48:48.517881837 +0100
++++ b/src/gallium/targets/osmesa/osmesa_target.c	2026-11-13 19:48:48.518030737 +0100
+@@ -133,6 +133,12 @@
+ 
+    /* Create llvmpipe or softpipe screen */
+    screen = sw_screen_create(winsys);
++   /* a driver named by GALLIUM_DRIVER (zink) that does not come up: the default (softpipe) after all */
++   if (!screen && getenv("GALLIUM_DRIVER")) {
++      fprintf(stderr, "osmesa: GALLIUM_DRIVER=%s did not come up, the default instead\n", getenv("GALLIUM_DRIVER"));
++      unsetenv("GALLIUM_DRIVER");
++      screen = sw_screen_create(winsys);
++   }
+    if (!screen) {
+       winsys->destroy(winsys);
+       return NULL;

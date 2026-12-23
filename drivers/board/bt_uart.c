@@ -7,8 +7,11 @@
  * framing: Linux drivers/tty/serial/qcom_geni_serial.c, drivers/soc/qcom/qcom-geni-se.c,
  * drivers/pinctrl/qcom/pinctrl-spmi-gpio.c and drivers/bluetooth/btqca.{c,h}.
  * Inspect before powering; refuse a non-UART SE, a busy engine, or an unsupported PMIC arbiter.
+ * Coexistence busy hook (hakios_bt_uart_busy) credited to melvincarroz/ios-hyper; 100 ms BT_EN discharge
+ * window credited to pkr110 bring-up notes.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -37,6 +40,20 @@ extern void gic_v3_spi_unmask(uint32_t intid);
 static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
 static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, io_macro_saved, clk_sel_saved;
 static bool dfs, irq_attached, kicked;
+static volatile bool bringing_up;               /* true while BT_EN pulse + firmware download is active (Wi-Fi coex hook) */
+static LCK_GRP_DECLARE(bt_uart_lck_grp, "board-bt-uart");
+static LCK_MTX_DECLARE(bt_uart_tx_lock, &bt_uart_lck_grp);
+
+/*
+ * Wi-Fi coexistence hook (melvincarroz/ios-hyper): board/pcie.c polls this before powering the Wi-Fi half of the
+ * shared WCN7861 chip so BT_EN's pulse and Peri/BT firmware download finish cleanly first.
+ */
+bool hakios_bt_uart_busy(void);
+bool
+hakios_bt_uart_busy(void)
+{
+	return __atomic_load_n(&bringing_up, __ATOMIC_ACQUIRE);
+}
 static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_io_macro, saved_clk_sel;
 static uint32_t tx_depth_words = 16, s_irq_seen;
 static uint32_t source_hz = 7372800u, clock_select, active_sampling = 16, active_baud = 115200u, uart_intid;
@@ -297,10 +314,13 @@ supplies_on(void)
 }
 
 static bool
-release_reset(void)
+release_reset(unsigned low_ms)
 {
-	/* Match Linux hci_qca / btpower: hold BT_EN low briefly, then assert high and wait for sw-ctrl. */
-	sleep_ms(W->peri_rom ? 20 : 10);
+	/* Match Linux hci_qca / btpower: hold BT_EN low (100 ms discharge window on Peri ROM / retry),
+	 * then assert high and wait for sw-ctrl. */
+	if (low_ms > 0) {
+		sleep_ms(low_ms);
+	}
 	hakios_say("bt-uart: sw-ctrl before BT_EN high: %u\n", gpio_get(W->sw_ctrl));
 	if (!pmic_write(0x44, 0x80)) {
 		return false;
@@ -598,10 +618,13 @@ transmit_failed(void)
 }
 
 static bool
-transmit(const uint8_t *bytes, unsigned length)
+transmit_unlocked(const uint8_t *bytes, unsigned length)
 {
 	uint32_t depth = tx_depth_words;  /* (at least four words: uart_init() refused fewer) */
 
+	if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
 	wr(SE(0x618), 0xffffffff);
 	wr(SE(0x270), length);
 	wr(SE(0x600), START);
@@ -609,10 +632,16 @@ transmit(const uint8_t *bytes, unsigned length)
 	for (unsigned i = 0; i < length; i += 4) {
 		uint32_t word = 0;
 
+		if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+			return transmit_failed();
+		}
 		for (unsigned j = 0; j < 4 && i + j < length; j++) {
 			word |= (uint32_t)bytes[i + j] << (8 * j);
 		}
 		for (unsigned tries = 0; (rd(SE(0x800)) & 0xfffffff) >= depth; tries++) {
+			if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+				return transmit_failed();
+			}
 			if (tries >= 1000) {
 				hakios_say("bt-uart: TX FIFO stays full\n");
 				return transmit_failed();
@@ -633,10 +662,31 @@ transmit(const uint8_t *bytes, unsigned length)
 			wr(SE(0x618), status);
 			return true;
 		}
+		if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+			return transmit_failed();
+		}
 		sleep_us(100);
 	}
 	hakios_say("bt-uart: TX timed out\n");
 	return transmit_failed();
+}
+
+static bool
+transmit(const uint8_t *bytes, unsigned length)
+{
+	bool ok;
+
+	if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	lck_mtx_lock(&bt_uart_tx_lock);
+	if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&bt_uart_tx_lock);
+		return false;
+	}
+	ok = transmit_unlocked(bytes, length);
+	lck_mtx_unlock(&bt_uart_tx_lock);
+	return ok;
 }
 
 /* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
@@ -669,7 +719,10 @@ rx_wait(uint64_t deadline, bool first)
 	uint64_t now = now_us(), rem;
 	uint32_t wait_us;
 
-	if (!irq_attached || returning) {
+	if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (!irq_attached) {
 		bt_wait_us(100);
 		return;
 	}
@@ -678,11 +731,12 @@ rx_wait(uint64_t deadline, bool first)
 	}
 	rem = deadline - now;
 	wait_us = rem > 0xffffffffu ? 0xffffffffu : (uint32_t)rem;
+	/* Only clear S_IRQ (RX); M_IRQ_EN is 0 under GIC IRQ so M_DONE never asserts the SPI line. */
 	wr(SE(0x648), 0xffffffffu);
-	wr(SE(0x618), 0xffffffffu);
 	assert_wait_timeout((event_t)&rx_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
 	gic_v3_spi_unmask(uart_intid);
-	if (rx_waiting() || (first && __atomic_load_n(&kicked, __ATOMIC_ACQUIRE))) {
+	if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE) || rx_waiting() ||
+	    (first && __atomic_load_n(&kicked, __ATOMIC_ACQUIRE))) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		gic_v3_spi_mask(uart_intid);
 		return;
@@ -704,6 +758,9 @@ receive_byte_ex(uint8_t *byte, uint64_t deadline, bool first)
 	for (unsigned tries = 0; tries < 1000000; tries++) {
 		uint32_t irq;
 
+		if (__atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
+			return false;
+		}
 		if (rx_left) {
 			*byte = (uint8_t)rx_word;
 			rx_word >>= 8;
@@ -890,8 +947,8 @@ in_band_sleep(uint8_t byte, bool runtime)
 	case IBS_WAKE_IND:
 		ibs_wakes++;
 		if (runtime) {
-			if (!tx_lost && !transmit(&ack, 1)) {
-				tx_lost = true;
+			if (!__atomic_load_n(&tx_lost, __ATOMIC_ACQUIRE) && !transmit(&ack, 1)) {
+				__atomic_store_n(&tx_lost, true, __ATOMIC_RELEASE);
 				hakios_say("bt-uart: IBS WAKE_ACK failed: the controller is out of step and is sent nothing more\n");
 			}
 		} else {
@@ -1659,11 +1716,11 @@ bt_cleanup(void)
 static int
 controller_send(const uint8_t *h4, unsigned length)
 {
-	if (tx_lost) {
+	if (__atomic_load_n(&tx_lost, __ATOMIC_ACQUIRE)) {
 		return EIO;
 	}
 	if (!transmit(h4, length)) {
-		tx_lost = true;
+		__atomic_store_n(&tx_lost, true, __ATOMIC_RELEASE);
 		hakios_say("bt-uart: a packet of %u bytes went out in part, or not at all: the controller is out of step with "
 		    "what would follow, and is sent nothing more\n", length);
 		return EIO;
@@ -1699,7 +1756,7 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	uint64_t deadline = now_us() + wait_ms * 1000ull;
 	unsigned have = 0, length = 0, header, ibs = 0;
 
-	if (room < 5) {
+	if (room < 5 || __atomic_load_n(&returning, __ATOMIC_ACQUIRE)) {
 		return 0;
 	}
 	for (;;) {
@@ -1746,12 +1803,38 @@ static const struct board_bt_controller qualcomm_uart_irq = {
 void
 hakios_bt_uart_quiesce(void)
 {
+	bool lock_tx;
+
 	if (!se) {
 		return;
 	}
-	returning = true;
-	bt_cleanup();
-	returning = false;
+	__atomic_store_n(&returning, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&tx_lost, true, __ATOMIC_RELEASE);
+	lock_tx = ml_get_interrupts_enabled();
+	if (lock_tx) {
+		uart_kick();
+	}
+	hakios_bt_host_quiesce();
+	if (lock_tx) {
+		bool held = false;
+
+		for (unsigned i = 0; i < 2000; i++) {
+			if (lck_mtx_try_lock(&bt_uart_tx_lock)) {
+				held = true;
+				break;
+			}
+			delay_for_interval(1, NSEC_PER_MSEC);
+		}
+		if (!held) {
+			hakios_say("bt-uart: TX lock still held after 2000 ms at quiesce; skipping UART cleanup to avoid MMIO race\n");
+			return;
+		}
+		bt_cleanup();
+		lck_mtx_unlock(&bt_uart_tx_lock);
+	} else {
+		bt_cleanup();
+	}
+	__atomic_store_n(&returning, false, __ATOMIC_RELEASE);
 }
 
 static void
@@ -1787,15 +1870,16 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		}
 		goto done;
 	}
-	if (!supplies_on() || (!W->peri_rom && !release_reset()) || !clocks_on() || (!engine_looked_at && !engine_ready())) {
+	if (!supplies_on() || (!W->peri_rom && !release_reset(10)) || !clocks_on() || (!engine_looked_at && !engine_ready())) {
 		goto failed;
 	}
 	if (W->peri_rom) {
 		/* WCN786x ("Ganges"/"Brahma"): set up the UART and verify internal loopback while BT_EN is still
-		 * low so TX idles high before the controller comes out of reset, then run the Peri ROM handshake. */
+		 * low so TX idles high before the controller comes out of reset, then run the Peri ROM handshake.
+		 * Retry once with a clean 100 ms BT_EN low discharge window if the first Peri handshake gets no reply. */
 		uint32_t qup_ver = rd(wrapper + 4);
 		unsigned primary_sampling = qup_ver >= 0x20050000 ? 16 : 32;
-		bool got_version = false, got_reset = false, peri_awake;
+		bool got_version = false, got_reset = false, peri_awake = false;
 
 		hakios_say("bt-uart: QUP HW version %#x (Peri ROM, primary sampling %u)\n", qup_ver, primary_sampling);
 		if (!uart_init(primary_sampling, true)) {
@@ -1803,18 +1887,26 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		}
 		uart_state("before reset");
 		uart_loopback();
-		if (!release_reset()) {
-			goto failed;
-		}
-		uart_state("after reset (pre-flush)");
-		uart_stop_rx();
-		wr(SE(0x630), START);
+		for (unsigned attempt = 0; attempt < 2 && !got_version; attempt++) {
+			if (attempt > 0) {
+				hakios_say("bt-uart: Peri ROM no reply (attempt %u); pulsing BT_EN low for 100 ms discharge\n", attempt);
+				if (!pmic_write(0x44, 0)) {
+					goto failed;
+				}
+			}
+			if (!release_reset(attempt > 0 ? 100 : 20)) {
+				goto failed;
+			}
+			uart_state("after reset (pre-flush)");
+			uart_stop_rx();
+			wr(SE(0x630), START);
 
-		s_irq_seen = 0;
-		peri_awake = peri_wakeup();
-		uart_state(peri_awake ? "after peri wakeup" : "peri wakeup no reply");
-		got_version = peri_getver();
-		uart_state(got_version ? "peri getver answered" : "peri getver no answer");
+			s_irq_seen = 0;
+			peri_awake = peri_wakeup();
+			uart_state(peri_awake ? "after peri wakeup" : "peri wakeup no reply");
+			got_version = peri_getver();
+			uart_state(got_version ? "peri getver answered" : "peri getver no answer");
+		}
 
 		if (!got_version) {
 			s_irq_seen = 0;
@@ -1893,7 +1985,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		if (W->interrupt != 0) {
 			uart_intid = 32u + W->interrupt;
 			wr(SE(0x810), 2);
-			wr(SE(0x614), 0x7fc0007fu & ~(1u << 30));
+			/* Mask all M-engine IRQs from asserting the level-triggered GIC SPI: TX polls raw M_IRQ_STATUS
+			 * (SE 0x610) directly, so leaving M_DONE/etc. enabled in M_IRQ_EN causes an IRQ storm under split I/O. */
+			wr(SE(0x614), 0u);
 			wr(SE(0x618), 0xffffffffu);
 			wr(SE(0x648), 0xffffffffu);
 			if (gic_v3_spi_attach(uart_intid, false, uart_interrupt, NULL) == KERN_SUCCESS) {
@@ -1921,6 +2015,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	bt_cleanup();
 	board_bt_set_state(-1);
  done:
+	__atomic_store_n(&bringing_up, false, __ATOMIC_RELEASE);
 	hakios_say("bt-uart: done\n");
 	thread_terminate(current_thread());
 }
@@ -1949,11 +2044,13 @@ hakios_bt_uart_init(void)
 		return;
 	}
 	if (mode == 1 || mode == 2) {
+		__atomic_store_n(&bringing_up, true, __ATOMIC_RELEASE);
 		board_bt_set_state(1);
 	}
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else if (mode == 1 || mode == 2) {
+		__atomic_store_n(&bringing_up, false, __ATOMIC_RELEASE);
 		board_bt_set_state(-1);
 	}
 }

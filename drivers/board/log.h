@@ -23,8 +23,16 @@ extern void loader_log_line(const char *line);
 static inline int __printflike(2, 0)
 hakios_vsay(bool kernel_log_too, const char *format, va_list list)
 {
-	char line[400];
+	char line[512];
 	int length = vsnprintf(line, sizeof(line), format, list);
+
+	if (length >= (int)sizeof(line) && format != NULL) {
+		size_t flen = strlen(format);
+		if (flen > 0 && format[flen - 1] == '\n') {
+			line[sizeof(line) - 2] = '\n';
+			line[sizeof(line) - 1] = '\0';
+		}
+	}
 
 	/* the whole line under the log's lock (loader_return.c): a driver's own thread and a caller of it
 	 * that both say something were written a character each, interleaved -- the workbench's torch

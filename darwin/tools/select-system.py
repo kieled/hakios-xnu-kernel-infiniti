@@ -81,7 +81,9 @@ STAGED_APPS = 'private/var/staged_system_apps/'
 # frameworks whose pictures are wanted whatever their size
 ALL_PICTURES = ('System/Library/PrivateFrameworks/ProgressUI.framework/',)
 # ... and asset catalogs: the SF Symbols (UIKit crashes on the first system image without them)
-BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',)
+# and Settings > Display & Brightness (8.3 MB Light/Dark appearance preview thumbnails)
+BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',
+                'System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/')
 # taken whole in principle, but not these: big and of no use until much later
 # (/Library is the wallpapers and a few tables of regional settings, apart from the sounds)
 HEALTH = 'System/Library/Health/'
@@ -159,7 +161,7 @@ def wanted_file(path, size):
     if path.startswith(('usr/libexec/', 'usr/sbin/')):
         return size <= BIG_PROGRAM
     if path.startswith(('Applications/', HEALTH)):
-        return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
+        return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path and '.mlpackage/' not in path
     if path.startswith(FRAMEWORKS):
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
@@ -169,7 +171,11 @@ def wanted_file(path, size):
             return size <= MAX_STRING_TABLE
         if path.startswith(DATA_FRAMEWORKS) and path.lower().endswith(('.dat', '.bin')):
             return size <= SMALL
-        return size <= SMALL and not path.lower().endswith(SKIP_EXT) and '.mlmodelc/' not in path
+        # Prune .mlpackage/ directories alongside .mlmodelc/: SKIP_EXT strips weights/weight.bin,
+        # leaving a partial package whose Manifest.json triggers fatal CoreML compile errors
+        # (e.g. MCCKitCategorization BlackPearl.mlpackage in icloudmailagent).
+        return (size <= SMALL and not path.lower().endswith(SKIP_EXT)
+                and '.mlmodelc/' not in path and '.mlpackage/' not in path)
     return path.startswith(WHOLE)
 
 

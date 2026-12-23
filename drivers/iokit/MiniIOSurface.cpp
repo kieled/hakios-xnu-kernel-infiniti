@@ -680,14 +680,54 @@ biplanarLayout(uint32_t format, uint32_t * hsub, uint32_t * vsub, bool * wide)
 	}
 }
 
+/*
+ * Boot-arg iosurface_l10r: native 10-bit 'l10r' (MTLPixelFormatBGR10A2Unorm, format 94) preservation.
+ *   2 (default, auto): keep 'l10r' native when Metal is enabled (metal=1 / arcturus=1), downgrade to
+ *                      'BGRA' when running CoreAnimation's software renderer.
+ *   1:                 always keep 'l10r' native.
+ *   0:                 always downgrade 'l10r' to 'BGRA' (escape hatch for unpatched Gallium fallback).
+ */
+static TUNABLE(uint32_t, gIOSurfaceL10r, "iosurface_l10r", 2);
+
+static bool
+preserveL10r(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		if (gIOSurfaceL10r <= 1) {
+			cached = gIOSurfaceL10r != 0 ? 1 : 0;
+		} else {
+			uint32_t val = 0;
+			bool hasMetal = (PE_parse_boot_argn("metal", &val, sizeof(val)) && val != 0) ||
+			    (PE_parse_boot_argn("arcturus", &val, sizeof(val)) && val != 0);
+			cached = hasMetal ? 1 : 0;
+		}
+	}
+	return cached != 0;
+}
+
 static void
 describeComponents(struct minisurf_plane * plane, uint32_t format)
 {
 	/* in memory order; names: 1 alpha, 2 red, 3 green, 4 blue */
 	static const uint8_t bgra[4] = { 4, 3, 2, 1 };
 	static const uint8_t rgba[4] = { 2, 3, 4, 1 };
+	static const uint8_t l10r_bits[4] = { 10, 10, 10, 2 };
+	static const uint8_t l10r_offs[4] = { 0, 10, 20, 30 };
 	const uint8_t * names;
 
+	if (format == FOURCC('l', '1', '0', 'r')) {
+		plane->componentCount = 4;
+		for (unsigned i = 0; i < 4; i++) {
+			plane->componentBitDepth[i] = l10r_bits[i];
+			plane->componentBitOffset[i] = l10r_offs[i];
+			plane->componentName[i] = bgra[i];
+			plane->componentType[i] = 1;    /* unsigned integer */
+			plane->componentRange[i] = 1;   /* full range */
+		}
+		return;
+	}
 	if (format == FOURCC('B', 'G', 'R', 'A')) {
 		names = bgra;
 	} else if (format == FOURCC('R', 'G', 'B', 'A')) {
@@ -727,14 +767,13 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	format = dictNumber(props, "IOSurfacePixelFormat", 0);
 	const uint32_t asked = format;
 	/*
-	 * Ten bits a colour, packed into 32-bit pixels: what a device with a wide-gamut display
-	 * (the iPhone X is one) asks for when it wants a picture of the screen, a snapshot for a
-	 * transition for instance. CoreAnimation's software renderer does not draw into those
-	 * ("SW renderer invalid destination format w30r": the transition comes out black), and
-	 * there is no wide gamut on this panel anyway. The surface is made as ordinary BGRA of
-	 * the same geometry, and says so: whoever uses it reads the format back from the surface.
+	 * Ten bits a colour, packed into 32-bit pixels: extended-range 'w30r'/'w30R' (BGR10_XR) is
+	 * substituted with 'BGRA' because CoreAnimation's SW renderer rejects it and our panel has
+	 * no wide-gamut scanout. Native unsigned 10-bit 'l10r' (MTLPixelFormatBGR10A2Unorm, format 94)
+	 * is kept native when Metal is active (iosurface_l10r=2 auto / 1 on), and downgraded to 'BGRA'
+	 * only under software rendering or iosurface_l10r=0.
 	 */
-	if (format == 'w30r' || format == 'l10r' || format == 'w30R') {
+	if (format == 'w30r' || format == 'w30R' || (format == 'l10r' && !preserveL10r())) {
 		format = 'BGRA';
 	}
 	/*

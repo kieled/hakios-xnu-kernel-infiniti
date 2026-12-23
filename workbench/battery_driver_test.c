@@ -1129,6 +1129,61 @@ time_asked_for_none(void)
 	CHECK(told()->charge_uah == 2500000 && s("battery_soc") == 63, "the rest as ever");
 }
 
+/*
+ * Voltage-only source (vbat.c) reporting HAKIOS_BATTERY_TEMP_UNKNOWN: battery_poll() must keep refreshing
+ * ONLY battery_temperature_c from fresh UEFI cache samples (without overwriting vbat's SOC/voltage/charger
+ * or emitting a competing HakiosBatteryReport), until a real temperature arrives from ADSP battmgr.
+ */
+static void
+vbat_unknown_temp_refreshes_from_uefi(void)
+{
+	struct hakios_battery_state vbat = {
+		.size = sizeof(vbat), .percent_hundredths = 9550, .voltage_uv = 4337000, .current_ua = 0,
+		.temperature_hundredths = HAKIOS_BATTERY_TEMP_UNKNOWN, .present = 1, .external = 1, .status = 3,
+	};
+	struct hakios_battery_state adsp = {
+		.size = sizeof(adsp), .percent_hundredths = 9400, .voltage_uv = 4310000, .current_ua = -300000,
+		.temperature_hundredths = 2800, .present = 1, .external = 0, .status = 2,
+	};
+
+	phone("phone-cmd");
+	publish(VALID | PRESENT | CHARGER | VOLTAGE_VALID | CHARGING, 97, 4358, 0, 32);
+	hakios_battery_init();
+	WAIT_FOR(hakios_battery_temperature() == 32, 2000);
+	hakios_battery_report(&vbat);
+	CHECK(s("battery_from_dsp") == 1 && s("battery_soc") == 96 && s("battery_voltage_mv") == 4337 &&
+	    s("battery_charging") == 0 && hakios_battery_temperature() == 32 && told()->temperature_hundredths == 3200,
+	    "vbat takes over keeping boot temp 32 C: soc=%d mv=%d c=%d told=%d", s("battery_soc"), s("battery_voltage_mv"),
+	    hakios_battery_temperature(), told()->temperature_hundredths);
+	/* Fresh UEFI cache sample updates ONLY temperature_c; vbat's SOC/voltage/charger stay intact */
+	reported = 0;
+	publish(VALID | PRESENT | CHARGER | VOLTAGE_VALID | CHARGING, 80, 4100, 500, 41);
+	WAIT_FOR(hakios_battery_temperature() == 41, 2000);
+	CHECK(hakios_battery_temperature() == 41 && s("battery_temperature_c") == 41,
+	    "live UEFI temperature refreshed to 41 C: %d", hakios_battery_temperature());
+	CHECK(s("battery_soc") == 96 && s("battery_voltage_mv") == 4337 && s("battery_charging") == 0 && reported == 0,
+	    "vbat fields untouched and no competing report: soc=%d mv=%d chg=%d rep=%u",
+	    s("battery_soc"), s("battery_voltage_mv"), s("battery_charging"), reported);
+	/* Next vbat report forwards the updated live temperature to iOS */
+	hakios_battery_report(&vbat);
+	CHECK(told()->temperature_hundredths == 4100, "vbat forwards live 41 C to iOS: %d", told()->temperature_hundredths);
+	/* Implausible UEFI temperature still triggers torch guard quiet protection */
+	publish(VALID | PRESENT | VOLTAGE_VALID, 80, 4100, 500, -400);
+	WAIT_FOR(s("battery_temperature_c") == -273, 2000);
+	CHECK(hakios_battery_temperature() == -273 && hakios_battery_went_quiet(),
+	    "implausible UEFI temp trips went_quiet: %d", hakios_battery_temperature());
+	publish(VALID | PRESENT | VOLTAGE_VALID, 80, 4100, 500, 36);
+	WAIT_FOR(hakios_battery_temperature() == 36, 2000);
+	CHECK(hakios_battery_temperature() == 36 && !hakios_battery_went_quiet(),
+	    "plausible UEFI temp clears went_quiet: %d", hakios_battery_temperature());
+	/* Once real ADSP temperature arrives, UEFI cache no longer overwrites it */
+	hakios_battery_report(&adsp);
+	CHECK(hakios_battery_temperature() == 28, "ADSP real temp 28 C: %d", hakios_battery_temperature());
+	publish(VALID | PRESENT | VOLTAGE_VALID, 75, 4050, 500, 45);
+	usleep(250 * 1000);
+	CHECK(hakios_battery_temperature() == 28, "UEFI does not overwrite ADSP real temp: %d", hakios_battery_temperature());
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1145,6 +1200,7 @@ main(int argc, char **argv)
 		{ "dsp_quiet_loader_takes_over", dsp_quiet_loader_takes_over },
 		{ "a_current_that_cannot_be", a_current_that_cannot_be }, { "a_temperature_that_cannot_be", a_temperature_that_cannot_be },
 		{ "dsp_speaks_as_the_cache_is_taken", dsp_speaks_as_the_cache_is_taken },
+		{ "vbat_unknown_temp_refreshes_from_uefi", vbat_unknown_temp_refreshes_from_uefi },
 		{ "time_arithmetic", time_arithmetic }, { "time_to_empty", time_to_empty }, { "time_to_full", time_to_full },
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
 		{ "time_asked_for_none", time_asked_for_none },

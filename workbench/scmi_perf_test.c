@@ -51,7 +51,8 @@ enum { ANSWERS, SILENT, WITH_ERROR, OTHER_TOKEN, TOO_LONG, REFUSES, ONE_WORD_TOO
 static volatile int behaviour = ANSWERS;
 static volatile uint32_t domains = 3;
 static volatile uint32_t levels[4] = { 1000, 1001, 1002, 1003 };
-static unsigned sets;
+static volatile uint32_t limit_max_set[4], limit_min_set[4], max_level_requested[4];
+static unsigned sets, limits_sets;
 static bool missing_level;
 static int short_of = -1;               /* a message answered with one word fewer than it should be (0x3: none) */
 static int top_at_level = -1;           /* a domain whose limits' top is its level now, or that less one */
@@ -124,6 +125,16 @@ firmware(void *unused __unused)
 			uint32_t level = levels[in];
 
 			answer(level_fails_after_a_set && sets > 0 ? (uint32_t)-3 : 0, &level, missing_level && in == 1 ? 0 : 1);
+		} else if (message == 0x5) {
+			uint32_t lmax = shmem[0x20 / 4];
+			uint32_t lmin = shmem[0x24 / 4];
+
+			if (in < 4) {
+				limit_max_set[in] = lmax;
+				limit_min_set[in] = lmin;
+			}
+			limits_sets++;
+			answer(0, NULL, 0);
 		} else if (message == 0x7 && (int)in == refuse_first_set_of) {
 			refuse_first_set_of = -1;
 			answer((uint32_t)-6, NULL, 0);          /* SCMI_BUSY */
@@ -131,6 +142,9 @@ firmware(void *unused __unused)
 			uint32_t want = shmem[0x20 / 4];
 			uint32_t sust = sustained_override[in] ? sustained_override[in] : (20 + in);
 
+			if (in < 4 && want > max_level_requested[in]) {
+				max_level_requested[in] = want;
+			}
 			if ((int)in != ignore_all_sets_of && ((int)in != ignore_above_sustained || want <= sust)) {
 				levels[in] = want;
 			}
@@ -750,6 +764,90 @@ fastchannel_validation(void)
 	}
 }
 
+/* scmi_max and scmi_prime_max: LIMITS_SET + scmi_top clamped before boot raise so boot never spikes
+ * above cap, sustained_khz scaled proportionally when sustained > top, and quiesce() restores original limits + found */
+static void
+scmi_max_and_prime_max_cap_before_raise(void)
+{
+	uint32_t min_lvl = 0, found = 0, top = 0, khz = 0;
+
+	channel();
+	sustained_override[0] = 3000;
+	sustained_override[1] = 3001;
+	sustained_override[2] = 3002;
+	boot_args = "scmi_perf=2 scmi_max=2000 scmi_prime_max=2500";
+	hakios_scmi_perf_init();
+
+	CHECK(limits_sets == 3, "LIMITS_SET issued for all 3 domains: %u", limits_sets);
+	CHECK(limit_max_set[0] == 2000 && limit_min_set[0] == 300,
+	    "domain 0 limits narrowed to 300..2000 (got %u..%u)", limit_min_set[0], limit_max_set[0]);
+	CHECK(limit_max_set[1] == 2000 && limit_min_set[1] == 301,
+	    "domain 1 limits narrowed to 301..2000 (got %u..%u)", limit_min_set[1], limit_max_set[1]);
+	CHECK(limit_max_set[2] == 2500 && limit_min_set[2] == 302,
+	    "prime domain 2 limits narrowed to 302..2500 (got %u..%u)", limit_min_set[2], limit_max_set[2]);
+	CHECK(max_level_requested[0] == 2000 && max_level_requested[1] == 2000 && max_level_requested[2] == 2500,
+	    "boot never spiked above cap (max requested %u %u %u)",
+	    max_level_requested[0], max_level_requested[1], max_level_requested[2]);
+	CHECK(levels[0] == 2000 && levels[1] == 2000 && levels[2] == 2500,
+	    "boot raised to capped tops (got %u %u %u)", levels[0], levels[1], levels[2]);
+	CHECK(hakios_scmi_perf_domain(0, &found, &top) && found == 1000 && top == 2000,
+	    "domain 0 thermal top clamped to 2000: %u..%u", found, top);
+	CHECK(hakios_scmi_perf_domain(2, &found, &top) && found == 1002 && top == 2500,
+	    "prime domain 2 thermal top clamped to 2500: %u..%u", found, top);
+	CHECK(hakios_scmi_perf_gov_domain(0, &min_lvl, &found, &top, &khz) &&
+	    min_lvl == 300 && found == 1000 && top == 2000 &&
+	    khz == (uint32_t)((uint64_t)2000000 * (2000 - 300) / (3000 - 300)),
+	    "domain 0 gov range & scaled khz: %u..%u khz=%u", min_lvl, top, khz);
+	CHECK(hakios_scmi_perf_gov_domain(2, &min_lvl, &found, &top, &khz) &&
+	    min_lvl == 302 && found == 1002 && top == 2500 &&
+	    khz == (uint32_t)((uint64_t)2000002 * (2500 - 302) / (3002 - 302)),
+	    "prime domain 2 gov range & scaled khz: %u..%u khz=%u", min_lvl, top, khz);
+	CHECK(hakios_scmi_perf_set(0, 3000) == 0 && levels[0] == 2000,
+	    "runtime set clamped to cap 2000: %u", levels[0]);
+	CHECK(logged("scmi-perf: domain 0 cap via LIMITS_SET to 300..2000: status 0") &&
+	    logged("scmi-perf: prime domain 2 cap via LIMITS_SET to 302..2500: status 0"),
+	    "caps logged: %s", log_text);
+
+	hakios_scmi_perf_quiesce();
+	CHECK(limit_max_set[0] == 3000 && limit_max_set[1] == 3001 && limit_max_set[2] == 3002,
+	    "quiesce restored original firmware limits (got %u %u %u)",
+	    limit_max_set[0], limit_max_set[1], limit_max_set[2]);
+	CHECK(levels[0] == 1000 && levels[1] == 1001 && levels[2] == 1002,
+	    "quiesce restored found levels (got %u %u %u)", levels[0], levels[1], levels[2]);
+}
+
+/* scmi_max at or below found level: downward scaling works cleanly, no boot spike, quiesce restores full range + found */
+static void
+scmi_max_at_or_below_found(void)
+{
+	const char *which = getenv("SCMI_CASE");
+	unsigned i = which ? (unsigned)atoi(which) : 0;
+	uint32_t min_lvl = 0, found = 0, top = 0;
+
+	channel();
+	boot_args = i == 0 ? "scmi_perf=2 scmi_max=1000" : "scmi_perf=2 scmi_max=800";
+	hakios_scmi_perf_init();
+	if (i == 0) {
+		CHECK(max_level_requested[0] == 1000 && levels[0] == 1000,
+		    "cap == found: no spike above 1000 (max=%u now=%u)", max_level_requested[0], levels[0]);
+		CHECK(hakios_scmi_perf_domain(0, &found, &top) && found == 1000 && top == 1000,
+		    "cap == found thermal domain: %u..%u", found, top);
+		CHECK(hakios_scmi_perf_gov_domain(0, &min_lvl, NULL, &top, NULL) && min_lvl == 300 && top == 1000,
+		    "cap == found downward probe verified scaling: %u..%u", min_lvl, top);
+	} else {
+		CHECK(max_level_requested[0] == 800 && levels[0] == 800,
+		    "cap < found: lowered to 800 without spike (max=%u now=%u)", max_level_requested[0], levels[0]);
+		CHECK(hakios_scmi_perf_domain(0, &found, &top) && found == 800 && top == 800,
+		    "cap < found thermal domain has found <= top: %u..%u", found, top);
+		CHECK(hakios_scmi_perf_gov_domain(0, &min_lvl, NULL, &top, NULL) && min_lvl == 300 && top == 800,
+		    "cap < found scalable down to min 300: %u..%u", min_lvl, top);
+	}
+	hakios_scmi_perf_quiesce();
+	CHECK(limit_max_set[0] == 3000 && levels[0] == 1000,
+	    "case %u: quiesce restored original limit 3000 and found 1000 (got lim=%u lvl=%u)",
+	    i, limit_max_set[0], levels[0]);
+}
+
 /* (the board is looked up once a process: another board is another scenario) */
 static void
 board_without_it(void)
@@ -787,6 +885,8 @@ main(int argc, char **argv)
 		{ "gov_set_scales_below_found_and_quiesces", gov_set_scales_below_found_and_quiesces, 1 },
 		{ "boot_at_top_scales_down_allows_thermal", boot_at_top_scales_down_allows_thermal, 1 },
 		{ "fastchannel_validation", fastchannel_validation, 4 },
+		{ "scmi_max_and_prime_max_cap_before_raise", scmi_max_and_prime_max_cap_before_raise, 1 },
+		{ "scmi_max_at_or_below_found", scmi_max_at_or_below_found, 2 },
 	};
 
 	if (argc < 2) {
