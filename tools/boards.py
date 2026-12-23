@@ -162,9 +162,11 @@ BOARD_SCHEMA = {
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
                   'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
                   'enable_bus': (int, False), 'enable_power_source': (int, False), 'peri_rom': (bool, False),
+                  'interrupt': (int, False),
                   'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True),
                   'supply_keep_on': ([str], False), 'rf_clock': (str, True),
-                  'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
+                  'firmware': (str, False), 'peri_rampatch': (str, False), 'peri_nvm': (str, False),
+                  'rampatch': (str, False), 'nvm': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], False),
                 'resets': ([int], False), 'sound_pins': ([int], True), 'sound_function': (int, True),
@@ -503,10 +505,15 @@ def status_text(name, board, soc):
     bt = board.get('bluetooth')
     if bt is not None:
         out.append('')
-        line('bluetooth firmware', f'{bt["rampatch"]}' + (f' and {bt["nvm"]}' if 'nvm' in bt else '') +
-             f' from the small image\'s {bt.get("firmware", "fw")}/, sent at bt=2 (bt_fw=0: not)' if 'rampatch' in bt else
-             'none named: bt=2 hands the controller over on its ROM (rampatch and nvm in bluetooth { }, from the phone\'s '
-             '/vendor/bt_firmware/image)')
+        if 'rampatch' in bt:
+            files = f'{bt["rampatch"]}' + (f' and {bt["nvm"]}' if 'nvm' in bt else '')
+            if 'peri_rampatch' in bt:
+                peri = f'{bt["peri_rampatch"]}' + (f' and {bt["peri_nvm"]}' if 'peri_nvm' in bt else '')
+                files = f'{peri}; {files}'
+            line('bluetooth firmware', f'{files} from the small image\'s {bt.get("firmware", "fw")}/, sent at bt=2 (bt_fw=0: not)')
+        else:
+            line('bluetooth firmware', 'none named: bt=2 hands the controller over on its ROM (rampatch and nvm in bluetooth { }, from the phone\'s '
+                 '/vendor/bt_firmware/image)')
     out += ['', 'A feature that is on is started only with its boot argument, in brackets (Documentation/boot-args.md has',
             'them all); Documentation/porting.md, step 5, has the order to try them in and the log line that says each',
             'one worked.', '']
@@ -609,8 +616,8 @@ def bluetooth_problems(where, bt, problems):
         if not 0 < bt[key] <= 0xffffffff or bt[key] & 0xfff:
             problems.add(where, f'{key} is a nonzero page address')
     offsets = bt['clocks'] + [bt['clock_source'], bt['vote_register']]
-    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x100000 or n & 3 for n in offsets) or bt['clock_source'] > 0xfffec:
-        problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x100000')
+    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x100000 or n & 3 for n in offsets) or bt['clock_source'] > 0xfff44:
+        problems.add(where, 'clocks, clock_source (<= 0xfff44) and vote_register are distinct aligned GCC offsets below 0x100000')
     if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
         problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
     pins = bt['uart_pins'] + [bt['sw_ctrl']]
@@ -624,6 +631,8 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'enable_bus is an SPMI bus number, 0 or 1')
     if 'enable_power_source' in bt and not 0 <= bt['enable_power_source'] <= 3:
         problems.add(where, 'enable_power_source is a PMIC GPIO power-source (0 to 3)')
+    if 'interrupt' in bt and not 1 <= bt['interrupt'] <= 987:
+        problems.add(where, 'interrupt is a GIC SPI number, 1 to 987')
     names = bt['supplies'] + [bt['rf_clock']]
     if not 1 <= len(bt['supplies']) <= 8 or len(names) != len(set(names)) or any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
         problems.add(where, 'supplies and rf_clock are distinct command database names, 1 to 8 characters; at most eight supplies')
@@ -633,11 +642,17 @@ def bluetooth_problems(where, bt, problems):
         unknown = [n for n in bt['supply_keep_on'] if n not in bt['supplies']]
         if unknown or len(bt['supply_keep_on']) != len(set(bt['supply_keep_on'])):
             problems.add(where, 'supply_keep_on lists distinct names from supplies')
-    for key in ('firmware', 'rampatch', 'nvm'):
+    for key in ('firmware', 'peri_rampatch', 'peri_nvm', 'rampatch', 'nvm'):
         if key in bt and not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', bt[key]):
             problems.add(where, f'{key} is a file or directory name of the small image: letters, digits, dot, dash, underscore')
     if ('nvm' in bt or 'firmware' in bt) and 'rampatch' not in bt:
         problems.add(where, 'nvm and firmware go with rampatch: the configuration is sent after the patch')
+    if 'peri_rampatch' in bt and not bt.get('peri_rom'):
+        problems.add(where, 'peri_rampatch requires peri_rom')
+    if 'peri_rampatch' in bt and 'rampatch' not in bt:
+        problems.add(where, 'peri_rampatch goes with rampatch: the BT firmware follows the Peri firmware')
+    if 'peri_nvm' in bt and 'peri_rampatch' not in bt:
+        problems.add(where, 'peri_nvm goes with peri_rampatch: the Peri configuration is sent after the Peri patch')
 
 
 def load_soc(path, problems):
@@ -1320,6 +1335,8 @@ def table_text(socs, boards):
                 out.append(f'\t\t\t.enable_power_source_set = true, .enable_power_source = {bt["enable_power_source"]},')
             if bt.get('peri_rom'):
                 out.append('\t\t\t.peri_rom = true,')
+            if 'interrupt' in bt:
+                out.append(f'\t\t\t.interrupt = {bt["interrupt"]},')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
@@ -1330,7 +1347,7 @@ def table_text(socs, boards):
                         keep |= 1 << idx
                 out.append(f'\t\t\t.supply_keep_on = {keep:#x},')
             out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
-            files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
+            files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'peri_rampatch', 'peri_nvm', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
         wcn = board.get('bt_wcn6750')
         if wcn:

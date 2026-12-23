@@ -332,13 +332,14 @@ struct hakios_board {
 		bool enable_power_source_set;   /* true: configure PMIC GPIO DIG_VIN_CTL (0x41) and disable pull (0x42) */
 		uint8_t enable_power_source;    /* PMIC GPIO power-source (VIN0..VIN3) when enable_power_source_set */
 		bool peri_rom;                  /* true: WCN786x Peri ROM handshake (0xFD wakeup + Peri GETVER) */
+		uint16_t interrupt;             /* optional GIC SPI number (0: poll fallback) */
 		uint8_t supply_count;
 		uint8_t supply_keep_on;         /* bitmask of supplies[] shared with other subsystems: leave enable vote on at cleanup */
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
-		/* the controller's firmware in the small image: its directory (NULL: "fw"), its patch and its configuration
-		 * (NULL: none, the controller runs its ROM) */
-		const char *firmware, *rampatch, *nvm;
+		/* the controller's firmware in the small image: its directory (NULL: "fw"), optional Peri patch/NVM (WCN786x),
+		 * and BT patch and configuration (NULL: none, the controller runs its ROM) */
+		const char *firmware, *peri_rampatch, *peri_nvm, *rampatch, *nvm;
 	} bluetooth;
 
 	/* a WCN6750's Bluetooth wired as redwood's (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial

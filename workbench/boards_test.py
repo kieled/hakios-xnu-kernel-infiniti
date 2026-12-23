@@ -369,21 +369,46 @@ class Check(Sandbox):
         boards.bluetooth_problems('bluetooth', fixture, problems)
         self.assertFalse(problems)
         for key, value in (('uart_pins', [24, 24, 26, 27]), ('votes', [1, 2]),
-                           ('clock_source', fixture['clocks'][2]), ('supply_mv', [1800]),
-                           ('supplies', ['long_resource_name']), ('wrapper', 1), ('enable_ppid', 0x301)):
+                           ('clock_source', fixture['clocks'][2]), ('clock_source', 0xfff48),
+                           ('supply_mv', [1800]),
+                           ('supplies', ['long_resource_name']), ('wrapper', 1), ('enable_ppid', 0x301),
+                           ('interrupt', 0), ('interrupt', 988)):
             bad = dict(fixture, **{key: value})
             problems = boards.Problems()
             boards.bluetooth_problems('bluetooth', bad, problems)
             self.assertTrue(problems, key)
+        ok_max_rcg = dict(fixture, clock_source=0xfff44)
+        problems = boards.Problems()
+        boards.bluetooth_problems('bluetooth', ok_max_rcg, problems)
+        self.assertFalse(problems)
+        # Peri firmware key invariants
+        for bad, reason in (
+            (dict(fixture, peri_rampatch='brhperifw20.tlv'), 'peri-rampatch requires peri-rom'),
+            (dict(fixture, peri_rom=True, peri_rampatch='brhperifw20.tlv', rampatch=None), 'peri-rampatch goes with rampatch'),
+            (dict(fixture, peri_rom=True, peri_nvm='brhperinv20.bin'), 'peri-nvm goes with peri-rampatch'),
+        ):
+            bad = {k: v for k, v in bad.items() if v is not None}
+            problems = boards.Problems()
+            boards.bluetooth_problems('bluetooth', bad, problems)
+            self.assertIn(reason, '\n'.join(problems))
         path = self.dir / 'devices/phone/board.dts'
         original = path.read_text()
-        text = boards.show_text({'bluetooth': fixture})
+        peri_bt = dict(fixture, interrupt=587, peri_rom=True, firmware='fw',
+                       peri_rampatch='brhperifw20.tlv', peri_nvm='brhperinv20.bin',
+                       rampatch='brhbtfw20.tlv', nvm='brhbtnv20.bin')
+        text = boards.show_text({'bluetooth': peri_bt})
         path.write_text(original + '/ {\n' + text + '};\n')
         self.assertEqual(self.problems(), '')
-        table = boards.table_text(*boards.load())
+        socs, found = boards.load()
+        table = boards.table_text(socs, found)
         self.assertIn('.clock_source = 0x1e77c,', table)
         self.assertIn('.supply_count = 6,', table)
         self.assertIn('.rf_clock = "C1A_E0",', table)
+        self.assertIn('.interrupt = 587,', table)
+        self.assertIn('.peri_rampatch = "brhperifw20.tlv",', table)
+        self.assertIn('.peri_nvm = "brhperinv20.bin",', table)
+        self.assertIn('brhperifw20.tlv and brhperinv20.bin; brhbtfw20.tlv and brhbtnv20.bin',
+                      boards.status_text('phone', found['phone'], socs['phone']))
         path.write_text(original.replace('"cpufreq-epss"', '"bluetooth-wcn-uart"'))
         self.assertIn('feature "bluetooth-wcn-uart" needs bluetooth { }', self.problems())
 

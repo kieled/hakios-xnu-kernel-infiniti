@@ -25,6 +25,12 @@ struct board_bt_controller {
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
 
+/*
+ * Report controller bring-up state to userland via sysctl kern.hakios.bt_state:
+ * 0 none, 1 coming up, 2 Darwin's (bluetoothd may open it), 3 identified only (bt=1), -1 failed.
+ */
+void board_bt_set_state(int state);
+
 /* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): 0, or an errno; and taken away */
 int board_bt_publish(void);
 void board_bt_unpublish(void);

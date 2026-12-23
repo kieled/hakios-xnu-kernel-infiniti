@@ -8,8 +8,11 @@
  * drivers/pinctrl/qcom/pinctrl-spmi-gpio.c and drivers/bluetooth/btqca.{c,h}.
  * Inspect before powering; refuse a non-UART SE, a busy engine, or an unsupported PMIC arbiter.
  */
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
@@ -26,10 +29,18 @@
 #include "bt_qca.h"
 #include "qcom_cc.h"
 
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+
 static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
-static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, io_macro_saved;
-static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_io_macro;
+static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, io_macro_saved, clk_sel_saved;
+static bool dfs, irq_attached, kicked;
+static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_io_macro, saved_clk_sel;
 static uint32_t tx_depth_words = 16, s_irq_seen;
+static uint32_t source_hz = 7372800u, clock_select, active_sampling = 16, active_baud = 115200u, uart_intid;
+static int rx_event;
 static uint8_t saved_enable[6];                 /* regs 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 before enable_power_source */
 static void
 gcc_lock(void)
@@ -315,6 +326,107 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
 	return false;
 }
 
+static uint32_t
+rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
+{
+	/* gcc_parent_map_0: 0 = 19.2 MHz TCXO, 1 = 600 MHz GPLL0_OUT_MAIN, 6 = 300 MHz GPLL0_OUT_EVEN */
+	static const uint32_t parent[8] = { 19200000u, 600000000u, 0, 0, 0, 0, 300000000u, 0 };
+	uint64_t hz = parent[(cfg >> 8) & 7u];
+	uint32_t divider = cfg & 0x1fu, mode = (cfg >> 12) & 3u;
+
+	if (divider) {
+		hz = (hz * 2) / (divider + 1);
+	}
+	if (mode) {
+		uint32_t n = (~not_n_minus_m & 0xffffu) + (m & 0xffffu);
+
+		if (n) {
+			hz = (hz * (m & 0xffffu)) / n;
+		}
+	}
+	return (uint32_t)hz;
+}
+
+static bool
+preset_for(uint32_t rate, unsigned sampling)
+{
+	uint32_t want = rate * sampling, best = 0, level = 0;
+
+	if (W->clock_source > 0xfff44u) {
+		hakios_say("bt-uart: clock_source %#x out of GCC window for DFSR table\n", W->clock_source);
+		return false;
+	}
+	for (uint32_t l = 0; l < 8; l++) {
+		uint32_t hz = rcg_rate(rd(RCG(0x1cu + 4u * l)), rd(RCG(0x5cu + 4u * l)), rd(RCG(0x9cu + 4u * l)));
+
+		if (hz >= want && hz % want == 0 && (best == 0 || hz < best)) {
+			best = hz;
+			level = l;
+		}
+	}
+	if (best == 0) {
+		hakios_say("bt-uart: no DFSR preset rate is a multiple of %u Hz\n", want);
+		return false;
+	}
+	source_hz = best;
+	clock_select = level;
+	return true;
+}
+
+static bool
+rcg_program_rate(uint32_t rate, unsigned sampling)
+{
+	uint32_t src = 6, m, n, hz;
+
+	/* Verified against Linux gcc-kaanapali.c ftbl_gcc_qupv3_wrap3_s5_clk_src (GPLL0_OUT_EVEN 300 MHz / MAIN 600 MHz). */
+	switch (rate * sampling) {
+	case 115200u * 16u:
+	case 115200u * 32u:
+		src = 6; m = 384u; n = 15625u; hz = 7372800u;
+		break;
+	case 3000000u * 16u:
+		src = 6; m = 4u; n = 25u; hz = 48000000u;
+		break;
+	case 3200000u * 16u:
+		src = 6; m = 64u; n = 375u; hz = 51200000u;
+		break;
+	case 3200000u * 32u:
+		src = 6; m = 128u; n = 375u; hz = 102400000u;
+		break;
+	case 4000000u * 16u:
+		src = 6; m = 16u; n = 75u; hz = 64000000u;
+		break;
+	case 8000000u * 16u:
+		src = 1; m = 16u; n = 75u; hz = 128000000u;
+		break;
+	default:
+		hakios_say("bt-uart: unsupported RCG rate %u (sampling %u)\n", rate, sampling);
+		return false;
+	}
+	if (!wait_clear(RCG(0), 1, 500)) {
+		hakios_say("bt-uart: RCG already busy\n");
+		return false;
+	}
+	if (!rcg_changed) {
+		for (unsigned i = 0; i < 5; i++) {
+			saved_rcg[i] = rd(RCG(4 * i));
+		}
+		rcg_changed = true;
+	}
+	wr(RCG(8), m);
+	wr(RCG(12), (~(n - m)) & 0xffffu);
+	wr(RCG(16), (~n) & 0xffffu);
+	wr(RCG(4), 1u | (src << 8) | (2u << 12));
+	wr(RCG(0), rd(RCG(0)) | 1u);
+	if (!wait_clear(RCG(0), 1, 500)) {
+		hakios_say("bt-uart: RCG update timed out\n");
+		return false;
+	}
+	source_hz = hz;
+	clock_select = 0;
+	return true;
+}
+
 static bool
 clocks_on(void)
 {
@@ -331,22 +443,24 @@ clocks_on(void)
 			return false;
 		}
 	}
-	if (!wait_clear(RCG(0), 1, 500)) {
-		hakios_say("bt-uart: RCG already busy\n");
+	if (W->clock_source > 0xfff44u) {
+		hakios_say("bt-uart: clock_source %#x out of GCC window\n", W->clock_source);
 		return false;
 	}
-	for (unsigned i = 0; i < 5; i++) {
-		saved_rcg[i] = rd(RCG(4 * i));
+	dfs = (rd(RCG(0x14)) & 1u) != 0;
+	if (dfs) {
+		for (uint32_t l = 0; l < 8; l++) {
+			uint32_t c = rd(RCG(0x1cu + 4u * l)), m = rd(RCG(0x5cu + 4u * l)), n = rd(RCG(0x9cu + 4u * l));
+
+			hakios_say("bt-uart: DFSR preset %u: %u Hz (cfg %#x m %#x n %#x)\n", l, rcg_rate(c, m, n), c, m, n);
+		}
+		if (!preset_for(115200u, 16u)) {
+			return false;
+		}
+		hakios_say("bt-uart: GCC clocks on, DFSR preset %u (%u Hz)\n", clock_select, source_hz);
+		return true;
 	}
-	rcg_changed = true;
-	/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
-	wr(RCG(8), 384);
-	wr(RCG(12), (~(15625u - 384)) & 0xffff);
-	wr(RCG(16), (~15625u) & 0xffff);
-	wr(RCG(4), 1 | (6 << 8) | (2 << 12));
-	wr(RCG(0), rd(RCG(0)) | 1);
-	if (!wait_clear(RCG(0), 1, 500)) {
-		hakios_say("bt-uart: RCG update timed out\n");
+	if (!rcg_program_rate(115200u, 16u)) {
 		return false;
 	}
 	hakios_say("bt-uart: GCC clocks on, SE source 7372800 Hz\n");
@@ -359,7 +473,7 @@ uart_init(unsigned sampling, bool flow)
 	uint32_t qup_ver = rd(wrapper + 4);
 	uint32_t depth_mask = (qup_ver >> 28) > 3 || ((qup_ver >> 28) == 3 && ((qup_ver >> 16) & 0xfff) >= 10) ? 0xff : 0x3f;
 	uint32_t depth = (rd(SE(0xe24)) >> 16) & depth_mask;
-	unsigned div = 7372800 / (115200 * sampling);
+	unsigned div;
 
 	if (depth < 4 || ((rd(SE(0xe24)) >> 24) & 0x3f) != 32) {
 		hakios_say("bt-uart: unsupported TX FIFO geometry %#x\n", rd(SE(0xe24)));
@@ -371,6 +485,12 @@ uart_init(unsigned sampling, bool flow)
 		hakios_say("bt-uart: unsupported RX FIFO geometry %#x\n", rd(SE(0xe28)));
 		return false;
 	}
+	if (dfs && !preset_for(115200u, sampling)) {
+		return false;
+	}
+	div = source_hz / (115200u * sampling);
+	active_sampling = sampling;
+	active_baud = 115200u;
 	tx_depth_words = depth;
 	pins_changed = true;
 	/* Peri ROM (WCN786x on QUPv3 4.x) uses board-matching pulls (CTS none, RTS down, TX up, RX none);
@@ -380,6 +500,10 @@ uart_init(unsigned sampling, bool flow)
 		gpio_configure(W->uart_pins[i], W->uart_function, W->peri_rom ? peri_pulls[i] : PULL_NONE, 2, false);
 	}
 	uart_changed = true;
+	if (!clk_sel_saved) {
+		saved_clk_sel = rd(SE(0x7c));
+		clk_sel_saved = true;
+	}
 	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
 	wr(SE(0x618), 0xffffffff);
 	wr(SE(0x648), 0xffffffff);
@@ -420,12 +544,34 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x284), 0x0004380e);
 	wr(SE(0x288), 0x000c3e0e);
 	wr(SE(0x254), 0);
-	wr(SE(0x7c), 0);
+	wr(SE(0x7c), clock_select & 7u);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
 	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
 	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, FIFOs %u/%u, RX started\n",
 	    flow ? "CTS/RTS" : "no flow control", sampling, div, depth, rx_depth);
+	return true;
+}
+
+static bool
+uart_set_baud(uint32_t rate)
+{
+	uint32_t div;
+
+	if (!(dfs ? preset_for(rate, active_sampling) : rcg_program_rate(rate, active_sampling))) {
+		return false;
+	}
+	div = source_hz / (rate * active_sampling);
+	if (div == 0) {
+		hakios_say("bt-uart: invalid divider for %u baud (source %u Hz, sampling %u)\n", rate, source_hz, active_sampling);
+		return false;
+	}
+	wr(SE(0x7c), clock_select & 7u);
+	wr(SE(0x48), (div << 4) | 1u);
+	wr(SE(0x4c), (div << 4) | 1u);
+	active_baud = rate;
+	hakios_say("bt-uart: UART switched to %u baud (source %u Hz, %s %u, divider %u)\n",
+	    rate, source_hz, dfs ? "DFSR preset" : "RCG", clock_select, div);
 	return true;
 }
 
@@ -497,13 +643,61 @@ transmit(const uint8_t *bytes, unsigned length)
 static uint32_t rx_word;
 static unsigned rx_left;
 
+static void
+uart_interrupt(__unused void *context, uint32_t intid)
+{
+	gic_v3_spi_mask(intid);
+	thread_wakeup((event_t)&rx_event);
+}
+
+static void
+uart_kick(void)
+{
+	__atomic_store_n(&kicked, true, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&rx_event);
+}
+
+static bool
+rx_waiting(void)
+{
+	return (rd(SE(0x804)) & 0x1ffffffu) != 0;
+}
+
+static void
+rx_wait(uint64_t deadline, bool first)
+{
+	uint64_t now = now_us(), rem;
+	uint32_t wait_us;
+
+	if (!irq_attached || returning) {
+		bt_wait_us(100);
+		return;
+	}
+	if (now >= deadline) {
+		return;
+	}
+	rem = deadline - now;
+	wait_us = rem > 0xffffffffu ? 0xffffffffu : (uint32_t)rem;
+	wr(SE(0x648), 0xffffffffu);
+	wr(SE(0x618), 0xffffffffu);
+	assert_wait_timeout((event_t)&rx_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
+	gic_v3_spi_unmask(uart_intid);
+	if (rx_waiting() || (first && __atomic_load_n(&kicked, __ATOMIC_ACQUIRE))) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		gic_v3_spi_mask(uart_intid);
+		return;
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+	gic_v3_spi_mask(uart_intid);
+}
+
 /*
  * A byte from the controller: one the FIFO's last word still holds whatever the time, else one that comes before
  * DEADLINE. (The deadline is the wait's measure: a count of tries was, and gave up after half a second whatever the
  * deadline said. The tries left are a backstop for a clock that does not move.)
  */
 static bool
-receive_byte(uint8_t *byte, uint64_t deadline)
+receive_byte_ex(uint8_t *byte, uint64_t deadline, bool first)
 {
 	static unsigned said;
 
@@ -550,12 +744,21 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 				continue;
 			}
 		}
+		if (first && __atomic_load_n(&kicked, __ATOMIC_ACQUIRE)) {
+			return false;
+		}
 		if (now_us() >= deadline) {
 			return false;
 		}
-		sleep_us(100);
+		rx_wait(deadline, first);
 	}
 	return false;
+}
+
+static bool
+receive_byte(uint8_t *byte, uint64_t deadline)
+{
+	return receive_byte_ex(byte, deadline, false);
 }
 
 /* What the engine and its lines say, for a log read afterwards. */
@@ -662,36 +865,116 @@ version_event(const uint8_t *event, unsigned length)
 	return true;
 }
 
+/* Qualcomm in-band sleep single-byte indicators between packets (hci_qca.c). */
+#define IBS_SLEEP_IND           0xfeu
+#define IBS_WAKE_IND            0xfdu
+#define IBS_WAKE_ACK            0xfcu
+static unsigned ibs_sleeps, ibs_wakes, qca_log_packets;
+/*
+ * Once a runtime packet (or runtime IBS WAKE_ACK) has gone out in part, the controller takes what comes next
+ * for the rest of it: its framing is lost, and nothing more is sent to it until a restart.
+ */
+static bool tx_lost;
+
+static bool
+in_band_sleep(uint8_t byte, bool runtime)
+{
+	static const uint8_t ack = IBS_WAKE_ACK;
+
+	switch (byte) {
+	case IBS_SLEEP_IND:
+		if (ibs_sleeps++ < 3 || ibs_sleeps % 1000 == 0) {
+			hakios_say("bt-uart: controller SLEEP_IND (%u so far, %u WAKE_INDs answered)\n", ibs_sleeps, ibs_wakes);
+		}
+		return true;
+	case IBS_WAKE_IND:
+		ibs_wakes++;
+		if (runtime) {
+			if (!tx_lost && !transmit(&ack, 1)) {
+				tx_lost = true;
+				hakios_say("bt-uart: IBS WAKE_ACK failed: the controller is out of step and is sent nothing more\n");
+			}
+		} else {
+			(void)transmit(&ack, 1);
+		}
+		return true;
+	case IBS_WAKE_ACK:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* One H4 event from the controller by DEADLINE, into EVENT (258 bytes), logged when SAID: its length; 0 when none
- * came in time; -1 when what came is not an event. */
+ * came in time; -1 when what came is not an event. Transparently handles IBS bytes and QCA debug log ACL (0x2edc). */
 static int
 receive_event(uint8_t *event, uint64_t deadline, bool said)
 {
-	unsigned length = 3;
+	for (unsigned skipped = 0; skipped < 64; skipped++) {
+		uint8_t b = 0;
+		unsigned length = 3, ibs = 0;
 
-	for (unsigned i = 0; i < length; i++) {
-		if (!receive_byte(&event[i], deadline)) {
-			return 0;
+		for (;;) {
+			if (ibs >= 64 || (ibs > 0 && now_us() >= deadline) || !receive_byte(&b, deadline)) {
+				return 0;
+			}
+			if (!in_band_sleep(b, false)) {
+				break;
+			}
+			ibs++;
 		}
-		if (i == 0 && event[0] != 4) {
-			hakios_say("bt-uart: unexpected H4 packet type %#x\n", event[0]);
+
+		if (b == BT_H4_ACL) {
+			uint8_t hdr[4];
+
+			if (!receive_byte(&hdr[0], deadline) || !receive_byte(&hdr[1], deadline)) {
+				hakios_say("bt-uart: unexpected H4 packet type %#x\n", b);
+				return -1;
+			}
+			if (hdr[0] == 0xdcu && hdr[1] == 0x2eu) {
+				if (!receive_byte(&hdr[2], deadline) || !receive_byte(&hdr[3], deadline)) {
+					return 0;
+				}
+				unsigned dlen = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
+				uint8_t trash;
+
+				for (unsigned i = 0; i < dlen; i++) {
+					if (!receive_byte(&trash, deadline)) {
+						return 0;
+					}
+				}
+				qca_log_packets++;
+				continue;
+			}
+			hakios_say("bt-uart: unexpected H4 packet type %#x\n", b);
 			return -1;
 		}
-		if (i == 2) {
-			length += event[2];
+		if (b != BT_H4_EVENT) {
+			hakios_say("bt-uart: unexpected H4 packet type %#x\n", b);
+			return -1;
 		}
-	}
-	/* Log bounded chunks so neither log's line buffer can truncate an event. */
-	for (unsigned i = 0; said && i < length; i += 16) {
-		char line[16 * 3 + 1];
-		unsigned at = 0;
+		event[0] = b;
+		for (unsigned i = 1; i < length; i++) {
+			if (!receive_byte(&event[i], deadline)) {
+				return 0;
+			}
+			if (i == 2) {
+				length += event[2];
+			}
+		}
+		/* Log bounded chunks so neither log's line buffer can truncate an event. */
+		for (unsigned i = 0; said && i < length; i += 16) {
+			char line[16 * 3 + 1];
+			unsigned at = 0;
 
-		for (unsigned j = i; j < length && j < i + 16; j++) {
-			at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", event[j]);
+			for (unsigned j = i; j < length && j < i + 16; j++) {
+				at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", event[j]);
+			}
+			hakios_say("bt-uart: H4 event +%u: %s\n", i, line);
 		}
-		hakios_say("bt-uart: H4 event +%u: %s\n", i, line);
+		return (int)length;
 	}
-	return (int)length;
+	return 0;
 }
 
 static bool
@@ -737,7 +1020,7 @@ peri_wakeup(void)
 		if (!transmit(&wake_ind, 1)) {
 			return false;
 		}
-		while (receive_byte(&b, deadline)) {
+		for (unsigned n = 0; n < 64 && now_us() < deadline && receive_byte(&b, deadline); n++) {
 			if (b == 0xfc) {
 				hakios_say("bt-uart: Peri WAKE_ACK (0xfc) on attempt %u\n", attempt);
 				return true;
@@ -754,12 +1037,121 @@ peri_wakeup(void)
 	return false;
 }
 
+/* Read one Peri (0x34) or H4 (0x04) event by DEADLINE; returns length, 0 on timeout, -1 on framing error. */
+static int
+peri_receive_event(uint8_t *evt, unsigned room, uint64_t deadline, bool said)
+{
+	for (unsigned tries = 0; tries < 32; tries++) {
+		uint8_t b = 0;
+		unsigned length;
+
+		if ((tries > 0 && now_us() >= deadline) || !receive_byte(&b, deadline)) {
+			return 0;
+		}
+		if (in_band_sleep(b, false)) {
+			continue;
+		}
+		evt[0] = b;
+		if (b == BT_QCA_PERI_EVT_PKT) {
+			length = 4;
+			for (unsigned i = 1; i < length; i++) {
+				if (!receive_byte(&evt[i], deadline)) {
+					hakios_say("bt-uart: Peri event truncated after %u of %u bytes\n", i, length);
+					return -1;
+				}
+				if (i == 3) {
+					length = 4u + evt[3];
+					if (length > room) {
+						hakios_say("bt-uart: Peri event too long (%u bytes)\n", length);
+						return -1;
+					}
+				}
+			}
+			for (unsigned i = 0; said && i < length; i += 16) {
+				char line[16 * 3 + 1];
+				unsigned at = 0;
+
+				for (unsigned j = i; j < length && j < i + 16; j++) {
+					at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", evt[j]);
+				}
+				hakios_say("bt-uart: Peri event +%u: %s\n", i, line);
+			}
+			return (int)length;
+		}
+		if (b == BT_H4_EVENT) {
+			length = 3;
+			for (unsigned i = 1; i < length; i++) {
+				if (!receive_byte(&evt[i], deadline)) {
+					return -1;
+				}
+				if (i == 2) {
+					length = 3u + evt[2];
+					if (length > room) {
+						return -1;
+					}
+				}
+			}
+			for (unsigned i = 0; said && i < length; i += 16) {
+				char line[16 * 3 + 1];
+				unsigned at = 0;
+
+				for (unsigned j = i; j < length && j < i + 16; j++) {
+					at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", evt[j]);
+				}
+				hakios_say("bt-uart: H4 event (during Peri) +%u: %s\n", i, line);
+			}
+			return (int)length;
+		}
+		hakios_say("bt-uart: unexpected Peri rx byte %#x\n", b);
+	}
+	return 0;
+}
+
+static bool
+peri_wait_cc(uint16_t opcode, uint8_t subop, uint8_t *status, unsigned timeout_ms, bool said)
+{
+	uint8_t evt[260];
+	uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ull;
+
+	for (unsigned n = 0; n < 32; n++) {
+		int len = peri_receive_event(evt, sizeof(evt), deadline, said);
+
+		if (len <= 0) {
+			break;
+		}
+		if (bt_qca_peri_cc(evt, (unsigned)len, opcode, subop, status)) {
+			return true;
+		}
+	}
+	hakios_say("bt-uart: Peri CC timeout for opcode %#x subop %#x (%u ms)\n", opcode, subop, timeout_ms);
+	return false;
+}
+
+static bool
+peri_wait_async(uint8_t kind, uint8_t *b6, uint8_t *b7, unsigned timeout_ms)
+{
+	uint8_t evt[260];
+	uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ull;
+
+	for (unsigned n = 0; n < 32; n++) {
+		int len = peri_receive_event(evt, sizeof(evt), deadline, true);
+
+		if (len <= 0) {
+			break;
+		}
+		if (bt_qca_peri_async(evt, (unsigned)len, kind, b6, b7)) {
+			return true;
+		}
+	}
+	hakios_say("bt-uart: Peri async event %#x timed out (%u ms)\n", kind, timeout_ms);
+	return false;
+}
+
 static bool
 peri_getver(void)
 {
 	/* PeriPatchVerReq (opcode 0xfff0, len 2, subop 0x05 = GETVER, subsys 0x00 = Peri). */
 	static const uint8_t cmd[] = { 0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00 };
-	static const uint8_t wake_ack = 0xfc;
 	uint8_t evt[260];
 	uint64_t deadline;
 
@@ -769,82 +1161,20 @@ peri_getver(void)
 	}
 	deadline = now_us() + 300000;
 	for (unsigned tries = 0; tries < 16; tries++) {
-		uint8_t b = 0;
-		unsigned length = 4;
+		int len = peri_receive_event(evt, sizeof(evt), deadline, true);
+		struct bt_qca_version v = { 0 };
 
-		if (!receive_byte(&b, deadline)) {
+		if (len <= 0) {
 			break;
 		}
-		if (b == 0xfc || b == 0xfe) {
-			continue;
+		if (bt_qca_peri_getver_answer(evt, (unsigned)len, &v)) {
+			hakios_say("bt-uart: Peri product id %#x, patch version %#x, ROM version %#x, SoC id %#x\n",
+			    v.product, v.patch, v.rom, v.soc_id);
+			return true;
 		}
-		if (b == 0xfd) {
-			(void)transmit(&wake_ack, 1);
-			continue;
+		if (evt[0] == BT_H4_EVENT && version_event(evt, (unsigned)len)) {
+			return true;
 		}
-		evt[0] = b;
-		if (b == 0x34) {
-			for (unsigned i = 1; i < length; i++) {
-				if (!receive_byte(&evt[i], deadline)) {
-					hakios_say("bt-uart: Peri event truncated after %u of %u bytes\n", i, length);
-					return false;
-				}
-				if (i == 3) {
-					length = 4 + evt[3];
-					if (length > sizeof(evt)) {
-						hakios_say("bt-uart: Peri event too long (%u bytes)\n", length);
-						return false;
-					}
-				}
-			}
-			for (unsigned i = 0; i < length; i += 16) {
-				char line[16 * 3 + 1];
-				unsigned at = 0;
-
-				for (unsigned j = i; j < length && j < i + 16; j++) {
-					at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", evt[j]);
-				}
-				hakios_say("bt-uart: Peri event +%u: %s\n", i, line);
-			}
-			/* PeriPatchDLManager::GetVsHciEvent / ProcessPeriEdlPatchEvt layout. */
-			if (length >= 24 && evt[1] == 0x00 && evt[2] == 0xff && evt[5] == 0x01 &&
-			    evt[7] == 0xf0 && evt[8] == 0xff && evt[9] == 0x00 && evt[10] == 0x05) {
-				uint32_t product = little32(evt + 12);
-				uint16_t patch = (uint16_t)(evt[16] | (evt[17] << 8));
-				uint16_t rom = (uint16_t)(evt[18] | (evt[19] << 8));
-				uint32_t soc = little32(evt + 20);
-
-				hakios_say("bt-uart: Peri product id %#x, patch version %#x, ROM version %#x, SoC id %#x\n",
-				    product, patch, rom, soc);
-				return true;
-			}
-			continue;
-		}
-		if (b == 0x04) {
-			length = 3;
-			for (unsigned i = 1; i < length; i++) {
-				if (!receive_byte(&evt[i], deadline)) {
-					return false;
-				}
-				if (i == 2) {
-					length = 3 + evt[2];
-				}
-			}
-			for (unsigned i = 0; i < length; i += 16) {
-				char line[16 * 3 + 1];
-				unsigned at = 0;
-
-				for (unsigned j = i; j < length && j < i + 16; j++) {
-					at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", evt[j]);
-				}
-				hakios_say("bt-uart: H4 event (during Peri) +%u: %s\n", i, line);
-			}
-			if (version_event(evt, length)) {
-				return true;
-			}
-			continue;
-		}
-		hakios_say("bt-uart: unexpected Peri rx byte %#x\n", b);
 	}
 	hakios_say("bt-uart: Peri GETVER timed out (300 ms budget)\n");
 	return false;
@@ -853,6 +1183,24 @@ peri_getver(void)
 /* ---- the firmware: the patch to the controller's ROM and its configuration (board/bt_qca.h) ------------------- */
 
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);     /* board/image.c */
+
+static uint8_t nvm_buf[16384];
+
+/* Read /chosen mac-address-bluetooth0 (MSB-first) if populated by the loader. */
+static bool
+darwin_address(uint8_t address[6])
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "mac-address-bluetooth0", &value, &size) != kSuccess || size < 6) {
+		return false;
+	}
+	memcpy(address, value, 6);
+	return (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) != 0;
+}
 
 /* The controller's answer to segment NUMBER: true when it took it. Other events before it are passed over (at most
  * 16, within 2 s: a segment of the patch is written into the controller's RAM before it answers). */
@@ -879,22 +1227,13 @@ wait_segment(uint32_t number)
 	return false;
 }
 
-/* The file NAME of the board's firmware directory sent to the controller, in segments: true when all were taken */
 static bool
-download(const char *name)
+download_bytes(const char *directory, const char *name, const uint8_t *data, uint64_t size)
 {
-	const char *directory = W->firmware != NULL ? W->firmware : "fw";
-	uint64_t size = 0;
-	const uint8_t *data = hakios_image_file(directory, name, &size, NULL);
 	static uint8_t command[BT_QCA_COMMAND_MOST];
 	struct bt_qca_file f;
 	uint32_t count;
 
-	if (data == NULL) {
-		hakios_say("bt-uart: no /%s/%s in the RAM disks: the controller's firmware is taken from the phone's own "
-		    "vendor/firmware (bluetooth { } names it)\n", directory, name);
-		return false;
-	}
 	f = bt_qca_identify(data, size > 0xffffffffu ? 0 : (uint32_t)size);
 	if (f.kind == BT_QCA_NOT_ONE) {
 		hakios_say("bt-uart: /%s/%s (%llu bytes) is neither a TLV file nor an ELF one\n", directory, name, (unsigned long long)size);
@@ -919,6 +1258,307 @@ download(const char *name)
 	return true;
 }
 
+/* The file NAME of the board's firmware directory sent to the controller, in segments: true when all were taken */
+static bool
+download(const char *name)
+{
+	const char *directory = W->firmware != NULL ? W->firmware : "fw";
+	uint64_t size = 0;
+	const uint8_t *data = hakios_image_file(directory, name, &size, NULL);
+
+	if (data == NULL) {
+		hakios_say("bt-uart: no /%s/%s in the RAM disks: the controller's firmware is taken from the phone's own "
+		    "vendor/firmware (bluetooth { } names it)\n", directory, name);
+		return false;
+	}
+	return download_bytes(directory, name, data, size);
+}
+
+static bool
+download_bt_nvm(const char *name, uint8_t baud_code)
+{
+	const char *directory = W->firmware != NULL ? W->firmware : "fw";
+	uint64_t size = 0;
+	const uint8_t *data = hakios_image_file(directory, name, &size, NULL);
+	uint8_t address[6];
+	char said[256];
+	int changed;
+
+	if (data == NULL || size > sizeof(nvm_buf)) {
+		hakios_say("bt-uart: no /%s/%s in the RAM disks (or > %u bytes)\n", directory, name, (unsigned)sizeof(nvm_buf));
+		return false;
+	}
+	memcpy(nvm_buf, data, (size_t)size);
+	changed = bt_qca_nvm_fit(nvm_buf, (uint32_t)size, baud_code, darwin_address(address) ? address : NULL, said, sizeof(said));
+	if (changed < 0) {
+		hakios_say("bt-uart: /%s/%s is not a valid Qualcomm NVM\n", directory, name);
+		return false;
+	}
+	hakios_say("bt-uart: /%s/%s patched (%d tags): %s\n", directory, name, changed, said);
+	return download_bytes(directory, name, nvm_buf, size);
+}
+
+/* Download a Peri TLV rampatch or NVM using Peri framing (0x31 00 f0 ff ... 06 00). */
+static bool
+peri_download(const char *name, bool is_nvm, uint8_t baud_code)
+{
+	const char *directory = W->firmware != NULL ? W->firmware : "fw";
+	static uint8_t command[BT_QCA_PERI_COMMAND_MOST];
+	uint64_t size = 0;
+	const uint8_t *data = hakios_image_file(directory, name, &size, NULL);
+	struct bt_qca_file f;
+	uint32_t count;
+
+	if (data == NULL) {
+		hakios_say("bt-uart: no /%s/%s in the RAM disks\n", directory, name);
+		return false;
+	}
+	if (is_nvm) {
+		char said[256];
+		int changed;
+
+		if (size > sizeof(nvm_buf)) {
+			hakios_say("bt-uart: /%s/%s (%llu bytes) exceeds %u byte NVM buffer\n",
+			    directory, name, (unsigned long long)size, (unsigned)sizeof(nvm_buf));
+			return false;
+		}
+		memcpy(nvm_buf, data, (size_t)size);
+		changed = bt_qca_nvm_fit(nvm_buf, (uint32_t)size, baud_code, NULL, said, sizeof(said));
+		if (changed < 0) {
+			hakios_say("bt-uart: /%s/%s is not a valid Qualcomm Peri NVM\n", directory, name);
+			return false;
+		}
+		hakios_say("bt-uart: /%s/%s patched (%d tags): %s\n", directory, name, changed, said);
+		data = nvm_buf;
+	}
+	f = bt_qca_identify(data, size > 0xffffffffu ? 0 : (uint32_t)size);
+	if (f.kind == BT_QCA_NOT_ONE) {
+		hakios_say("bt-uart: /%s/%s (%llu bytes) is not a valid Peri TLV\n", directory, name, (unsigned long long)size);
+		return false;
+	}
+	count = bt_qca_segments((uint32_t)size);
+	hakios_say("bt-uart: sending Peri /%s/%s: %s, %llu bytes in %u segments (download mode %u, product %#x, ROM build %#x, "
+	    "patch %#x)\n", directory, name, f.kind == BT_QCA_PATCH ? "a TLV patch" : "a TLV configuration",
+	    (unsigned long long)size, count, f.mode, f.product, f.rom_build, f.patch_version);
+	for (uint32_t i = 0; i < count; i++) {
+		unsigned n = bt_qca_peri_segment(command, sizeof(command), data, (uint32_t)size, i);
+
+		if (n == 0 || !transmit(command, n)) {
+			hakios_say("bt-uart: Peri segment %u of /%s/%s not sent\n", i, directory, name);
+			return false;
+		}
+		if (bt_qca_answered(f.mode, (uint32_t)size, i)) {
+			uint8_t status = 0xff;
+
+			if (!peri_wait_cc(BT_QCA_PERI_OP_PATCH, BT_QCA_PERI_SUB_TLV, &status, 2000, false) ||
+			    status != BT_QCA_PERI_STATUS_OK) {
+				hakios_say("bt-uart: Peri segment %u refused (status %#x)\n", i, status);
+				return false;
+			}
+		}
+	}
+	hakios_say("bt-uart: Peri /%s/%s taken\n", directory, name);
+	return true;
+}
+
+static bool
+peri_set_baud(uint32_t target_baud, uint8_t baud_code)
+{
+	uint8_t cmd[16];
+	uint8_t params[2] = { BT_QCA_PERI_SUB_BAUD, baud_code };
+	uint8_t status = 0xff;
+	unsigned n;
+
+	if (target_baud == active_baud) {
+		return true;
+	}
+	n = bt_qca_peri_command(cmd, sizeof(cmd), BT_QCA_PERI_OP_CTRL, params, sizeof(params));
+	hakios_say("bt-uart: switching Peri UART baud %u -> %u (code %#x)\n", active_baud, target_baud, baud_code);
+	wr(SE(0x2ac), (1u << 31) | (1u << 1));          /* manual RFR not-ready during baud change */
+	if (n == 0 || !transmit(cmd, n)) {
+		wr(SE(0x2ac), 0);
+		return false;
+	}
+	sleep_ms(20);                                   /* QTI HAL SetPeriBaudRateReq delay */
+	if (!uart_set_baud(target_baud)) {
+		wr(SE(0x2ac), 0);
+		return false;
+	}
+	uart_stop_rx();
+	wr(SE(0x630), START);
+	wr(SE(0x2ac), 0);
+	if (!peri_wait_cc(BT_QCA_PERI_OP_CTRL, BT_QCA_PERI_SUB_BAUD, &status, 500, true) ||
+	    status != BT_QCA_PERI_STATUS_BAUD_OK) {
+		hakios_say("bt-uart: Peri baud switch rejected (status %#x, expected 0x1)\n", status);
+		return false;
+	}
+	hakios_say("bt-uart: Peri baud %u confirmed\n", target_baud);
+	return true;
+}
+
+static bool
+wait_hci_cc(uint16_t opcode, uint8_t event[258], unsigned *len_out, unsigned timeout_ms, bool said)
+{
+	uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ull;
+
+	for (unsigned n = 0; n < 32; n++) {
+		int len = receive_event(event, deadline, said);
+
+		if (len <= 0) {
+			break;
+		}
+		if (len >= 7 && event[1] == 0x0e && event[4] == (uint8_t)opcode && event[5] == (uint8_t)(opcode >> 8)) {
+			if (len_out != NULL) {
+				*len_out = (unsigned)len;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Full WCN786x Peri -> BT firmware bring-up:
+ *   Peri baud switch -> Arbitrate(0) -> Peri rampatch + NVM -> PeriReset (+ async) ->
+ *   IBS wakeup -> ActivateSS(BT) (+ async) -> BT EDL GETVER -> BT rampatch + NVM ->
+ *   disable QCA logging -> HCI_Reset -> Read Local Version & BD_ADDR.
+ */
+static bool
+peri_firmware(uint32_t target_baud)
+{
+	static const uint8_t bt_getver[] = { 1, 0x00, 0xfc, 1, BT_QCA_VERSION_REQUEST };
+	static const uint8_t log_off[] = { 1, (uint8_t)BT_QCA_LOGGING_OPCODE, (uint8_t)(BT_QCA_LOGGING_OPCODE >> 8), 2, 0x14, 0x00 };
+	static const uint8_t hci_reset[] = { 1, 0x03, 0x0c, 0 };
+	static const uint8_t read_ver[] = { 1, 0x01, 0x10, 0 };
+	static const uint8_t read_bd[] = { 1, 0x09, 0x10, 0 };
+	uint8_t cmd[16], evt[258];
+	uint8_t baud_code = BT_QCA_BAUD_115200, status = 0xff, b6 = 0, b7 = 0;
+	bool need_peri_patch = false;
+	unsigned n, len = 0;
+
+	if (!bt_qca_baud_code(target_baud, &baud_code)) {
+		hakios_say("bt-uart: bt_baud=%u unsupported; staying at 115200\n", target_baud);
+		target_baud = 115200u;
+		baud_code = BT_QCA_BAUD_115200;
+	}
+	if (!peri_set_baud(target_baud, baud_code)) {
+		return false;
+	}
+	/* Arbitrate(ss=0): determine whether Peri needs patching. */
+	for (unsigned attempt = 0; attempt < 5; attempt++) {
+		uint8_t arb_p[3] = { BT_QCA_PERI_SUB_ARB, 0x00, 0x00 };
+
+		n = bt_qca_peri_command(cmd, sizeof(cmd), BT_QCA_PERI_OP_PATCH, arb_p, sizeof(arb_p));
+		status = 0xff;
+		if (n == 0 || !transmit(cmd, n) ||
+		    !peri_wait_cc(BT_QCA_PERI_OP_PATCH, BT_QCA_PERI_SUB_ARB, &status, 1000, true)) {
+			return false;
+		}
+		if (status == BT_QCA_PERI_STATUS_OK) {
+			need_peri_patch = true;
+			break;
+		}
+		if (status == BT_QCA_PERI_STATUS_DONE) {
+			hakios_say("bt-uart: Peri already patched (status 0x17)\n");
+			need_peri_patch = false;
+			break;
+		}
+		if (status == BT_QCA_PERI_STATUS_BUSY && attempt + 1 < 5) {
+			hakios_say("bt-uart: Peri arbitrate busy (0x0b); retrying\n");
+			sleep_ms(50);
+			continue;
+		}
+		hakios_say("bt-uart: Peri arbitrate failed (status %#x)\n", status);
+		return false;
+	}
+	if (need_peri_patch) {
+		uint8_t rst_p[1] = { BT_QCA_PERI_SUB_RESET };
+
+		if (!peri_download(W->peri_rampatch, false, baud_code)) {
+			return false;
+		}
+		if (W->peri_nvm != NULL && !peri_download(W->peri_nvm, true, baud_code)) {
+			return false;
+		}
+		n = bt_qca_peri_command(cmd, sizeof(cmd), BT_QCA_PERI_OP_CTRL, rst_p, sizeof(rst_p));
+		status = 0xff;
+		hakios_say("bt-uart: sending PeriReset\n");
+		if (n == 0 || !transmit(cmd, n) ||
+		    !peri_wait_cc(BT_QCA_PERI_OP_CTRL, BT_QCA_PERI_SUB_RESET, &status, 1000, true) ||
+		    status != BT_QCA_PERI_STATUS_OK) {
+			hakios_say("bt-uart: PeriReset failed (status %#x)\n", status);
+			return false;
+		}
+		if (!peri_wait_async(BT_QCA_PERI_EVT_PATCH, &b6, &b7, 2000) ||
+		    b6 != BT_QCA_PERI_STATUS_OK || b7 != 0x00u) {
+			hakios_say("bt-uart: PeriReset async patch notify failed (status %#x subsys %#x)\n", b6, b7);
+			return false;
+		}
+		hakios_say("bt-uart: PeriReset complete (subsys %#x)\n", b7);
+		if (!peri_wakeup()) {
+			return false;
+		}
+	}
+	/* ActivateSS(ss=1 BT, action=1 activate). */
+	{
+		uint8_t act_p[3] = { BT_QCA_PERI_SUB_ACT, 0x01, 0x01 };
+
+		n = bt_qca_peri_command(cmd, sizeof(cmd), BT_QCA_PERI_OP_CTRL, act_p, sizeof(act_p));
+		status = 0xff;
+		hakios_say("bt-uart: sending ActivateSS(BT)\n");
+		if (n == 0 || !transmit(cmd, n) ||
+		    !peri_wait_cc(BT_QCA_PERI_OP_CTRL, BT_QCA_PERI_SUB_ACT, &status, 1000, true)) {
+			return false;
+		}
+		if (status == BT_QCA_PERI_STATUS_DONE) {
+			hakios_say("bt-uart: BT subsystem already active (0x17)\n");
+		} else if (status == BT_QCA_PERI_STATUS_OK) {
+			if (!peri_wait_async(BT_QCA_PERI_EVT_ACT, &b6, &b7, 2000) ||
+			    b6 != 0x01u || b7 != 0x01u) {
+				hakios_say("bt-uart: ActivateSS(BT) async failed (subsys %#x state %#x)\n", b6, b7);
+				return false;
+			}
+			hakios_say("bt-uart: ActivateSS(BT) async complete (subsys %#x state %#x)\n", b6, b7);
+		} else {
+			hakios_say("bt-uart: ActivateSS(BT) failed (status %#x)\n", status);
+			return false;
+		}
+	}
+	/* BT subsystem is now active on standard H4 at active_baud. */
+	hakios_say("bt-uart: sending BT EDL_PATCH_GETVER\n");
+	if (!transmit(bt_getver, sizeof(bt_getver)) || !wait_event(true, 1000)) {
+		return false;
+	}
+	if (!download(W->rampatch)) {
+		return false;
+	}
+	sleep_ms(10);
+	if (W->nvm != NULL && !download_bt_nvm(W->nvm, baud_code)) {
+		return false;
+	}
+	if (!transmit(log_off, sizeof(log_off)) || !wait_hci_cc(BT_QCA_LOGGING_OPCODE, evt, &len, 500, false)) {
+		hakios_say("bt-uart: QCA logging disable unanswered (continuing)\n");
+	}
+	if (qca_log_packets) {
+		hakios_say("bt-uart: skipped %u QCA debug log ACL packets during bring-up\n", qca_log_packets);
+	}
+	hakios_say("bt-uart: sending HCI_Reset after the firmware\n");
+	if (!transmit(hci_reset, sizeof(hci_reset)) || !wait_event(false, 2000)) {
+		return false;
+	}
+	if (transmit(read_ver, sizeof(read_ver)) && wait_hci_cc(0x1001u, evt, &len, 500, false) &&
+	    len >= 15 && evt[6] == 0) {
+		hakios_say("bt-uart: local version: HCI %u rev %#x, LMP %u subver %#x, mfr %#x\n",
+		    evt[7], evt[8] | (evt[9] << 8), evt[10], evt[13] | (evt[14] << 8), evt[11] | (evt[12] << 8));
+	}
+	if (transmit(read_bd, sizeof(read_bd)) && wait_hci_cc(0x1009u, evt, &len, 500, false) &&
+	    len >= 13 && evt[6] == 0) {
+		hakios_say("bt-uart: BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x\n",
+		    evt[12], evt[11], evt[10], evt[9], evt[8], evt[7]);
+	}
+	return true;
+}
+
 /* The patch, then the configuration, then HCI_Reset, after which the controller runs what it was given */
 static bool
 firmware(void)
@@ -936,6 +1576,11 @@ firmware(void)
 static void
 bt_cleanup(void)
 {
+	if (irq_attached) {
+		gic_v3_spi_mask(uart_intid);
+		gic_v3_spi_detach(uart_intid);
+		irq_attached = false;
+	}
 	if (enable_changed) {
 		(void)pmic_write(0x44, 0);
 		if (W->enable_power_source_set) {
@@ -959,6 +1604,10 @@ bt_cleanup(void)
 		if (io_macro_saved) {
 			wr(SE(0x240), saved_io_macro);
 			io_macro_saved = false;
+		}
+		if (clk_sel_saved) {
+			wr(SE(0x7c), saved_clk_sel);
+			clk_sel_saved = false;
 		}
 		wr(SE(0x48), 0);
 		wr(SE(0x4c), 0);
@@ -1007,12 +1656,6 @@ bt_cleanup(void)
 
 /* ---- bt=2: the controller, once it has answered, Darwin's (board/bt_host.c carries the packets) ------------- */
 
-/*
- * Once a packet has gone out in part, the controller takes what comes next for the rest of it: its framing is lost, and
- * nothing more is sent to it (Bluetooth stops until a restart) rather than commands it would read wrong.
- */
-static bool tx_lost;
-
 static int
 controller_send(const uint8_t *h4, unsigned length)
 {
@@ -1054,10 +1697,21 @@ static int
 controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 {
 	uint64_t deadline = now_us() + wait_ms * 1000ull;
-	unsigned have = 0, length = 0, header;
+	unsigned have = 0, length = 0, header, ibs = 0;
 
-	if (room < 5 || !receive_byte(&h4[0], deadline)) {
+	if (room < 5) {
 		return 0;
+	}
+	for (;;) {
+		if (ibs >= 64 || (ibs > 0 && (now_us() >= deadline || __atomic_load_n(&kicked, __ATOMIC_ACQUIRE))) ||
+		    !receive_byte_ex(&h4[0], deadline, true)) {
+			__atomic_store_n(&kicked, false, __ATOMIC_RELEASE);
+			return 0;
+		}
+		if (!in_band_sleep(h4[0], true)) {
+			break;
+		}
+		ibs++;
 	}
 	have = 1;
 	/* (what a controller sends: ACL 2, SCO 3, an event 4, ISO 5; its header has the length) */
@@ -1081,8 +1735,12 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	return (int)have;
 }
 
-static const struct board_bt_controller qualcomm_uart = {
+static const struct board_bt_controller qualcomm_uart_poll = {
 	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive,
+};
+
+static const struct board_bt_controller qualcomm_uart_irq = {
+	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive, .kick = uart_kick,
 };
 
 void
@@ -1101,12 +1759,15 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 {
 	const struct hakios_board *b = hakios_board();
 	int mode = 0, fw = 1;
+	uint32_t target_baud = W->peri_rom ? 3200000u : 115200u;
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
 	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
 
 	PE_parse_boot_argn("bt", &mode, sizeof(mode));
 	/* bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names */
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
+	/* bt_baud=N: UART speed after Peri GETVER on peri-rom boards (default 3200000; 115200 stays at ROM speed) */
+	PE_parse_boot_argn("bt_baud", &target_baud, sizeof(target_baud));
 	se = ml_io_map(W->serial_engine, 0x4000);
 	wrapper = ml_io_map(W->wrapper, 0x1000);
 	gcc = ml_io_map(b->clocks.gcc, 0x100000);
@@ -1115,9 +1776,15 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
 	if (!se || !wrapper || !gcc || !tlmm || !db || !rsc_base) {
 		hakios_say("bt-uart: mapping failed\n");
+		if (mode != -1) {
+			board_bt_set_state(-1);
+		}
 		goto done;
 	}
 	if (!inspect() || mode == -1) {
+		if (mode != -1) {
+			board_bt_set_state(-1);
+		}
 		goto done;
 	}
 	if (!supplies_on() || (!W->peri_rom && !release_reset()) || !clocks_on() || (!engine_looked_at && !engine_ready())) {
@@ -1198,7 +1865,18 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			goto failed;
 		}
 	}
-	if (mode == 2 && W->rampatch != NULL && fw) {
+	if (mode == 2 && W->peri_rom) {
+		if (!fw || W->peri_rampatch == NULL || W->rampatch == NULL) {
+			hakios_say("bt-uart: Peri ROM requires firmware and BT subsystem activation for bt=2%s\n",
+			    !fw ? " (bt_fw=0 unsupported)" : " (missing peri-rampatch or rampatch)");
+			goto failed;
+		}
+		if (!peri_firmware(target_baud)) {
+			hakios_say("bt-uart: the firmware was not taken\n");
+			goto failed;
+		}
+		hakios_say("bt-uart: identification complete; the firmware taken\n");
+	} else if (mode == 2 && W->rampatch != NULL && fw) {
 		if (!firmware()) {
 			hakios_say("bt-uart: the firmware was not taken\n");
 			goto failed;
@@ -1209,18 +1887,39 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		    " (bluetooth { } names none: the controller runs its ROM)" : " (bt_fw=0)");
 	}
 	if (mode == 2) {
-		int error = board_bt_start(&qualcomm_uart);
+		const struct board_bt_controller *ctrl = &qualcomm_uart_poll;
+		int error;
 
+		if (W->interrupt != 0) {
+			uart_intid = 32u + W->interrupt;
+			wr(SE(0x810), 2);
+			wr(SE(0x614), 0x7fc0007fu & ~(1u << 30));
+			wr(SE(0x618), 0xffffffffu);
+			wr(SE(0x648), 0xffffffffu);
+			if (gic_v3_spi_attach(uart_intid, false, uart_interrupt, NULL) == KERN_SUCCESS) {
+				gic_v3_spi_mask(uart_intid);
+				irq_attached = true;
+				ctrl = &qualcomm_uart_irq;
+				hakios_say("bt-uart: attached GIC SPI %u (INTID %u) for RX\n", W->interrupt, uart_intid);
+			} else {
+				hakios_say("bt-uart: GIC SPI %u attach failed; falling back to polling\n", W->interrupt);
+			}
+		}
+		error = board_bt_start(ctrl);
 		if (error != 0) {
 			hakios_say("bt-uart: not handed to Darwin (%d)\n", error);
 			goto failed;
 		}
 		hakios_say("bt-uart: the controller is Darwin's from here on\n");
+		board_bt_set_state(2);
+	} else if (mode == 1) {
+		board_bt_set_state(3);
 	}
 	goto done;
  failed:
 	hakios_say("bt-uart: bring-up stopped; powering down\n");
 	bt_cleanup();
+	board_bt_set_state(-1);
  done:
 	hakios_say("bt-uart: done\n");
 	thread_terminate(current_thread());
@@ -1244,11 +1943,17 @@ hakios_bt_uart_init(void)
 	const struct hakios_board *b = hakios_board();
 
 	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
+	    W->clock_source > 0xfff44u || (W->clock_source & 3u) != 0 ||
 	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db || !b->spmi.channels) {
 		hakios_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;
 	}
+	if (mode == 1 || mode == 2) {
+		board_bt_set_state(1);
+	}
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else if (mode == 1 || mode == 2) {
+		board_bt_set_state(-1);
 	}
 }

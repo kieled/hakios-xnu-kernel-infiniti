@@ -347,12 +347,15 @@
 		// enable-bus = <0>;               // optional: SPMI bus index of enable-ppid (0 or 1; default: SoC's configured SPMI bus)
 		// enable-power-source = <1>;      // optional: PMIC GPIO VIN power-source selector (0..3)
 		// peri-rom;                       // optional: WCN786x Peri ROM wakeup/GETVER handshake instead of HCI_Reset
+		// interrupt = <587>;              // optional: UART GIC SPI number (0/absent: poll fallback)
 		// sw-ctrl = <18>;                // TLMM input, controller ready
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order
 		// supply-mv = <1800 864 1840 1256 1200 2156>; // millivolts, same order
 		// supply-keep-on = "S4F_E0";      // optional: shared rails from supplies that must never be voted off
 		// rf-clock = "C1A_E0";            // VRM clock: enable register at resource address +4
 		// firmware = "fw-bt";          // the small image's directory with the controller's firmware (default fw)
+		// peri-rampatch = "brhperifw20.tlv"; // optional (with peri-rom): Peri subsystem patch TLV
+		// peri-nvm = "brhperinv20.bin";   // optional (with peri-rampatch): Peri subsystem NVM
 		// rampatch = "msbtfw11.mbn";   // the patch to its ROM, from the phone's own vendor/firmware (bt_fw=0: not sent)
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
 	// };
