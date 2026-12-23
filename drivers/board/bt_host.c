@@ -694,13 +694,18 @@ static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[30
 
 /* HCI commands sent in place of bluetoothd's vendor ones (bt_translate), whose answers go back under the vendor opcode */
 #define PENDING 4
-static struct { uint16_t sent, asked; } pending[PENDING];
+static struct {
+	uint16_t sent, asked;
+	bool has_scan_state;
+	struct bt_scan_merge scan_state;
+} pending[PENDING];
 static uint32_t translations;
 
 /* advertising sets' addresses given late (bt_adv_*), and the answer kept back meanwhile */
 static struct bt_adv adv;
 static uint8_t adv_command[16], adv_held[64];
 static unsigned adv_held_length;
+static struct bt_scan_merge scan_merge;
 
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
@@ -745,10 +750,41 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			}
 			trace_packet('>', to_controller, (unsigned)n);
 			{
+				uint16_t raw_op = bt_opcode(to_controller, (unsigned)n);
+				if (raw_op == 0x0c03 || raw_op == 0x2041 || raw_op == 0x2042) {
+					bt_scan_merge_reset(&scan_merge);
+					for (unsigned i = 0; i < PENDING; i++) {
+						pending[i].has_scan_state = false;
+					}
+				}
+			}
+			{
 				uint16_t asked = 0;
 				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
 
 				if (t > 0) {
+					struct bt_scan_merge next_scan = scan_merge;
+					bool update_scan = false;
+
+					if (asked == 0xfe37) {
+						t = bt_scan_merge_apply(&scan_merge, to_controller, (unsigned)n,
+						    translated, t, sizeof(translated), &next_scan);
+						if (t == 0) {
+							length = (int)bt_command_complete(answer, sizeof(answer), asked, 0, -1);
+							if (length > 0) {
+								answered_here++;
+								trace_packet('=', answer, (unsigned)length);
+								deliver(answer, (unsigned)length);
+							}
+							continue;
+						}
+						update_scan = true;
+					} else if (asked == 0xfe29) {
+						bt_scan_merge_reset(&scan_merge);
+						for (unsigned i = 0; i < PENDING; i++) {
+							pending[i].has_scan_state = false;
+						}
+					}
 					unsigned slot = 0;
 
 					while (slot < PENDING && pending[slot].sent != 0) {
@@ -756,9 +792,16 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					}
 					if (slot == PENDING) {
 						slot = translations % PENDING;  /* (an answer never came: the oldest given up) */
+						if (pending[slot].has_scan_state) {
+							bt_scan_merge_reset(&scan_merge);
+						}
 					}
 					pending[slot].sent = (uint16_t)(translated[1] | translated[2] << 8);
 					pending[slot].asked = asked;
+					pending[slot].has_scan_state = update_scan;
+					if (update_scan) {
+						pending[slot].scan_state = next_scan;
+					}
 					if (translations++ < 4) {
 						say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
 					}
@@ -767,6 +810,10 @@ carry(__unused void *parameter, __unused wait_result_t result)
 						sent++;
 					} else {
 						pending[slot].sent = 0;
+						pending[slot].has_scan_state = false;
+						if (update_scan) {
+							bt_scan_merge_reset(&scan_merge);
+						}
 					}
 					continue;
 				}
@@ -798,6 +845,14 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			for (unsigned slot = 0; slot < PENDING; slot++) {
 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
 				    pending[slot].asked)) {
+					if (pending[slot].has_scan_state) {
+						if (from_controller[1] == 0x0e && length >= 7 && from_controller[6] == 0) {
+							scan_merge = pending[slot].scan_state;
+						} else {
+							bt_scan_merge_reset(&scan_merge);
+						}
+						pending[slot].has_scan_state = false;
+					}
 					pending[slot].sent = 0;
 					break;
 				}

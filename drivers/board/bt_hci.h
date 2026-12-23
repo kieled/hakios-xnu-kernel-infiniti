@@ -215,6 +215,19 @@ bt_vendor_answer_length(uint16_t op, int sub)
 	return any;
 }
 
+/* 0xfe37 carrying only RFU 2M PHY (bit 1): not valid in 0x2041, so answer locally even without BT_Q_VENDOR */
+static inline bool
+bt_is_fe37_rfu_only(const uint8_t *c, unsigned n, uint32_t quirks)
+{
+	if (!(quirks & BT_Q_SCAN) || bt_opcode(c, n) != 0xfe37 || n < 4 + 5 || n != 4u + c[3]) {
+		return false;
+	}
+	unsigned in_phys = c[6] & 7;
+	unsigned in_count = (in_phys & 1) + ((in_phys >> 1) & 1) + ((in_phys >> 2) & 1);
+
+	return in_count > 0 && (in_phys & 5) == 0 && n >= 9 + 7 * in_count;
+}
+
 /*
  * A command bluetoothd wrote: the answer it gets from the kernel instead of the controller, into EVENT, its length;
  * 0: the command goes to the controller.
@@ -233,6 +246,9 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 	}
 	if (op == 0x204a && (quirks & BT_Q_LEGACY_LE)) {
 		return bt_command_complete(event, room, op, 1, 0x10);   /* (sixteen, what one such controller said itself) */
+	}
+	if (bt_is_fe37_rfu_only(c, n, quirks)) {
+		return bt_command_complete(event, room, op, 0, -1);
 	}
 	if ((op >> 10) != 0x3f || !(quirks & BT_Q_VENDOR)) {
 		return 0;
@@ -278,9 +294,14 @@ bt_translate(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *out, unsign
 		return 0;
 	}
 	if (op == 0xfe37 && n >= 4 + 5) {
-		unsigned phys = c[6] & 7, count = (phys & 1) + ((phys >> 1) & 1) + ((phys >> 2) & 1), at = 9, length = 4;
+		unsigned in_phys = c[6] & 7;
+		unsigned in_count = (in_phys & 1) + ((in_phys >> 1) & 1) + ((in_phys >> 2) & 1);
+		/* BT Core 5.x Vol 4 Part E 7.8.64 (0x2041): bit 0 = 1M, bit 2 = Coded; bit 1 (2M) is RFU */
+		unsigned out_phys = in_phys & 5;
+		unsigned out_count = (out_phys & 1) + ((out_phys >> 2) & 1);
+		unsigned at = 9, length = 4;
 
-		if (count == 0 || n < 9 + 7 * count || room < 4 + 3 + 5 * count) {
+		if (in_count == 0 || out_count == 0 || n < 9 + 7 * in_count || room < 4 + 3 + 5 * out_count) {
 			return 0;
 		}
 		out[0] = BT_H4_COMMAND;
@@ -288,10 +309,16 @@ bt_translate(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *out, unsign
 		out[2] = 0x20;
 		out[length++] = c[4];
 		out[length++] = c[5];
-		out[length++] = (uint8_t)phys;
-		for (unsigned i = 0; i < count; i++, at += 7) {
-			memcpy(out + length, c + at, 5);        /* type, interval, window */
-			length += 5;
+		out[length++] = (uint8_t)out_phys;
+		for (unsigned bit = 0; bit < 3; bit++) {
+			if (!(in_phys & (1u << bit))) {
+				continue;
+			}
+			if (out_phys & (1u << bit)) {
+				memcpy(out + length, c + at, 5);        /* type, interval, window */
+				length += 5;
+			}
+			at += 7;
 		}
 		out[3] = (uint8_t)(length - 4);
 		*original = op;
@@ -314,6 +341,131 @@ bt_translate(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *out, unsign
 		return 10;
 	}
 	return 0;
+}
+
+/*
+ * Multi-core 0xfe37 -> 0x2041 scan parameter coalescing for single-core controllers.
+ * bluetoothd's LE_StartScan sends 0xfe37 for Core 1 (c[8] == 1, main window) and then Core 2 (c[8] == 2,
+ * LP core, usually a narrower window) before 0xfe29. Without merging, Core 2 overwrites Core 1's wider
+ * window on WCN7861. Core 1 starts a fresh cycle; subsequent non-Core-1 0xfe37s merge per-PHY (active
+ * beats passive, min interval, max window clamped <= interval) and return 0 when Core 1 already covers
+ * them so the host can answer locally without downgrading the controller.
+ */
+struct bt_scan_merge {
+	bool active;
+	uint8_t own_addr, filter, phys;
+	uint8_t type[2];                /* [0] = LE 1M (bit 0), [1] = LE Coded (bit 2) */
+	uint16_t interval[2], window[2];
+};
+
+static inline void
+bt_scan_merge_reset(struct bt_scan_merge *st)
+{
+	if (st != NULL) {
+		memset(st, 0, sizeof(*st));
+	}
+}
+
+static inline unsigned
+bt_scan_merge_apply(const struct bt_scan_merge *cur, const uint8_t *orig, unsigned orig_n,
+    uint8_t *cmd2041, unsigned cmd2041_n, unsigned room, struct bt_scan_merge *next)
+{
+	static const uint8_t phy_bits[2] = { 1u, 4u };
+	uint8_t in_phys, in_type[2] = { 0, 0 };
+	uint16_t in_interval[2] = { 0, 0 }, in_window[2] = { 0, 0 };
+	unsigned at = 7;
+
+	if (cur == NULL || next == NULL || orig_n < 9 || cmd2041_n < 7 || (cmd2041[6] & ~5u) != 0) {
+		return cmd2041_n;
+	}
+	in_phys = cmd2041[6] & 5u;
+	for (unsigned s = 0; s < 2; s++) {
+		if (!(in_phys & phy_bits[s])) {
+			continue;
+		}
+		if (at + 5 > cmd2041_n) {
+			return cmd2041_n;
+		}
+		in_type[s] = cmd2041[at] & 1u;
+		in_interval[s] = (uint16_t)(cmd2041[at + 1] | (cmd2041[at + 2] << 8));
+		in_window[s] = (uint16_t)(cmd2041[at + 3] | (cmd2041[at + 4] << 8));
+		at += 5;
+	}
+
+	/* Core 1 (main core), first 0xfe37 in cycle, or changed address/filter policy: send as translated and record state */
+	if (orig[8] == 1 || !cur->active || cmd2041[4] != cur->own_addr || cmd2041[5] != cur->filter) {
+		memset(next, 0, sizeof(*next));
+		next->active = true;
+		next->own_addr = cmd2041[4];
+		next->filter = cmd2041[5];
+		next->phys = in_phys;
+		for (unsigned s = 0; s < 2; s++) {
+			next->type[s] = in_type[s];
+			next->interval[s] = in_interval[s];
+			next->window[s] = in_window[s];
+		}
+		return cmd2041_n;
+	}
+
+	/* Subsequent core (e.g. Core 2 LP core) in the same scan-setup cycle: merge without downgrading */
+	*next = *cur;
+	for (unsigned s = 0; s < 2; s++) {
+		if (!(in_phys & phy_bits[s])) {
+			continue;
+		}
+		if (!(next->phys & phy_bits[s])) {
+			next->phys |= phy_bits[s];
+			next->type[s] = in_type[s];
+			next->interval[s] = in_interval[s];
+			next->window[s] = in_window[s];
+		} else {
+			if (in_type[s] != 0) {
+				next->type[s] = 1;
+			}
+			if (in_interval[s] != 0 && (next->interval[s] == 0 || in_interval[s] < next->interval[s])) {
+				next->interval[s] = in_interval[s];
+			}
+			if (in_window[s] > next->window[s]) {
+				next->window[s] = in_window[s];
+			}
+			if (next->interval[s] != 0 && next->window[s] > next->interval[s]) {
+				next->window[s] = next->interval[s];    /* BT 5.x: Scan_Window <= Scan_Interval */
+			}
+		}
+	}
+
+	/* Already covered by what we sent for Core 1: answer locally instead of downgrading */
+	if (next->phys == cur->phys &&
+	    (!(next->phys & 1u) || (next->type[0] == cur->type[0] && next->interval[0] == cur->interval[0] && next->window[0] == cur->window[0])) &&
+	    (!(next->phys & 4u) || (next->type[1] == cur->type[1] && next->interval[1] == cur->interval[1] && next->window[1] == cur->window[1]))) {
+		return 0;
+	}
+
+	unsigned out_count = (next->phys & 1u) + ((next->phys >> 2) & 1u);
+	unsigned length = 4 + 3 + 5 * out_count;
+
+	if (room < length) {
+		return 0;
+	}
+	cmd2041[0] = BT_H4_COMMAND;
+	cmd2041[1] = 0x41;
+	cmd2041[2] = 0x20;
+	cmd2041[3] = (uint8_t)(length - 4);
+	cmd2041[4] = next->own_addr;
+	cmd2041[5] = next->filter;
+	cmd2041[6] = next->phys;
+	at = 7;
+	for (unsigned s = 0; s < 2; s++) {
+		if (!(next->phys & phy_bits[s])) {
+			continue;
+		}
+		cmd2041[at++] = next->type[s];
+		cmd2041[at++] = (uint8_t)next->interval[s];
+		cmd2041[at++] = (uint8_t)(next->interval[s] >> 8);
+		cmd2041[at++] = (uint8_t)next->window[s];
+		cmd2041[at++] = (uint8_t)(next->window[s] >> 8);
+	}
+	return length;
 }
 
 /* A Command Complete or Command Status of TRANSLATED (an HCI opcode bt_translate sent): given ORIGINAL's opcode */

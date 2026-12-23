@@ -12,6 +12,7 @@
  */
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <Foundation/Foundation.h>
+#include <TargetConditionals.h>
 
 static int status = 1;
 
@@ -79,7 +80,16 @@ state_name(NSInteger state)
 		}
 		printf("blue_test: %s not known yet: scanning for it\n", self.wanted.UUIDString.UTF8String);
 	}
-	[central scanForPeripheralsWithServices:nil options:@{ CBCentralManagerScanOptionAllowDuplicatesKey: @YES }];
+	/*
+	 * iOS bluetoothd doesDeviceMatch() rejects unfiltered (services:nil) CLI/non-app scans unless
+	 * kCBMsgArgIsPrivilegedDaemon is set in the XPC scan options dictionary.
+	 */
+	[central scanForPeripheralsWithServices:nil options:@{
+		CBCentralManagerScanOptionAllowDuplicatesKey: @YES,
+#if TARGET_OS_IPHONE
+		@"kCBMsgArgIsPrivilegedDaemon": @YES,
+#endif
+	}];
 }
 
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral

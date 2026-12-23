@@ -184,13 +184,103 @@ supported_commands(void)
 	    "the reporting said only when it is answered");
 }
 
+/* 0xfe37 -> 0x2041 RFU 2M PHY stripping and Core 1 / Core 2 multi-core scan parameter coalescing */
+static void
+scan_translate_and_merge(void)
+{
+	uint8_t out[64];
+	uint16_t orig = 0;
+	struct bt_scan_merge st, next;
+
+	/* 1. 0xfe37 with 1M + 2M (phys=0x03): bit 1 (2M) must be stripped, keeping only 1M */
+	static const uint8_t fe37_1m_2m[] = {
+		1, 0x37, 0xfe, 19,
+		0x01, 0x00, 0x03, 0x02, 0x01,
+		0x01, 0xe0, 0x01, 0x30, 0x00, 0x1e, 0x00,      /* 1M: active, int 0x01e0, win 0x0030 */
+		0x00, 0x90, 0x01, 0x10, 0x00, 0x1e, 0x00,      /* 2M (RFU in 0x2041): skipped */
+	};
+	unsigned n = bt_translate(fe37_1m_2m, sizeof(fe37_1m_2m), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	CHECK(n == 12 && orig == 0xfe37 && out[1] == 0x41 && out[2] == 0x20 && out[3] == 8 && out[6] == 0x01 &&
+	    out[7] == 0x01 && out[8] == 0xe0 && out[9] == 0x01 && out[10] == 0x30 && out[11] == 0x00,
+	    "1M+2M stripped to 1M: n=%u phys=%#x", n, out[6]);
+
+	/* 2. 0xfe37 with 1M + 2M + Coded (phys=0x07): strips 2M, keeps 1M and Coded in order */
+	static const uint8_t fe37_all[] = {
+		1, 0x37, 0xfe, 26,
+		0x01, 0x00, 0x07, 0x02, 0x01,
+		0x00, 0xe0, 0x01, 0x30, 0x00, 0x00, 0x00,      /* 1M */
+		0x01, 0x50, 0x00, 0x20, 0x00, 0x00, 0x00,      /* 2M (skipped) */
+		0x01, 0x40, 0x02, 0x60, 0x00, 0x00, 0x00,      /* Coded */
+	};
+	n = bt_translate(fe37_all, sizeof(fe37_all), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	CHECK(n == 17 && out[3] == 13 && out[6] == 0x05 && out[7] == 0x00 && out[10] == 0x30 &&
+	    out[12] == 0x01 && out[13] == 0x40 && out[14] == 0x02 && out[15] == 0x60 && out[16] == 0x00,
+	    "1M+2M+Coded -> 1M+Coded: n=%u phys=%#x", n, out[6]);
+
+	/* 3. 0xfe37 with 2M only (phys=0x02): returns 0 and is answered locally even without BT_Q_VENDOR */
+	static const uint8_t fe37_2m_only[] = {
+		1, 0x37, 0xfe, 12,
+		0x01, 0x00, 0x02, 0x02, 0x01,
+		0x00, 0xe0, 0x01, 0x30, 0x00, 0x1e, 0x00,
+	};
+	CHECK(bt_translate(fe37_2m_only, sizeof(fe37_2m_only), BT_Q_SCAN, out, sizeof(out), &orig) == 0, "2M-only not sent");
+	n = bt_answer_here(fe37_2m_only, sizeof(fe37_2m_only), BT_Q_SCAN, out, sizeof(out));
+	CHECK(n == 7 && out[0] == 4 && out[1] == 0x0e && out[4] == 0x37 && out[5] == 0xfe && out[6] == 0,
+	    "2M-only answered locally under BT_Q_SCAN alone: n=%u", n);
+
+	/* 4. Core 1 (window=0x0030) followed by Core 2 (window=0x002b): Core 2 suppressed (0) to preserve Core 1 */
+	static const uint8_t core1[] = {
+		1, 0x37, 0xfe, 12, 0x01, 0x00, 0x01, 0x02, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00, 0x1e, 0x00,
+	};
+	static const uint8_t core2_narrow[] = {
+		1, 0x37, 0xfe, 12, 0x01, 0x00, 0x01, 0x02, 0x02, 0x00, 0xe0, 0x01, 0x2b, 0x00, 0x1e, 0x00,
+	};
+	bt_scan_merge_reset(&st);
+	n = bt_translate(core1, sizeof(core1), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	CHECK(bt_scan_merge_apply(&st, core1, sizeof(core1), out, n, sizeof(out), &next) == 12 && next.active, "Core 1 sent");
+	st = next;
+	n = bt_translate(core2_narrow, sizeof(core2_narrow), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	CHECK(bt_scan_merge_apply(&st, core2_narrow, sizeof(core2_narrow), out, n, sizeof(out), &next) == 0,
+	    "Core 2 narrower window suppressed");
+
+	/* 5. Core 2 with different own_addr or filter policy: not suppressed, forwarded with new policy */
+	static const uint8_t core2_filter[] = {
+		1, 0x37, 0xfe, 12, 0x01, 0x01, 0x01, 0x02, 0x02, 0x00, 0xe0, 0x01, 0x2b, 0x00, 0x1e, 0x00,
+	};
+	static const uint8_t core2_addr[] = {
+		1, 0x37, 0xfe, 12, 0x00, 0x00, 0x01, 0x02, 0x02, 0x00, 0xe0, 0x01, 0x2b, 0x00, 0x1e, 0x00,
+	};
+	n = bt_translate(core2_filter, sizeof(core2_filter), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	n = bt_scan_merge_apply(&st, core2_filter, sizeof(core2_filter), out, n, sizeof(out), &next);
+	CHECK(n == 12 && out[5] == 0x01 && next.filter == 0x01, "Core 2 filter change forwarded: n=%u filter=%u", n, out[5]);
+	n = bt_translate(core2_addr, sizeof(core2_addr), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	n = bt_scan_merge_apply(&st, core2_addr, sizeof(core2_addr), out, n, sizeof(out), &next);
+	CHECK(n == 12 && out[4] == 0x00 && next.own_addr == 0x00, "Core 2 own_addr change forwarded: n=%u addr=%u", n, out[4]);
+
+	/* 6. Core 2 with shorter interval (0x0020) < Core 1 window (0x0030) + active: merged & window clamped <= interval */
+	static const uint8_t core2_active_fast[] = {
+		1, 0x37, 0xfe, 12, 0x01, 0x00, 0x01, 0x02, 0x02, 0x01, 0x20, 0x00, 0x10, 0x00, 0x00, 0x00,
+	};
+	n = bt_translate(core2_active_fast, sizeof(core2_active_fast), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	n = bt_scan_merge_apply(&st, core2_active_fast, sizeof(core2_active_fast), out, n, sizeof(out), &next);
+	CHECK(n == 12 && out[7] == 0x01 && out[8] == 0x20 && out[9] == 0x00 && out[10] == 0x20 && out[11] == 0x00,
+	    "Core 2 active+shorter interval merged & window clamped: n=%u type=%u int=%#x win=%#x",
+	    n, out[7], out[8] | (out[9] << 8), out[10] | (out[11] << 8));
+
+	/* 7. Core 2 alone after reset (mainWindow == 0): forwarded normally */
+	bt_scan_merge_reset(&st);
+	n = bt_translate(core2_narrow, sizeof(core2_narrow), BT_Q_DEFAULT, out, sizeof(out), &orig);
+	CHECK(bt_scan_merge_apply(&st, core2_narrow, sizeof(core2_narrow), out, n, sizeof(out), &next) == 12,
+	    "Core 2 alone forwarded after reset");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
-		{ "supported_commands", supported_commands },
+		{ "supported_commands", supported_commands }, { "scan_translate_and_merge", scan_translate_and_merge },
 	};
 
 	if (argc < 2) {
