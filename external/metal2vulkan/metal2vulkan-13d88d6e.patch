@@ -3697,7 +3697,7 @@ index 57df5c8b4..4e5ddc2c5 100644
              if let Some(pair) = stamps {
                  core.stamps.give_back(pair);
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
-index 523c6509a..45a39195d 100644
+index 523c6509a..7dbb760bf 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
 +++ b/crates/metal2vulkan-runtime/src/complete.rs
 @@ -37,6 +37,10 @@ use crate::submit::{Ended, Finished, Upload};
@@ -3994,7 +3994,16 @@ index 523c6509a..45a39195d 100644
          let flight_only = watch.is_empty();
          state.cbs_in_flight += finished.len() as u64;
          if part {
-@@ -888,6 +1109,8 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -851,6 +1072,8 @@ pub(crate) fn run(core: Arc<Core>) {
+     // A value the counter read and the host wait then reported not reached: the next wait is for
+     // it, so the thread sleeps until the wait agrees rather than reading the counter again.
+     let mut behind: Option<u64> = None;
++    #[cfg(target_vendor = "apple")]
++    let mut darwin_multi_backoff_ns: u64 = DARWIN_MULTI_WAIT_MIN_NS;
+     let mut state = done.lock();
+     loop {
+         let mut retire = std::mem::take(&mut state.ended);
+@@ -888,6 +1111,8 @@ pub(crate) fn run(core: Arc<Core>) {
                  state.cbs_in_flight -= commands as u64;
                  retire.extend(state.flight.drain(..idle).map(Retiree::lost));
              }
@@ -4003,7 +4012,7 @@ index 523c6509a..45a39195d 100644
          } else {
              if let (Some(front), Some(back)) = (state.flight.front(), state.flight.back()) {
                  // A retirement tells the guest its command buffer completed and lets it read
-@@ -930,6 +1153,14 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -930,6 +1155,14 @@ pub(crate) fn run(core: Arc<Core>) {
                          {
                              retire.extend(state.flight.pop_front());
                          }
@@ -4018,7 +4027,7 @@ index 523c6509a..45a39195d 100644
                          // A round that took work: its time, with the command buffers still in
                          // flight, for a loss's timing (`Done::loss_timing`).
                          if retire.len() > before {
-@@ -1146,19 +1377,39 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1146,19 +1379,68 @@ pub(crate) fn run(core: Arc<Core>) {
          };
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          state.waits_for.clone_from(&values);
@@ -4041,6 +4050,7 @@ index 523c6509a..45a39195d 100644
 -            .values(&values);
 -        // The wait's start, which a loss at it names: how long the failing wait was in the driver
 -        // (`LossTiming::call_nanos`), a read at the loss alone giving its end.
++        #[cfg(not(target_vendor = "apple"))]
 +        let wait_timelines = || {
 +            let wait = vk::SemaphoreWaitInfo::default()
 +                .flags(vk::SemaphoreWaitFlags::ANY)
@@ -4063,13 +4073,41 @@ index 523c6509a..45a39195d 100644
 +        } else {
 +            (wait_timelines(), None)
 +        };
-+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        #[cfg(target_vendor = "apple")]
++        let result = {
++            let res = darwin_wait_step(
++                &semaphores,
++                &values,
++                target.is_some(),
++                darwin_multi_backoff_ns,
++                |sem, val, timeout_ns| {
++                    let s = [sem];
++                    let v = [val];
++                    let wait = vk::SemaphoreWaitInfo::default()
++                        .semaphores(&s)
++                        .values(&v);
++                    // SAFETY: each timeline semaphore belongs to the device and stays live
++                    // while the state holds its event or the core lives.
++                    unsafe { device.wait_semaphores(&wait, timeout_ns) }
++                },
++            );
++            let multi_wait = semaphores.len() > 2 || (semaphores.len() == 2 && target.is_none());
++            if multi_wait && res == Err(vk::Result::TIMEOUT) {
++                darwin_multi_backoff_ns = darwin_multi_backoff_ns
++                    .saturating_mul(2)
++                    .min(DARWIN_MULTI_WAIT_MAX_NS);
++            } else {
++                darwin_multi_backoff_ns = DARWIN_MULTI_WAIT_MIN_NS;
++            }
++            res
++        };
++        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 +        let result = wait_timelines();
 +        // Apply the device tests' failure after either wait returns.
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          let result =
              match (core.fail_gpu_waits).try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-@@ -1173,6 +1424,16 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1173,6 +1455,16 @@ pub(crate) fn run(core: Arc<Core>) {
          state.waiting = Waiting::Not;
          // The round reads every change, an owed wake's among them.
          state.owed = false;
@@ -4086,7 +4124,7 @@ index 523c6509a..45a39195d 100644
          match result {
              Err(vk::Result::TIMEOUT) | Ok(()) => {}
              Err(result) => {
-@@ -1190,6 +1451,8 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1190,6 +1482,8 @@ pub(crate) fn run(core: Arc<Core>) {
      }
      let watched = std::mem::take(&mut state.watched);
      let fired = std::mem::take(&mut state.fire);
@@ -4095,10 +4133,53 @@ index 523c6509a..45a39195d 100644
      drop(state);
      drop((watched, fired));
  }
-@@ -1198,6 +1461,65 @@ fn nanos(duration: Duration) -> u64 {
+@@ -1198,6 +1492,108 @@ fn nanos(duration: Duration) -> u64 {
      u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
  }
  
++#[cfg(any(test, target_vendor = "apple"))]
++const DARWIN_SINGLE_WAIT_TIMEOUT_NS: u64 = 16_000_000;
++#[cfg(any(test, target_vendor = "apple"))]
++const DARWIN_MULTI_WAIT_MIN_NS: u64 = 200_000;
++#[cfg(any(test, target_vendor = "apple"))]
++const DARWIN_MULTI_WAIT_MAX_NS: u64 = 2_000_000;
++
++/// Single-semaphore wait step for Darwin so `complete::run` never calls
++/// `vkWaitSemaphores(WAIT_ANY)` with >1 timeline semaphore (which Mesa's
++/// `vk_sync_timeline` cannot wait on natively because `wait_many == NULL`).
++///
++/// `semaphores` is `[progress (if has_progress), watched..., wake]`.
++#[cfg(any(test, target_vendor = "apple"))]
++fn darwin_wait_step(
++    semaphores: &[vk::Semaphore],
++    values: &[u64],
++    has_progress: bool,
++    multi_backoff_ns: u64,
++    mut wait_one: impl FnMut(vk::Semaphore, u64, u64) -> Result<(), vk::Result>,
++) -> Result<(), vk::Result> {
++    debug_assert_eq!(semaphores.len(), values.len());
++    debug_assert!(!semaphores.is_empty());
++    if semaphores.len() == 1 {
++        return wait_one(semaphores[0], values[0], u64::MAX);
++    }
++    if semaphores.len() == 2 && has_progress {
++        match wait_one(semaphores[1], values[1], 0) {
++            Ok(()) => return Ok(()),
++            Err(vk::Result::TIMEOUT) => {}
++            Err(err) => return Err(err),
++        }
++        return wait_one(semaphores[0], values[0], DARWIN_SINGLE_WAIT_TIMEOUT_NS);
++    }
++    for (&sem, &val) in semaphores.iter().zip(values.iter()) {
++        match wait_one(sem, val, 0) {
++            Ok(()) => return Ok(()),
++            Err(vk::Result::TIMEOUT) => {}
++            Err(err) => return Err(err),
++        }
++    }
++    wait_one(semaphores[0], values[0], multi_backoff_ns)
++}
++
 +#[cfg(any(test, target_os = "linux", target_os = "android"))]
 +const WAIT_ANY_PROBE_NS: u64 = 3_000_000;
 +#[cfg(any(test, target_os = "linux", target_os = "android"))]
@@ -4161,7 +4242,7 @@ index 523c6509a..45a39195d 100644
  impl Core {
      /// Waits, up to `deadline`, for the batch of progress `value` and every one before it. True
      /// once they completed, or the device is lost and runs nothing more; false at the deadline.
-@@ -1215,3 +1537,84 @@ impl Core {
+@@ -1215,3 +1611,177 @@ impl Core {
          result != Err(vk::Result::TIMEOUT)
      }
  }
@@ -4169,6 +4250,7 @@ index 523c6509a..45a39195d 100644
 +#[cfg(test)]
 +mod spin_probe_tests {
 +    use super::*;
++    use ash::vk::Handle as _;
 +
 +    #[test]
 +    fn wait_any_probe_distinguishes_kernel_sleep_from_cpu_spin() {
@@ -4184,6 +4266,98 @@ index 523c6509a..45a39195d 100644
 +        assert!(wait_any_probe_spun(13_000_000, 2_800_000));
 +        // Suspiciously early return falls back conservatively to SYNC_FD.
 +        assert!(wait_any_probe_spun(100_000, 10_000));
++    }
++
++    #[test]
++    fn darwin_wait_step_single_progress_uses_bounded_blocking_wait() {
++        let progress = vk::Semaphore::from_raw(1);
++        let wake = vk::Semaphore::from_raw(2);
++        let mut calls = Vec::new();
++        let res = darwin_wait_step(&[progress, wake], &[42, 7], true, 200_000, |s, v, t| {
++            calls.push((s, v, t));
++            if s == progress {
++                Ok(())
++            } else {
++                Err(vk::Result::TIMEOUT)
++            }
++        });
++        assert_eq!(res, Ok(()));
++        assert_eq!(
++            calls,
++            vec![
++                (wake, 7, 0),
++                (progress, 42, DARWIN_SINGLE_WAIT_TIMEOUT_NS),
++            ]
++        );
++    }
++
++    #[test]
++    fn darwin_wait_step_single_progress_returns_immediately_when_wake_signaled() {
++        let progress = vk::Semaphore::from_raw(1);
++        let wake = vk::Semaphore::from_raw(2);
++        let mut calls = Vec::new();
++        let res = darwin_wait_step(&[progress, wake], &[42, 7], true, 200_000, |s, v, t| {
++            calls.push((s, v, t));
++            Ok(())
++        });
++        assert_eq!(res, Ok(()));
++        assert_eq!(calls, vec![(wake, 7, 0)]);
++    }
++
++    #[test]
++    fn darwin_wait_step_wake_only_blocks_unbounded() {
++        let wake = vk::Semaphore::from_raw(2);
++        let mut calls = Vec::new();
++        let res = darwin_wait_step(&[wake], &[9], false, 200_000, |s, v, t| {
++            calls.push((s, v, t));
++            Ok(())
++        });
++        assert_eq!(res, Ok(()));
++        assert_eq!(calls, vec![(wake, 9, u64::MAX)]);
++    }
++
++    #[test]
++    fn darwin_wait_step_watched_events_never_zero_spin() {
++        let progress = vk::Semaphore::from_raw(1);
++        let watched = vk::Semaphore::from_raw(3);
++        let wake = vk::Semaphore::from_raw(2);
++        let mut calls = Vec::new();
++        let res = darwin_wait_step(
++            &[progress, watched, wake],
++            &[10, 5, 2],
++            true,
++            800_000,
++            |s, v, t| {
++                calls.push((s, v, t));
++                Err(vk::Result::TIMEOUT)
++            },
++        );
++        assert_eq!(res, Err(vk::Result::TIMEOUT));
++        assert_eq!(
++            calls,
++            vec![
++                (progress, 10, 0),
++                (watched, 5, 0),
++                (wake, 2, 0),
++                (progress, 10, 800_000),
++            ]
++        );
++    }
++
++    #[test]
++    fn darwin_wait_step_watched_without_progress_blocks_on_first_watched() {
++        let watched = vk::Semaphore::from_raw(3);
++        let wake = vk::Semaphore::from_raw(2);
++        let mut calls = Vec::new();
++        let res = darwin_wait_step(&[watched, wake], &[5, 2], false, 400_000, |s, v, t| {
++            calls.push((s, v, t));
++            Err(vk::Result::TIMEOUT)
++        });
++        assert_eq!(res, Err(vk::Result::TIMEOUT));
++        assert_eq!(
++            calls,
++            vec![(watched, 5, 0), (wake, 2, 0), (watched, 5, 400_000)]
++        );
 +    }
 +}
 +
@@ -6250,7 +6424,7 @@ index 118c2cb80..3d3e835dc 100644
  /// the next submission that leans on the leading copy for it, and a submission that only reads
  /// it copies nothing. The events: the texture's making; the other API's writes, which
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 9d824180c..5b04f87a3 100644
+index 9d824180c..9ae5a2d98 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -6,12 +6,14 @@
@@ -6347,7 +6521,7 @@ index 9d824180c..5b04f87a3 100644
  }
  
  impl RenderPassDescriptor {
-@@ -992,6 +1012,136 @@ pub(crate) fn layout_barrier(
+@@ -992,6 +1012,137 @@ pub(crate) fn layout_barrier(
  /// (`Pass::reach`).
  pub(crate) const REACH: u32 = 32;
  
@@ -6379,15 +6553,22 @@ index 9d824180c..5b04f87a3 100644
 +    }
 +}
 +
-+/// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
-+/// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
-+/// is stored directly). Excludes visibility queries, late stores, internal copies, layered
-+/// rendering, and extra planes. An interrupted encoder must retain every attachment in memory
-+/// until resumed draws finish.
++/// Passes with persistent output (stored directly or resolved) and discardable `Memoryless` or
++/// plain owned `Private` colour, depth, or stencil attachments (`DontCare`, or
++/// `MultisampleResolve` whose resolve target is stored directly). Excludes visibility queries,
++/// late stores, internal copies, layered rendering, extra planes, imported/surface, drawable,
++/// heap-backed, linear, and buffer-aliased textures. An interrupted encoder must retain every
++/// attachment in memory until resumed draws finish.
 +pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
 +    if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
 +        return DiscardMask::EMPTY;
 +    }
++    let can_discard = |t: &Target, load_action: LoadAction| -> bool {
++        matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
++            && !t.attachment.linear
++            && (t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
++                || t.texture.is_plain_private())
++    };
 +    let mut stored = false;
 +    let mut mask = DiscardMask::EMPTY;
 +    let check_attachment = |t: &Target,
@@ -6411,10 +6592,7 @@ index 9d824180c..5b04f87a3 100644
 +                if t.resolve.is_some() || resolve_texture.is_some() {
 +                    return None;
 +                }
-+                Some(
-+                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
-+                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
-+                )
++                Some(can_discard(t, load_action))
 +            }
 +            StoreAction::MultisampleResolve => {
 +                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
@@ -6424,10 +6602,7 @@ index 9d824180c..5b04f87a3 100644
 +                    return None;
 +                }
 +                *stored = true;
-+                Some(
-+                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
-+                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
-+                )
++                Some(can_discard(t, load_action))
 +            }
 +            _ => None,
 +        }
@@ -6484,7 +6659,7 @@ index 9d824180c..5b04f87a3 100644
  /// A pass descriptor checked against its textures: its attachments, by index for the colors,
  /// and its two areas.
  pub(crate) struct Pass {
-@@ -1021,6 +1171,10 @@ pub(crate) struct Pass {
+@@ -1021,6 +1172,10 @@ pub(crate) struct Pass {
      /// The Vulkan render area, where the load, store and resolve operations act: `area` rounded up
      /// to [`REACH`] pixels a side, cut to the smallest attachment's level.
      pub(crate) reach: [u32; 2],
@@ -6495,7 +6670,7 @@ index 9d824180c..5b04f87a3 100644
      /// Every attachment's samples, one bit: the pass refuses attachments of two counts.
      pub(crate) samples: vk::SampleCountFlags,
      /// The layers every attachment and resolve renders from its own slice:
-@@ -1043,6 +1197,8 @@ pub(crate) struct Pass {
+@@ -1043,6 +1198,8 @@ pub(crate) struct Pass {
      /// the pass; `None` on a device with the loop, where the pass is a dynamic
      /// rendering.
      pub(crate) objects: Option<crate::render_pass::Begun>,
@@ -6504,7 +6679,7 @@ index 9d824180c..5b04f87a3 100644
  }
  
  #[cfg(test)]
-@@ -1144,21 +1300,167 @@ impl Pass {
+@@ -1144,21 +1301,167 @@ impl Pass {
              unsafe { objects.begin(device, command, self, resumed) };
              return;
          }
@@ -6683,7 +6858,7 @@ index 9d824180c..5b04f87a3 100644
              .layer_count(self.layers)
              .color_attachments(&colors);
          if let Some(depth) = &depth {
-@@ -1415,6 +1717,18 @@ impl Pass {
+@@ -1415,6 +1718,18 @@ impl Pass {
                              .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                      },
                  },
@@ -6702,7 +6877,7 @@ index 9d824180c..5b04f87a3 100644
                  LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
              };
              any_resolve |= resolve.is_some();
-@@ -1580,12 +1894,14 @@ impl Pass {
+@@ -1580,12 +1895,14 @@ impl Pass {
              stencil,
              area: [u32::MAX; 2],
              reach: [u32::MAX; 2],
@@ -6717,7 +6892,7 @@ index 9d824180c..5b04f87a3 100644
          };
          let colors = pass.colors.iter().flatten();
          let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
-@@ -1659,6 +1975,87 @@ impl Pass {
+@@ -1659,6 +1976,87 @@ impl Pass {
              pass.area[axis] = area;
              pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
          }
@@ -6805,7 +6980,7 @@ index 9d824180c..5b04f87a3 100644
          pass.positions = crate::positions::check(
              core.sample_locations.as_ref(),
              &d.sample_positions,
-@@ -1683,6 +2080,12 @@ impl Pass {
+@@ -1683,6 +2081,12 @@ impl Pass {
                  t.layout = vk::ImageLayout::GENERAL;
              }
          }
@@ -6818,7 +6993,7 @@ index 9d824180c..5b04f87a3 100644
      }
  }
  
-@@ -1712,7 +2115,7 @@ pub(crate) fn mixes_linear(
+@@ -1712,7 +2116,7 @@ pub(crate) fn mixes_linear(
      marked && (depth_or_stencil || unmarked)
  }
  
@@ -6827,7 +7002,7 @@ index 9d824180c..5b04f87a3 100644
  /// one, and `STORE` for `Store`, `DontCare` ([`StoreAction::DontCare`]), `Unknown`
  /// ([`StoreAction::Unknown`]) and the two that resolve, whose resolve is the attachment's
  /// ([`Target::info`]).
-@@ -1940,6 +2343,48 @@ pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
+@@ -1940,6 +2344,48 @@ pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
      }
  }
  
@@ -6876,7 +7051,7 @@ index 9d824180c..5b04f87a3 100644
  /// One attachment of `texture`, viewed as `attachment`, with its load and store actions, its
  /// clear value and its resolve.
  ///
-@@ -1953,6 +2398,20 @@ fn target(
+@@ -1953,6 +2399,20 @@ fn target(
      resolve: Option<Box<Resolve>>,
  ) -> Result<Target, Error> {
      let (load, store) = ops(load, store)?;
@@ -6897,7 +7072,7 @@ index 9d824180c..5b04f87a3 100644
      let layout = rendered_in(attachment.home);
      Ok(Target {
          texture: texture.clone(),
-@@ -2059,3 +2518,54 @@ pub(crate) fn clear_color(
+@@ -2059,3 +2519,54 @@ pub(crate) fn clear_color(
          _ => None,
      }
  }
@@ -8500,7 +8675,7 @@ index c6a1e3b43..2a0ae0feb 100644
      /// rule (the threads of the descriptor's required size, else its maximum, else the object
      /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 571b78c6d..5d422ee7d 100644
+index 571b78c6d..fab37ca10 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -10,19 +10,24 @@
@@ -10327,7 +10502,7 @@ index 571b78c6d..5d422ee7d 100644
              }
          }
          self.command_buffer.close_encoder(building);
-@@ -6302,13 +7113,50 @@ fn store_converted(
+@@ -6302,13 +7113,46 @@ fn store_converted(
      building.overs_after(written, false);
      building.wrote_texture_managed(&t.texture);
      building.wrote_texture_managed(&y.chroma);
@@ -10339,10 +10514,6 @@ index 571b78c6d..5d422ee7d 100644
  #[path = "tests/render_offsets.rs"]
  mod offset_tests;
  
-+#[cfg(test)]
-+#[path = "tests/input_writes.rs"]
-+mod input_write_tests;
-+
 +/// The single set-3 update of a pass: at most the ABI's input colour slots, with holes left
 +/// unwritten. Both descriptor arrays live through `write`, without temporary heap storage.
 +fn with_input_writes(
@@ -10379,7 +10550,7 @@ index 571b78c6d..5d422ee7d 100644
  impl Drop for RenderCommandEncoder {
      fn drop(&mut self) {
          self.end();
-@@ -6617,7 +7465,7 @@ fn fill_push(
+@@ -6617,7 +7461,7 @@ fn fill_push(
              // The pass's attachment's texture's second element, which the draw's attachment reads
              // checked (`attachment_reads`), or, where it reads the colour in place, bit 31.
              FieldValue::FetchedColor(color) => {
@@ -11173,8 +11344,39 @@ index 1823064e8..1b515a20c 100644
  }
  
  /// Withdraws the command buffers of the guest's from `parts`, the parts of a submission whose
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index be8d83b2a..d8d241e65 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -110,10 +110,13 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         levels: Vec::new(),
+         bindings: Vec::new(),
+         strides: false,
++        vertex_textures: false,
++        vertex_writes: false,
+         reads_unbound: false,
+         handle_float_images: false,
+         planes: false,
+         inputs: false,
++        needs_own_inputs: false,
+         writes_unbound: false,
+         unbound_storage: false,
+         reaches_unbound: false,
+@@ -123,9 +126,12 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         offsets: None,
+         blocks: [None; crate::render::TABLES],
+         first_instance_zero: false,
++        divided: false,
+         patches: false,
+         control_point_index_type: metal2vulkan::metal::TessellationControlPointIndexType::None,
+         selects_viewport: false,
++        reads_primitive_id: false,
++        reads_draw_bases: false,
+         stencil_bit: None,
+     }
+ }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index eddecf7e2..5a69f1910 100644
+index eddecf7e2..ef3dfa993 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -6,12 +6,13 @@
@@ -11522,7 +11724,30 @@ index eddecf7e2..5a69f1910 100644
              return named.buffer.did_modify_range(start, span);
          }
          let core = &inner.core;
-@@ -7916,6 +8002,14 @@ pub(crate) trait TextureObject {
+@@ -7861,6 +7947,22 @@ pub(crate) trait TextureObject {
+         self.object().descriptor.storage_mode == StorageMode::Memoryless
+     }
+ 
++    /// Whether this is a plain device-owned `StorageMode::Private` image (not imported /
++    /// IOSurface, not a swapchain drawable, not buffer-aliased, not heap- or surface-backed).
++    fn is_plain_private(&self) -> bool {
++        let obj = self.object();
++        if obj.descriptor.storage_mode != StorageMode::Private {
++            return false;
++        }
++        let Some(image) = obj.image_of() else {
++            return false;
++        };
++        image.imported.is_none()
++            && image.drawable.is_none()
++            && !image.copied_over
++            && image._under.is_none()
++    }
++
+     /// Whether shaders reach it through its views alone: its usage reaches shaders and it has no
+     /// index of its own ([`Device::new_texture_for_views`]), so no slot reaches it
+     /// ([`Refusal::TextureWithoutIndex`]). A texture no shader reaches has no index either.
+@@ -7916,6 +8018,14 @@ pub(crate) trait TextureObject {
              .is_some_and(|image| image.usage.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT))
      }
  
@@ -11537,7 +11762,7 @@ index eddecf7e2..5a69f1910 100644
      /// Its element of set 1's sampled-image array: its index, where it holds one, still owns it
      /// and its image has a sampled view. The runtime's own kernel reads a multisample texture's
      /// samples through it (`crate::blit`'s sample copies), its image at home.
-@@ -8733,6 +8827,21 @@ pub(crate) trait TextureObject {
+@@ -8733,6 +8843,21 @@ pub(crate) trait TextureObject {
          }
      }
  
@@ -11559,7 +11784,7 @@ index eddecf7e2..5a69f1910 100644
      /// Of a texture in place over a buffer, the memory a command reaches through it, as the
      /// copies over buffers track it (`crate::over`): its buffer's, whole, as for
      /// [`hazard_id`](Self::hazard_id); `None` for any other texture.
-@@ -8870,6 +8979,14 @@ pub(crate) trait TextureObject {
+@@ -8870,6 +8995,14 @@ pub(crate) trait TextureObject {
          }
      }
  
@@ -11574,7 +11799,7 @@ index eddecf7e2..5a69f1910 100644
      /// Whether it reads through a swizzle other than each channel's own.
      fn swizzled(&self) -> bool {
          TextureInner::reads(self.object()) != TextureSwizzleChannels::DEFAULT
-@@ -9124,7 +9241,7 @@ pub(crate) trait TextureObject {
+@@ -9124,7 +9257,7 @@ pub(crate) trait TextureObject {
              shared: named.buffer.is_shared(),
              class: device_copy.is_none().then_some(block.memory.class),
              imported: device_copy.is_none() && block.memory.imported(),
@@ -11583,7 +11808,7 @@ index eddecf7e2..5a69f1910 100644
              kind: OverCopyKind {
                  cause,
                  pixel_format: d.pixel_format,
-@@ -9869,6 +9986,14 @@ impl Buffer {
+@@ -9869,6 +10002,14 @@ impl Buffer {
          unplaced: Unplaced,
          fence: Option<&mut dyn RestoreFence>,
      ) -> Result<Texture, Error> {
@@ -11598,7 +11823,7 @@ index eddecf7e2..5a69f1910 100644
          let d = self.over_descriptor(descriptor);
          if d.texture_type == TextureType::TextureBuffer {
              let usage = texel_shape(&d)?;
-@@ -10384,7 +10509,7 @@ pub(crate) struct OverCopy {
+@@ -10384,7 +10525,7 @@ pub(crate) struct OverCopy {
      /// The bytes shaders reach are in an imported block (`Metrics::over_copies_imported`).
      pub(crate) imported: bool,
      /// The bytes shaders reach are in a block no host write reaches

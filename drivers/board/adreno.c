@@ -6294,7 +6294,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &h
  * gpu_kept) are let go once given back longer than this many seconds ago (0: only when their program asks again, as
  * before); sysctl kern.hakios.gpu_kept_seconds. And what every program holds, a line each: sysctl kern.hakios.gpu_memory.
  */
-uint32_t hakios_gpu_kept_seconds = 10;
+uint32_t hakios_gpu_kept_seconds = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_kept_seconds, 0,
     "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
 

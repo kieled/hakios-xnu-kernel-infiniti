@@ -72,6 +72,7 @@ enum {
 	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics (HAP530_HV rev 5.x) over SPMI (board/haptic_qcom_hv.c) */
 	HAKIOS_HAS_SPEAKER_TFA9865 = 1u << 25,  /* two NXP TFA9865 smart amplifiers on I2C (board/speaker_tfa9865.c, board/sound.c) */
 	HAKIOS_HAS_GPU_GEN8        = 1u << 26,  /* an Adreno of the Gen8 family (e.g. Adreno 840v2) behind a GMU (board/adreno.c, gpu=1) */
+	HAKIOS_HAS_MIC_WCD9395     = 1u << 27,  /* WCD9395 codec over SoundWire v2.0.2 on SM8850 LPASS (board/mic_wcd9395.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -219,6 +220,10 @@ struct hakios_board {
 		uint8_t swr_tx_pin_count;
 		uint8_t swr_tx_pins[4];         /* the TX SoundWire's pins among them: its clock, then its data lines */
 		uint8_t swr_tx_slew[4];         /* ... each one's field (two bits) in the slew register */
+		uint32_t rx_macro;              /* SM8850+ RX codec macro */
+		uint32_t swr2, swr1;            /* SM8850+ SoundWire v2.0.2 masters (swr2 TX/VA, swr1 RX) */
+		uint32_t lpi_tlmm;              /* SM8850+ LPI TLMM pin controller (slew bit 11 in each pin's own reg) */
+		uint32_t wakeup_reg;            /* LPASS/TLMM wakeup-capable register for codec reset/interrupt line */
 	} lpass;
 
 	/* the way to the SoC's other processors (soc: ipc { }) */

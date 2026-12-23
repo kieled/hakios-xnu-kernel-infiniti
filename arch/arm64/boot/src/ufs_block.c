@@ -115,6 +115,7 @@ device_path_print(uint64_t unit, const efi_device_path *dp)
 #define HC_PA              (PLAT->ufs)         /* the SoC file's platform { } ufs: the device tree's ufshc node, "ufs_mem" */
 #define HC_CAP             0x00
 #define HC_VER             0x08
+#define HC_AHIT            0x18
 #define HC_IS              0x20
 #define HC_IE              0x24
 #define HC_HCS             0x30
@@ -126,6 +127,22 @@ device_path_print(uint64_t unit, const efi_device_path *dp)
 #define HC_UTRLRSR         0x60
 #define HC_UTRLCNR         0x64
 #define HC_UTMRLDBR        0x78
+#define HC_UICCMD          0x90
+#define HC_UICCMDARG1      0x94
+#define HC_UICCMDARG2      0x98
+#define HC_UICCMDARG3      0x9c
+
+#define HC_HCS_UCRDY       (1u << 3)
+#define HC_HCS_UPMCRS_SHIFT 8
+#define HC_HCS_UPMCRS_MASK (7u << HC_HCS_UPMCRS_SHIFT)
+#define HC_HCS_UPMCRS_LOCAL 1u
+#define HC_IS_UHXS         (1u << 5)
+#define HC_IS_UCCS         (1u << 10)
+#define HC_IS_FATAL        ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))
+#define HC_UIC_DME_GET     0x01u
+#define HC_UIC_HIBERN8_EXIT 0x18u
+#define HC_MPHY_TX_FSM_L0  0x00410000u
+#define HC_MPHY_TX_HIBERN8 1u
 #define HC_SLOTS           32
 #define HC_UCD_OFFSET      0x1000
 #define HC_UCD_SIZE        0x800
@@ -168,17 +185,105 @@ hc_list_is_uefis(void)
 static void
 hc_print_state(const char *when)
 {
-	print("ufs: %s: list %x:%x (UEFI's %x:%x), run %x, doorbell %x, HCS %x, IS %x, IE %x, completion %x, "
+	print("ufs: %s: list %x:%x (UEFI's %x:%x), run %x, doorbell %x, HCS %x, IS %x, IE %x, AHIT %x, completion %x, "
 	    "task doorbell %x\n", when, (uint64_t)hc_rd(HC_UTRLBAU), (uint64_t)hc_rd(HC_UTRLBA), (uint64_t)hc_uefi_hi,
 	    (uint64_t)hc_uefi_lo, (uint64_t)hc_rd(HC_UTRLRSR), (uint64_t)hc_rd(HC_UTRLDBR), (uint64_t)hc_rd(HC_HCS),
-	    (uint64_t)hc_rd(HC_IS), (uint64_t)hc_rd(HC_IE), (uint64_t)hc_rd(HC_UTRLCNR), (uint64_t)hc_rd(HC_UTMRLDBR));
+	    (uint64_t)hc_rd(HC_IS), (uint64_t)hc_rd(HC_IE), (uint64_t)hc_rd(HC_AHIT), (uint64_t)hc_rd(HC_UTRLCNR),
+	    (uint64_t)hc_rd(HC_UTMRLDBR));
+}
+
+/*
+ * Bounded polled UIC command for crash/hang Hibern8 recovery (DME_GET / DME_HIBERNATE_EXIT).
+ * Clears only 0x400 (UCCS) or 0x420 (UCCS|UHXS) in IS; never reads UIC error registers 0x38..0x48.
+ */
+static int
+hc_uic_cmd(uint32_t cmd, uint32_t arg1, uint32_t *arg3_out)
+{
+	uint32_t link_bit = (cmd == HC_UIC_HIBERN8_EXIT) ? HC_IS_UHXS : 0u;
+	uint32_t clear_bits = HC_IS_UCCS | link_bit;
+	uint64_t t;
+	uint32_t is, res;
+
+	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_HCS) & HC_HCS_UCRDY) == 0 && hc_ms_since(t) < 100;) {
+	}
+	if ((hc_rd(HC_HCS) & HC_HCS_UCRDY) == 0) {
+		return 0;
+	}
+	hc_wr(HC_IS, clear_bits);
+	hc_wr(HC_UICCMDARG1, arg1);
+	hc_wr(HC_UICCMDARG2, 0);
+	hc_wr(HC_UICCMDARG3, 0);
+	hc_wr(HC_UICCMD, cmd);
+	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_IS) & HC_IS_UCCS) == 0 && hc_ms_since(t) < 100;) {
+	}
+	if ((hc_rd(HC_IS) & HC_IS_UCCS) == 0) {
+		return 0;
+	}
+	res = hc_rd(HC_UICCMDARG2) & 0xffu;
+	if (res != 0) {
+		hc_wr(HC_IS, clear_bits);
+		return 0;
+	}
+	if (link_bit != 0) {
+		int ok;
+
+		for (t = READ_SYSREG(CNTVCT_EL0); ((is = hc_rd(HC_IS)) & link_bit) == 0 &&
+		    (is & HC_IS_FATAL) == 0 && hc_ms_since(t) < 500;) {
+		}
+		is = hc_rd(HC_IS);
+		ok = (is & link_bit) != 0 && (is & HC_IS_FATAL) == 0 &&
+		    ((hc_rd(HC_HCS) & HC_HCS_UPMCRS_MASK) >> HC_HCS_UPMCRS_SHIFT) == HC_HCS_UPMCRS_LOCAL;
+		hc_wr(HC_IS, clear_bits);
+		return ok;
+	}
+	if (arg3_out != NULL) {
+		*arg3_out = hc_rd(HC_UICCMDARG3);
+	}
+	hc_wr(HC_IS, clear_bits);
+	return 1;
+}
+
+/*
+ * Disable Auto-Hibernate 8 (AHIT=0) and ensure the M-PHY link is out of Hibern8 BEFORE restoring UEFI's UTRLBA.
+ * Without this, a kernel panic while AHIT!=0 had put the link into Hibern8 would leave UEFI's UFSDxe hung on its next doorbell.
+ */
+static void
+hc_wake_link(const char *when)
+{
+	uint32_t ahit = hc_rd(HC_AHIT), tx_before = 0xffffffffu, tx_after = 0xffffffffu;
+	int exit_ok = 0;
+
+	if (ahit != 0) {
+		hc_wr(HC_AHIT, 0);
+		if (hc_rd(HC_AHIT) != 0) {
+			print("ufs: %s: AHIT %x did not clear to 0 (now %x)\n", when, (uint64_t)ahit, (uint64_t)hc_rd(HC_AHIT));
+		}
+	}
+	if (!hc_uic_cmd(HC_UIC_DME_GET, HC_MPHY_TX_FSM_L0, &tx_before)) {
+		print("ufs: %s: DME_GET(MPHY_TX_FSM_STATE) failed (AHIT was %x, HCS %x, IS %x)\n", when,
+		    (uint64_t)ahit, (uint64_t)hc_rd(HC_HCS), (uint64_t)hc_rd(HC_IS));
+		return;
+	}
+	tx_after = tx_before;
+	if (tx_before == HC_MPHY_TX_HIBERN8) {
+		exit_ok = hc_uic_cmd(HC_UIC_HIBERN8_EXIT, 0, NULL);
+		if (exit_ok) {
+			(void)hc_uic_cmd(HC_UIC_DME_GET, HC_MPHY_TX_FSM_L0, &tx_after);
+		}
+		print("ufs: %s: link was in Hibern8 (AHIT was %x): DME_HIBERNATE_EXIT %s, TX_FSM %x->%x\n", when,
+		    (uint64_t)ahit, exit_ok && tx_after != HC_MPHY_TX_HIBERN8 ? "ok" : "FAILED",
+		    (uint64_t)tx_before, (uint64_t)tx_after);
+	} else if (ahit != 0) {
+		print("ufs: %s: AHIT %x cleared to 0, link awake (TX_FSM %x)\n", when, (uint64_t)ahit, (uint64_t)tx_before);
+	}
 }
 
 /*
  * Whatever the kernel left: UEFI's list back in the controller. The kernel is told to send nothing
  * more (it looks before every doorbell, with interrupts off), given 50 ms, then what is in flight
  * is waited for (1 s), cleared if it does not finish (UTRLCLR: every slot of that list is the
- * kernel's), the list stopped, UEFI's address written back, the list started, all read back.
+ * kernel's), Auto-Hibernate 8 disabled and Hibern8 exited if needed, the list stopped, UEFI's
+ * address written back, the list started, all read back.
  */
 static void
 hc_take_back(const char *when)
@@ -194,6 +299,11 @@ hc_take_back(const char *when)
 	rsr = hc_rd(HC_UTRLRSR);
 	db = hc_rd(HC_UTRLDBR);
 	if (lo == hc_uefi_lo && hi == hc_uefi_hi && (rsr & 1)) {
+		if (hc_rd(HC_AHIT) != 0) {
+			for (t = READ_SYSREG(CNTVCT_EL0); (db = hc_rd(HC_UTRLDBR)) != 0 && hc_ms_since(t) < 1000;) {
+			}
+			hc_wake_link(when);
+		}
 		print("ufs: %s: UEFI's transfer list is in the controller (%x), running, doorbell %x\n", when, (uint64_t)lo,
 		    (uint64_t)db);
 		return;
@@ -217,6 +327,8 @@ hc_take_back(const char *when)
 			print("ufs: %s: doorbell %x after the clear\n", when, (uint64_t)db);
 		}
 	}
+	/* disable AH8 and exit Hibern8 BEFORE restoring UEFI's UTRLBA/UTRLBAU */
+	hc_wake_link(when);
 	/* the completion notifications the kernel's requests left (it says what there was when its list went in) */
 	flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
 	    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));

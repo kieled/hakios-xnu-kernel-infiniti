@@ -23,7 +23,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `torch-pm8350c` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 | `camera-sm7325` | `spmi { }`: `channels`; `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `camera-stream`; `camera { }` | `camera { }`: `pmic-pins`, `pmic-reset`, `sensors` | `cam=N` |
 | `wifi-wcn6750` | `rpmh { }`; `pins { }`; `spmi { }`; `ipc { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `dsp-memory`, `dsp-memory-size` | `wifi=1` |
-| `mic-wcd938x` | `pins { }`; `lpass { }` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
+| `mic-wcd938x` | `pins { }`; `lpass { }`: `tx-swr`, `tx-swr-hctl`, `lpi`, `lpi-slew`, `swr-tx-pins`, `swr-tx-slew` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
 | `display-scan` | `display { }`: `intf1`; `clocks { }`: `gcc-disp-ahb-cbcr`, `dispcc`, `dispcc-mdss-gdscr`, `dispcc-mdss-ahb-cbcr` | nothing | `fb_scan=1, the default` |
 | `gpu-a660` | `adreno { }`; `clocks { }`: `gcc-disp-ahb-cbcr`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `hang-cycles`, `speed-fuse`, `highest-bank-bit`, `speeds-khz`, `speed-levels`, `default-speed`, `primitive-fifo`, `gaming-fuse`, `gcc-debug-gpucc` | `gpu=1` |
 | `virtio` | `virtio { }` | nothing | `virtio_net=1, virtio_input=1` |
@@ -38,6 +38,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `haptic-qcom-hv` | `spmi { }`: `channels` | `haptic-hv { }`: `cfg-ppid`, `ptn-ppid`, `vmax-mv`, `lra-period-us` | `haptic=1 looks; haptic=2 plays a tap; haptic=5 is the motor for Darwin` |
 | `speaker-tfa9865` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function` | `speaker_probe=N looks; sound=N with adsp=1` |
 | `gpu-gen8` | `adreno { }`; `clocks { }`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `hang-cycles`, `speed-fuse`, `highest-bank-bit`, `speeds-khz`, `speed-levels`, `default-speed`, `zap-memory`, `zap-size` | `gpu=1` |
+| `mic-wcd9395` | `pins { }`; `lpass { }`: `rx-macro`, `swr2`, `swr1`, `lpi-tlmm`, `wakeup-reg` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

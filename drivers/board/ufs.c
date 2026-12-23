@@ -236,6 +236,7 @@ static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+static bool ufs_ro_latched;                     /* irreversible read-only latch (ufs_ro=1 or board without storage { }) */
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
@@ -374,12 +375,17 @@ static int
 ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
 {
 	uint64_t bytes = count * ufs_page->part[part].block_size, started, waited_ms = 0;
-	uint32_t seq = ++ufs_seq;
+	uint32_t seq;
 	int64_t status;
 
+	if (op == BLOCK_OP_WRITE && ufs_ro_latched) {
+		ufs_write_refused++;
+		return EPERM;
+	}
 	if (ufs_dead || ufs_closing) {
 		return EIO;
 	}
+	seq = ++ufs_seq;
 	if (op == BLOCK_OP_READ) {
 		if (part == ufs_last_part && lba == ufs_last_end) {
 			ufs_sequential++;
@@ -674,6 +680,10 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	uint64_t nbs, per;
 	int error = 0;
 
+	if (ufs_ro_latched) {
+		ufs_write_refused++;
+		return EPERM;
+	}
 	if (!ufs_ready || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
 		ufs_write_refused++;
 		return EROFS;
@@ -788,6 +798,10 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 {
 	int error = ENXIO;
 
+	if (ufs_ro_latched) {
+		ufs_write_refused++;
+		return EPERM;
+	}
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
 	}
@@ -808,6 +822,9 @@ ufs_var_flush(void)
 {
 	int error = 0;
 
+	if (ufs_ro_latched) {
+		return EPERM;
+	}
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_flush(ufs_var_lun);
 	}
@@ -1244,6 +1261,10 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 	int error = 0;
 	bool var = ufs_is_var(dev);
 
+	if (ufs_ro_latched) {
+		ufs_write_refused++;
+		return EPERM;
+	}
 	if (!var && (!ufs_ready || part >= ufs_parts || ufs_write_part < 0 || part != (uint32_t)ufs_write_part)) {
 		return EROFS;
 	}
@@ -2001,6 +2022,67 @@ ufs_watch_start(void)
 	}
 }
 
+/*
+ * Prime UEFI's slot 0 with a benign 1-block READ(10) on LUN 0 before ufshc_probe() inspects it:
+ * an older loader/hook (without ufs_service.c's own seed) may leave SYNCHRONIZE CACHE(10) (CDB 0x35)
+ * on LUN 4 in slot 0 after flushing/deleting its log, which causes ufshc_probe() to refuse takeover.
+ * Strictly read-only (BLOCK_OP_READ of 1 native block at LBA 0 through the loader mailbox).
+ */
+static void
+ufs_prime_slot0(void)
+{
+	uint32_t target = BLOCK_MAX_PARTS;
+	uint32_t bs;
+	uint8_t *tmp;
+	int error;
+
+	if (!ufs_ready || ufs_page == NULL || ufs_dead || ufs_closing || ufshc_list_in()) {
+		return;
+	}
+	/*
+	 * Pick a LUN 0 entry (explicit lun == 0, or lun == 0xff with unit == 0 when UEFI's device path
+	 * omits LUN, as on Qualcomm UFSDxe). Prefer the whole unit0 (BLOCK_PART_UNIT) with 4096-byte
+	 * blocks, then any 4096-byte LUN 0 partition, then any LUN 0 entry with blocks > 0.
+	 */
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		volatile struct loader_block_part *e = &ufs_page->part[i];
+
+		if (e->blocks == 0 || e->block_size == 0 || e->block_size > ufs_buffer_size) {
+			continue;
+		}
+		if (!(e->lun == 0 || (e->lun == 0xff && e->unit == 0))) {
+			continue;
+		}
+		if ((e->flags & BLOCK_PART_UNIT) != 0 && e->block_size == 4096) {
+			target = i;
+			break;
+		}
+		if (target == BLOCK_MAX_PARTS ||
+		    (e->block_size == 4096 && ufs_page->part[target].block_size != 4096)) {
+			target = i;
+		}
+	}
+	if (target == BLOCK_MAX_PARTS) {
+		printf("ufs: native: slot-0 prime skipped: no LUN 0 partition or unit\n");
+		return;
+	}
+	bs = ufs_page->part[target].block_size;
+	tmp = kalloc_data(bs, Z_WAITOK);
+	if (tmp == NULL) {
+		printf("ufs: native: slot-0 prime skipped: no memory\n");
+		return;
+	}
+	error = ufs_read_mailbox(target, 0, tmp, bs);
+	kfree_data(tmp, bs);
+	if (error != 0) {
+		printf("ufs: native: slot-0 prime failed on %s (unit %u, %u B, error %d)\n",
+		    ufs_page->part[target].name, ufs_page->part[target].unit, bs, error);
+	} else {
+		printf("ufs: native: primed UEFI slot 0 via 1-block read of %s (unit %u, lba 0, %u B)\n",
+		    ufs_page->part[target].name, ufs_page->part[target].unit, bs);
+	}
+}
+
 /* ---- bringing it up ---- */
 
 void
@@ -2072,6 +2154,20 @@ hakios_ufs_init(void)
 	ufs_workers_start();
 
 	/*
+	 * ufs_ro=1: irreversible read-only latch for all UFS devices (default 1 whenever the board has no storage { };
+	 * never weakened to writable if storage.blocks == 0). Rejects write windows and BLOCK_OP_WRITE with EPERM.
+	 */
+	{
+		uint32_t ro = !UFS_OWN ? 1 : 0;
+
+		PE_parse_boot_argn("ufs_ro", &ro, sizeof(ro));
+		if (!UFS_OWN || ro != 0) {
+			ufs_ro_latched = true;
+			ufshc_latch_ro();
+		}
+	}
+
+	/*
 	 * ufs_write=1: /dev/rufs_darwin takes writes, past the Darwin volume and the cryptexes. darwin
 	 * has to be the partition the port was set up with, in everything the loader's table says of
 	 * it; the loader looks at its GUIDs besides, and refuses the same bounds of its own accord.
@@ -2082,6 +2178,9 @@ hakios_ufs_init(void)
 
 		if (!UFS_OWN) {
 			printf("ufs: nothing takes writes: this board's file does not say which partition is the port's own (storage { })\n");
+			offered = 0;
+		} else if (ufs_ro_latched) {
+			printf("ufs: nothing takes writes: read-only latch is set (ufs_ro=1)\n");
 			offered = 0;
 		} else if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
@@ -2146,6 +2245,9 @@ hakios_ufs_init(void)
 		uint32_t mode = check, compare = 0;
 
 		PE_parse_boot_argn("ufs_native_check", &compare, sizeof(compare));
+		if (mode != 2) {
+			ufs_prime_slot0();
+		}
 		if (!ufshc_probe(&offer, mode == 2)) {
 			if (mode != 2) {
 				printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
@@ -2186,7 +2288,7 @@ hakios_ufs_init(void)
 	 * on. Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the
 	 * loader), when the driver is in and knows darwin's unit.
 	 */
-	if (ufs_write_part >= 0) {
+	if (ufs_write_part >= 0 && !ufs_ro_latched) {
 		uint32_t native = 1;
 
 		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
@@ -2198,7 +2300,7 @@ hakios_ufs_init(void)
 			ufs_var_lun = ufs_lun[ufs_write_part];
 			ufs_var_lba = first + UFS_VAR_FIRST;
 			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_var_lba,
-			    first + ufs_page->part[ufs_write_part].blocks) == 0;
+			    first + ufs_page->part[ufs_write_part].blocks);
 		}
 		printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
 		    UFS_VAR_FIRST, (uint64_t)ufs_page->part[ufs_write_part].blocks - 1, ufs_var_bytes() >> 20,

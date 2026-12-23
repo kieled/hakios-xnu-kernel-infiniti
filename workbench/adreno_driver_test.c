@@ -2126,6 +2126,18 @@ gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
 	hfi = NULL;
 }
 
+/* 17. M2 Priority 3 defaults: extended 30s kept-buffer TTL, opt-in gpu8_preempt=0 default */
+static void
+gen8_gpu_kept_ttl_and_preempt_defaults(void)
+{
+	CHECK(hakios_gpu_kept_seconds == 30u,
+	    "hakios_gpu_kept_seconds default is 30s (got %u)", hakios_gpu_kept_seconds);
+	CHECK(gpu8_preempt_arg == 0u,
+	    "gpu8_preempt_arg remains 0 by default for live A/B testing (got %u)", gpu8_preempt_arg);
+	CHECK(hakios_gpu_fair_ms == 30u,
+	    "hakios_gpu_fair_ms default is 30ms (got %u)", hakios_gpu_fair_ms);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2152,6 +2164,7 @@ main(int argc, char **argv)
 		{ "gen8_preempt_setup_rollback_and_race", gen8_preempt_setup_rollback_and_race },
 		{ "gen8_gpu_gov_thermal_decoupling_and_ramp", gen8_gpu_gov_thermal_decoupling_and_ramp },
 		{ "gen8_gpu_gov_boost_idle_sleep_and_teardown", gen8_gpu_gov_boost_idle_sleep_and_teardown },
+		{ "gen8_gpu_kept_ttl_and_preempt_defaults", gen8_gpu_kept_ttl_and_preempt_defaults },
 	};
 
 	if (argc < 2) {

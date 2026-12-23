@@ -299,6 +299,55 @@ answers(void)
 	CHECK(hc_complete(&s, "a test", true) == 0, "to TEST UNIT READY: taken");
 }
 
+/* irreversible RO latch blocks write windows, ufshc_write/ufshc_flush (EPERM), and short-circuits ufshc_permitted() */
+static void
+ro_latch_blocks_write_window(void)
+{
+	struct hc_slot s = a_slot();
+	struct hc_cmd c;
+	uint8_t buf[BLOCK] = { 0 };
+	uint8_t upiu[32];
+
+	/* Even if a write window existed before latching, ufshc_latch_ro() zeroes it irreversibly */
+	CHECK(ufshc_set_write_window(0, 1000, 2000), "window allowed before RO latch");
+	CHECK(hc_write_first == 1000 && hc_write_end == 2000, "window bounds set before latch");
+
+	ufshc_latch_ro();
+	CHECK(ufshc_ro_latched(), "RO latch is active");
+	CHECK(hc_write_lun == 0xff && hc_write_first == 0 && hc_write_end == 0, "RO latch zeroed existing write window");
+	CHECK(!ufshc_set_write_window(0, 1000, 2000), "ufshc_set_write_window() returns false when latched");
+	CHECK(hc_write_lun == 0xff && hc_write_first == 0 && hc_write_end == 0, "window bounds remain zeroed");
+	CHECK(!ufshc_can_write(), "ufshc_can_write() is false");
+	CHECK(ufshc_write(0, 1000ull * BLOCK, buf, BLOCK) == EPERM, "ufshc_write() returns EPERM immediately");
+	CHECK(ufshc_flush(0) == EPERM, "ufshc_flush() returns EPERM immediately");
+
+	/* Even if someone forcefully populated write-window globals, ufshc_permitted() short-circuits straight to hc_refusal() */
+	hc_write_lun = 0;
+	hc_write_first = 1000;
+	hc_write_end = 2000;
+	hc_make_write(&c, 0, 1, 1000, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "WRITE(10) refused despite populated window globals");
+	CHECK(hc_place(&s, &c, BLOCK) == EPERM && slot_ucd[0] == 0xeeeeeeeeu && slot_utrd[0] == 0xeeeeeeeeu,
+	    "WRITE(10) not placed into slot");
+
+	command(upiu, UPIU_COMMAND, UPIU_FLAG_WRITE, 0, BLOCK, 0x8a, 0, 1);
+	CHECK(!ufshc_permitted(upiu, UTRD_CT_UFS | UTRD_DD_OUT), "WRITE(16) refused when RO latched");
+
+	hc_make_sync(&c, 0, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "SYNCHRONIZE CACHE(10) refused despite populated window globals");
+	CHECK(hc_place(&s, &c, 0) == EPERM, "SYNCHRONIZE CACHE(10) not placed into slot");
+
+	/* Calling ufshc_set_write_window() again re-zeroes bounds and still returns false */
+	CHECK(!ufshc_set_write_window(0, 1000, 2000), "ufshc_set_write_window() still returns false");
+	CHECK(hc_write_lun == 0xff && hc_write_first == 0 && hc_write_end == 0, "ufshc_set_write_window() zeroes window bounds");
+
+	/* Read commands and TEST UNIT READY continue to pass */
+	hc_make_read(&c, 0, 1, 1000, 1);
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "READ(10) still permitted when RO latched");
+	hc_make_tur(&c, 0, 0);
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "TEST UNIT READY still permitted when RO latched");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -306,7 +355,7 @@ main(int argc, char **argv)
 		{ "own_cases", own_cases }, { "every_operation", every_operation }, { "everything_else", everything_else },
 		{ "read_lengths", read_lengths }, { "units_past_the_eighth", units_past_the_eighth }, { "permitted_or_said", permitted_or_said },
 		{ "a_read_placed", a_read_placed }, { "entries_exactly", entries_exactly }, { "a_write_not_placed", a_write_not_placed },
-		{ "answers", answers },
+		{ "answers", answers }, { "ro_latch_blocks_write_window", ro_latch_blocks_write_window },
 	};
 
 	if (argc < 2) {

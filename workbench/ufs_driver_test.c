@@ -18,7 +18,7 @@ void loader_log_putc(char c);
 
 /* what the driver says, kept where logged() looks */
 static void
-said(const char *format, ...)
+ufs_test_said(const char *format, ...)
 {
 	char line[768];
 	va_list arguments;
@@ -31,12 +31,15 @@ said(const char *format, ...)
 	}
 }
 
+static inline int buf_map_range(buf_t bp, caddr_t *io_addr) { return buf_map(bp, io_addr); }
+static inline int buf_unmap_range(buf_t bp) { return buf_unmap(bp); }
+
 /* (the kernel's printf takes %llu for a uint64_t, which on this host is an unsigned long of the same size) */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-variable"
-#define printf said
+#define printf ufs_test_said
 #include "board/board.c"
 #include "board/ufs.c"
 #undef printf                           /* (the driver's is its own: what the test prints is the test's) */
@@ -209,8 +212,25 @@ void loader_return(void) {}
  * it) and whether its list goes back in
  */
 static unsigned switched_out, switched_in, native_reads;
+static unsigned probe_calls, asked_at_probe;
+static uint32_t probe_last_op, probe_last_part;
+static uint64_t probe_last_lba, probe_last_count;
 static int native_error = EIO, switch_in_error = EIO;
-bool ufshc_probe(const struct ufshc_loader *loader __unused, bool only __unused) { return false; }
+bool
+ufshc_probe(const struct ufshc_loader *loader __unused, bool only __unused)
+{
+	probe_calls++;
+	asked_at_probe = asked_n;
+	if (asked_n > 0) {
+		unsigned last = asked_n - 1 < ASKED ? asked_n - 1 : ASKED - 1;
+
+		probe_last_op = asked[last].op;
+		probe_last_part = asked[last].part;
+		probe_last_lba = asked[last].lba;
+		probe_last_count = asked[last].count;
+	}
+	return false;
+}
 bool ufshc_available(void) { return false; }
 void ufshc_set_luns(uint32_t mask __unused) {}
 static void (*while_switching_in)(void);       /* (what happens elsewhere while the list goes in, with the mailbox held) */
@@ -234,10 +254,14 @@ void ufshc_report(const char *when __unused) {}
 /* (the same read, its caller spinning a while before it sleeps: here there is no waiting either way) */
 int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us __unused) { return ufshc_read(lun, offset, dst, len); }
 /* the data volume's writes (ufs_write=1 with the native driver): no controller here, so nothing may be written */
-int ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64_t end __unused) { return ENXIO; }
+static unsigned ro_latched_calls;
+static bool stub_ro_latched;
+void ufshc_latch_ro(void) { ro_latched_calls++; stub_ro_latched = true; }
+bool ufshc_ro_latched(void) { return stub_ro_latched; }
+bool ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64_t end __unused) { return false; }
 bool ufshc_can_write(void) { return false; }
-int ufshc_write(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused) { return EROFS; }
-int ufshc_flush(uint8_t lun __unused) { return 0; }
+int ufshc_write(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused) { return stub_ro_latched ? EPERM : EROFS; }
+int ufshc_flush(uint8_t lun __unused) { return stub_ro_latched ? EPERM : 0; }
 /* Settings' disk0 (BoardMedia.cpp) and the data volume's last commit (fs/apfs/apfs_rw.c): neither is here */
 int hakios_media_publish(const char *bsd_name __unused, uint64_t bytes __unused, uint32_t block_size __unused, int major __unused, int minor __unused) { return 0; }
 void apfs_rw_sync_all(void) {}
@@ -551,8 +575,12 @@ partition_must_be_the_ports(void)
 	CHECK(logged(cases[i]), "case %u: said why: %s", i, log_text);
 	CHECK(!logged("takes writes, whole blocks"), "case %u: and not that anything takes writes: %s", i, log_text);
 	CHECK(try_as_root("var_busy", 1) == 0, "(the writer has said it is the one)");
-	CHECK(fake_dev_pwrite(i == 7 ? "rufs_darwin2" : "rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EROFS && done == 0, "case %u: a write is refused", i);
-	CHECK(fake_dev_pwrite("rufs_super", data, 4096, 0, &done) == EROFS, "case %u: on the partition the loader named too", i);
+	{
+		int want_err = (i == 9) ? EPERM : EROFS;
+
+		CHECK(fake_dev_pwrite(i == 7 ? "rufs_darwin2" : "rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == want_err && done == 0, "case %u: a write is refused", i);
+		CHECK(fake_dev_pwrite("rufs_super", data, 4096, 0, &done) == want_err, "case %u: on the partition the loader named too", i);
+	}
 	CHECK(asked_n == 0, "case %u: the loader was asked nothing: %u", i, asked_n);
 	CHECK(fake_dev_pread("rufs_super", data, 4096, 0, &done) == 0 && is_disk(SUPER, 0, data, 4096), "case %u: reading goes on as it did", i);
 }
@@ -1075,6 +1103,138 @@ a_request_that_waits(void)
 	    sizeof(data)) && ufs_async == 0, "served at once, not queued");
 }
 
+/* ufs_ro=1 irreversibly blocks BLOCK_OP_WRITE even with ufs_write=1 on a board that has storage { } */
+static void
+ufs_ro_blocks_writes(void)
+{
+	static uint8_t data[4096];
+	size_t done = 9;
+	int req_err;
+
+	loader("ufs_write=1 ufs_ro=1");
+	hakios_ufs_init();
+	CHECK(ufs_ro_latched && ro_latched_calls >= 1 && stub_ro_latched, "RO latch propagated to ufshc");
+	CHECK(ufs_write_part == -1 && !ufs_var_native, "no write partition or native write window");
+	CHECK(logged("read-only latch is set (ufs_ro=1)"), "logged RO refusal: %s", log_text);
+	CHECK(try_as_root("var_busy", 1) == 0, "claim held");
+	CHECK(fake_dev_open("rufs_darwin", FREAD | FWRITE) == EROFS, "cannot open for writing");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EPERM && done == 0, "ufs_cwrite returns EPERM");
+	CHECK(ufs_write(DARWIN, AT(WRITE_FIRST), data, 4096) == EPERM, "ufs_write returns EPERM");
+	lck_mtx_lock(&ufs_lock);
+	req_err = ufs_request(BLOCK_OP_WRITE, DARWIN, WRITE_FIRST, 1, NULL, data);
+	lck_mtx_unlock(&ufs_lock);
+	CHECK(req_err == EPERM, "ufs_request(BLOCK_OP_WRITE) returns EPERM");
+	CHECK(n("ufs_writes") == 0 && n("ufs_write_bytes") == 0 && writes_asked == 0,
+	    "zero writes ever issued: ufs_writes=%llu, writes_asked=%u", (unsigned long long)n("ufs_writes"), writes_asked);
+	CHECK(fake_dev_pread("rufs_darwin", data, 4096, AT(1), &done) == 0 && done == 4096 && is_disk(DARWIN, 4096, data, 4096),
+	    "reads still work under ufs_ro=1");
+}
+
+/* board without storage { } defaults ufs_ro to 1 and cannot be weakened by ufs_ro=0 */
+static void
+ufs_ro_default_no_storage(void)
+{
+	static uint8_t data[4096];
+	size_t done = 9;
+	int req_err;
+
+	loader("ufs_write=1 ufs_ro=0");
+	board = "phone-cmd";                    /* no storage { } -> storage.blocks == 0 */
+	hakios_ufs_init();
+	CHECK(ufs_ro_latched && ro_latched_calls >= 1 && stub_ro_latched, "RO latch enforced despite ufs_ro=0");
+	CHECK(ufs_write_part == -1, "no write partition");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EPERM && done == 0, "ufs_cwrite returns EPERM");
+	lck_mtx_lock(&ufs_lock);
+	req_err = ufs_request(BLOCK_OP_WRITE, DARWIN, WRITE_FIRST, 1, NULL, data);
+	lck_mtx_unlock(&ufs_lock);
+	CHECK(req_err == EPERM && n("ufs_writes") == 0 && writes_asked == 0, "ufs_request(BLOCK_OP_WRITE) blocked with ufs_writes==0");
+}
+
+/* ufs_native=1 primes UEFI slot 0 with a benign 1-block LUN-0 read before ufshc_probe(), with zero writes and RO preserved */
+static void
+ufs_native_primes_slot0(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned i = which ? (unsigned)atoi(which) : 0;
+	static uint8_t data[4096];
+	size_t done = 9;
+	int req_err;
+
+	switch (i) {
+	case 0:
+		/* LUN 4 partition listed first, LUN 0 unit0 + partitions after: must prime LUN 0 (unit0), 1 block at LBA 0 */
+		loader("ufs_native=1 ufs_ro=1");
+		page->part[BOOT].unit = 4;
+		hakios_ufs_init();
+		CHECK(probe_calls == 1, "ufshc_probe called once: %u", probe_calls);
+		CHECK(asked_at_probe == 1 && asked_n == 1, "one prime read before ufshc_probe: at_probe=%u total=%u",
+		    asked_at_probe, asked_n);
+		CHECK(probe_last_op == BLOCK_OP_READ && probe_last_part == UNIT0 && probe_last_lba == 0 && probe_last_count == 1,
+		    "primed unit0 LBA 0 count 1 read: op=%u part=%u lba=%llu count=%llu",
+		    probe_last_op, probe_last_part, (unsigned long long)probe_last_lba, (unsigned long long)probe_last_count);
+		CHECK(page->part[probe_last_part].unit == 0 && page->part[probe_last_part].block_size == 4096,
+		    "primed LUN 0 4KB entry: unit=%u bs=%u", page->part[probe_last_part].unit, page->part[probe_last_part].block_size);
+		CHECK(logged("ufs: native: primed UEFI slot 0 via 1-block read of unit0 (unit 0, lba 0, 4096 B)"),
+		    "logged prime success: %s", log_text);
+		break;
+	case 1:
+		/* No unit0 on LUN 0, only a 4 KB LUN 0 partition (SUPER); others on LUN 4: falls back to LUN 0 partition */
+		loader("ufs_native=1 ufs_ro=1");
+		page->part[BOOT].unit = 4;
+		page->part[UNIT0].unit = 4;
+		page->part[DARWIN].unit = 4;
+		page->part[SUPER].unit = 0;
+		hakios_ufs_init();
+		CHECK(probe_calls == 1 && asked_at_probe == 1 && asked_n == 1, "primed before probe: %u/%u/%u",
+		    probe_calls, asked_at_probe, asked_n);
+		CHECK(probe_last_op == BLOCK_OP_READ && probe_last_part == SUPER && probe_last_lba == 0 && probe_last_count == 1,
+		    "primed LUN 0 partition super: op=%u part=%u lba=%llu count=%llu",
+		    probe_last_op, probe_last_part, (unsigned long long)probe_last_lba, (unsigned long long)probe_last_count);
+		CHECK(logged("ufs: native: primed UEFI slot 0 via 1-block read of super (unit 0, lba 0, 4096 B)"),
+		    "logged partition prime: %s", log_text);
+		break;
+	case 2:
+		/* No LUN 0 entries at all: skips cleanly without hanging or writing */
+		loader("ufs_native=1 ufs_ro=1");
+		for (uint32_t p = 0; p < PARTS; p++) {
+			page->part[p].unit = 4;
+		}
+		hakios_ufs_init();
+		CHECK(probe_calls == 1 && asked_at_probe == 0 && asked_n == 0, "skipped cleanly: probe=%u asked=%u",
+		    probe_calls, asked_n);
+		CHECK(logged("ufs: native: slot-0 prime skipped: no LUN 0 partition or unit"),
+		    "logged skip: %s", log_text);
+		break;
+	case 3:
+		/* ufs_native=2 (look only): does not prime */
+		loader("ufs_native=2 ufs_ro=1");
+		hakios_ufs_init();
+		CHECK(probe_calls == 1 && asked_at_probe == 0 && asked_n == 0, "look-only did not prime: probe=%u asked=%u",
+		    probe_calls, asked_n);
+		break;
+	default:
+		/* Loader returns read error during prime: logs failure cleanly and still proceeds to ufshc_probe() */
+		loader("ufs_native=1 ufs_ro=1");
+		answer_status = (int64_t)0x8000000000000007ull;
+		hakios_ufs_init();
+		CHECK(probe_calls == 1 && asked_at_probe == 1 && asked_n == 1, "attempted prime then probed: %u/%u/%u",
+		    probe_calls, asked_at_probe, asked_n);
+		CHECK(logged("ufs: native: slot-0 prime failed on unit0"), "logged failure: %s", log_text);
+		answer_status = 0;
+		break;
+	}
+	/* In every case: ufs_ro_latched is preserved and zero writes ever occurred or can occur */
+	CHECK(ufs_ro_latched && ro_latched_calls >= 1 && stub_ro_latched, "case %u: ufs_ro_latched preserved", i);
+	CHECK(writes_asked == 0 && wrong_writes == 0 && n("ufs_writes") == 0 && n("ufs_write_bytes") == 0,
+	    "case %u: zero writes: writes_asked=%u ufs_writes=%llu", i, writes_asked, (unsigned long long)n("ufs_writes"));
+	CHECK(fake_dev_pwrite("rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EPERM && done == 0,
+	    "case %u: writes still blocked with EPERM", i);
+	lck_mtx_lock(&ufs_lock);
+	req_err = ufs_request(BLOCK_OP_WRITE, DARWIN, WRITE_FIRST, 1, NULL, data);
+	lck_mtx_unlock(&ufs_lock);
+	CHECK(req_err == EPERM && writes_asked == 0, "case %u: BLOCK_OP_WRITE still blocked", i);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1094,6 +1254,8 @@ main(int argc, char **argv)
 		{ "a_request_that_waits", a_request_that_waits, 1 }, { "reference_names", reference_names, 1 }, { "the_writes_own_checks", the_writes_own_checks, 1 },
 		{ "reads_short_of_a_block", reads_short_of_a_block, 1 }, { "reads_that_follow", reads_that_follow, 1 }, { "its_devices", its_devices, 1 },
 		{ "the_report", the_report, 1 }, { "the_report_read_only", the_report_read_only, 1 }, { "one_past_the_last", one_past_the_last, 1 },
+		{ "ufs_ro_blocks_writes", ufs_ro_blocks_writes, 1 }, { "ufs_ro_default_no_storage", ufs_ro_default_no_storage, 1 },
+		{ "ufs_native_primes_slot0", ufs_native_primes_slot0, 5 },
 	};
 
 	if (argc < 2) {

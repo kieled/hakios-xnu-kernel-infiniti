@@ -28,8 +28,11 @@ bool ufshc_list_in(void);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 /* the same, the waiter looking at its request for SPIN_US before it sleeps (0: as ufshc_read) */
 int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us);
+/* irreversible read-only latch (ufs_ro=1 or board without storage { }) */
+void ufshc_latch_ro(void);
+bool ufshc_ro_latched(void);
 /* writes: only into the one window set for the run (hakios_ufshc.c, "Writes") */
-int ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end);
+bool ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end);
 bool ufshc_can_write(void);
 int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
 int ufshc_flush(uint8_t lun);

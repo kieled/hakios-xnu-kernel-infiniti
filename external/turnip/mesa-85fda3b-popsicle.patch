@@ -1074,10 +1074,10 @@ index 4c2bf6a..b7eee73 100644
  VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 new file mode 100644
-index 0000000..7a0a617
+index 0000000..dd06bac
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -0,0 +1,1214 @@
+@@ -0,0 +1,1224 @@
 +/*
 + * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
 + * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
@@ -1947,17 +1947,27 @@ index 0000000..7a0a617
 +
 +   if (wait_flags & VK_SYNC_WAIT_ANY) {
 +      /* Poll every sync in turn until one is done or the deadline passes. */
++      uint64_t sleep_us = 100;
 +      for (;;) {
 +         for (uint32_t i = 0; i < wait_count; i++) {
 +            struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
-+            if (darwin_sync_wait(device, s, 0) == VK_SUCCESS ||
-+                (s->state == DARWIN_SYNC_FENCE &&
-+                 dw_wait_fence_locked_free(device, s->fence, 0) == VK_SUCCESS))
-+               return VK_SUCCESS;
++            VkResult result = darwin_sync_wait(device, s, 0);
++            if (result != VK_TIMEOUT)
++               return result;
 +         }
-+         if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
++         uint64_t now = os_time_get_nano();
++         if (abs_timeout_ns != UINT64_MAX && now >= abs_timeout_ns)
 +            return VK_TIMEOUT;
-+         usleep(200);
++         uint64_t wait_us = sleep_us;
++         if (abs_timeout_ns != UINT64_MAX) {
++            uint64_t rem_ns = abs_timeout_ns - now;
++            if (rem_ns < wait_us * 1000)
++               wait_us = (rem_ns + 999) / 1000;
++         }
++         if (wait_us > 0)
++            usleep((useconds_t)wait_us);
++         if (sleep_us < 1000)
++            sleep_us = MIN2(sleep_us * 2, (uint64_t)1000);
 +      }
 +   }
 +
@@ -3334,6 +3344,51 @@ index b6b8ba7..0e5fe64 100644
  
     va_list ap;
     va_start(ap, msg);
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index e5eb134..d34e857 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -411,9 +411,12 @@ __vk_sync_wait_many(struct vk_device *device,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+       /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++       * not all the same type, poll with progressive sleep backoff so callers
++       * cannot trigger a 0-sleep busy-spin ioctl storm.
+        */
+-      do {
++      uint64_t sleep_us = 100;
++      unsigned spin = 0;
++      for (;;) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+@@ -422,9 +425,23 @@ __vk_sync_wait_many(struct vk_device *device,
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+ 
+-      return VK_TIMEOUT;
++         uint64_t now = os_time_get_nano();
++         if (now >= abs_timeout_ns)
++            return VK_TIMEOUT;
++
++         if (++spin <= 4)
++            continue;
++
++         uint64_t rem_ns = abs_timeout_ns - now;
++         uint64_t wait_us = sleep_us;
++         if (rem_ns < wait_us * 1000)
++            wait_us = (rem_ns + 999) / 1000;
++         if (wait_us > 0)
++            os_time_sleep((int64_t)wait_us);
++         if (sleep_us < 1000)
++            sleep_us = MIN2(sleep_us * 2, (uint64_t)1000);
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
 index 67c3e7f..9fbb042 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m

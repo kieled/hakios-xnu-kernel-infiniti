@@ -883,6 +883,13 @@ shared_get(unsigned user)
 			say("sound: no memory for the DSP's buffers\n");
 			return false;
 		}
+		if (apps_smmu.phys == 0) {
+			if (hakios_board() == NULL || hakios_board()->smmu.apps == 0) {
+				say("sound: no apps SMMU address in board table\n");
+				return false;
+			}
+			apps_smmu.phys = hakios_board()->smmu.apps;
+		}
 		if (!space.found && !space.passed && !space_find()) {
 			return false;
 		}

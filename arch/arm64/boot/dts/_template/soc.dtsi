@@ -129,19 +129,23 @@
 		gcc-sf-axi-branch = <0x2601c>;  // gcc_camera_sf_axi_clk
 	};
 
-	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the
-	// SoC's -audio.dtsi (the vendor's). tools/boards.py new finds the addresses and leaves the section commented
-	// out, with the SoundWire pins to fill in.
+	// The low-power audio subsystem's blocks on the microphones' path, for the features "mic-wcd938x" and
+	// "mic-wcd9395". From the SoC's -audio.dtsi (the vendor's). tools/boards.py new finds the addresses and
+	// leaves the section commented out, with the SoundWire pins to fill in.
 	lpass {
 		tx-macro = <0x03220000>;        // tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
 		va-macro = <0x03370000>;        // va-macro@3370000 (qcom,va-macro)
-		tx-swr = <0x03230000>;          // the SoundWire master under the TX macro (qcom,swr-mstr): its reg
-		tx-swr-hctl = <0x032a90a8>;     // ... and its hardware control register, its qcom,swrm-hctl-reg
-		lpi = <0x033c0000>;             // the subsystem's own pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
-		lpi-slew = <0x0355a000>;        // ... and that node's qcom,slew-reg
-		swr-tx-pins = <0 1 2 14>;       // the TX SoundWire master's pins among them, its clock first, then its data
-		                                // lines (the lpi_pinctrl groups the swr-mstr node's pinctrl names)
-		swr-tx-slew = <0 2 4 6>;        // each pin's field in that slew register (the vendor's pinctrl-lpi.c)
+		tx-swr = <0x03230000>;          // for "mic-wcd938x": SoundWire master under the TX macro (qcom,swr-mstr)
+		tx-swr-hctl = <0x032a90a8>;     // for "mic-wcd938x": its hardware control register, qcom,swrm-hctl-reg
+		lpi = <0x033c0000>;             // for "mic-wcd938x": lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
+		lpi-slew = <0x0355a000>;        // for "mic-wcd938x": that node's qcom,slew-reg
+		swr-tx-pins = <0 1 2 14>;       // for "mic-wcd938x": TX SoundWire clock and data pins in lpi_pinctrl
+		swr-tx-slew = <0 2 4 6>;        // for "mic-wcd938x": each pin's field in lpi-slew
+		rx-macro = <0x06ac0000>;        // for "mic-wcd9395": rx-macro (SM8850+)
+		swr2 = <0x07630000>;            // for "mic-wcd9395": SoundWire v2.0.2 TX/VA master (swr2)
+		swr1 = <0x06ad0000>;            // for "mic-wcd9395": SoundWire v2.0.2 RX master (swr1)
+		lpi-tlmm = <0x07760000>;        // for "mic-wcd9395": SM8850+ LPI TLMM (slew bit 11 in each pin's reg)
+		wakeup-reg = <0x0f1a4008>;      // for "mic-wcd9395": TLMM wakeup/CFG companion register for codec reset
 	};
 
 	// The way to the SoC's other processors, for the features "adsp" and "wifi-wcn6750".

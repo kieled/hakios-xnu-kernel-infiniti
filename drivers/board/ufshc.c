@@ -97,13 +97,34 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UFSHC_UTMRLBAU      0x74
 #define UFSHC_UTMRLDBR      0x78
 #define UFSHC_UTMRLRSR      0x80
+#define UFSHC_UICCMD        0x90
+#define UFSHC_UICCMDARG1    0x94
+#define UFSHC_UICCMDARG2    0x98
+#define UFSHC_UICCMDARG3    0x9c
 #define UFSHC_CONFIG        0xb0        /* UFSHCI 4.0 CONFIG: bit 0 = MCQE (0 = legacy single-doorbell UTRL) */
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
+#define CAP_AUTOH8          (1u << 23)
 #define CAP_64AS            (1u << 24)
 #define HCS_DP              (1u << 0)
 #define HCS_UTRLRDY         (1u << 1)
+#define HCS_UCRDY           (1u << 3)
+#define HCS_UPMCRS_SHIFT    8
+#define HCS_UPMCRS_MASK     (7u << HCS_UPMCRS_SHIFT)
+#define HCS_UPMCRS_PWR_LOCAL 1u
+#define IS_UHXS             (1u << 5)
+#define IS_UHES             (1u << 6)
+#define IS_UCCS             (1u << 10)
+#define IS_HIBERN8_EXIT     (IS_UCCS | IS_UHXS)         /* 0x420 */
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
+
+#define UIC_DME_GET         0x01u
+#define UIC_DME_HIBERNATE_EXIT 0x18u
+#define UIC_MPHY_TX_FSM_STATE_L0 0x00410000u            /* MPHY_TX_FSM_STATE, lane 0 */
+#define MPHY_TX_FSM_HIBERN8 1u
+
+#define AH8_MIN_US          1000u                       /* 1 ms */
+#define AH8_MAX_US          100000000u                  /* 100 s */
 
 /* the request descriptor's first word: command type, data direction */
 #define UTRD_CT_MASK        0xf0000000u
@@ -169,6 +190,11 @@ static bool hc_usable;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+static bool hc_ro_latched;                      /* irreversible read-only latch (ufs_ro=1 or board without storage { }) */
+static uint32_t hc_ah8_us;                      /* requested Auto-Hibernate 8 idle timeout in microseconds (0 = disabled) */
+static uint32_t hc_ahit_target;                 /* encoded UFSHC_AHIT value (0 = disabled) */
+static uint32_t hc_ahit_uefi;                   /* UEFI baseline UFSHC_AHIT saved before programming */
+static bool hc_ah8_parsed, hc_ahit_uefi_saved, hc_ahit_active;
 static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
 static uint64_t hc_switch_in_count, hc_switch_out_count;
 static uint32_t hc_in_flight;
@@ -395,6 +421,13 @@ ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 
 	if (why == NULL) {
 		return true;
+	}
+	if (hc_ro_latched) {
+		hc_refused++;
+		hc_say("ufs: native: REFUSED (%s; read-only latch ufs_ro=1): UPIU %02x %02x %02x %02x, CDB %02x %02x %02x %02x %02x %02x %02x "
+		    "%02x %02x %02x, descriptor %08x; it goes into no slot\n", why, upiu[0], upiu[1], upiu[2], upiu[3], upiu[16],
+		    upiu[17], upiu[18], upiu[19], upiu[20], upiu[21], upiu[22], upiu[23], upiu[24], upiu[25], dw0);
+		return false;
 	}
 	wwhy = hc_write_refusal(upiu, dw0, hc_write_lun, hc_write_first, hc_write_end);
 	if (wwhy == NULL) {
@@ -1075,36 +1108,73 @@ hc_write_selftest(void)
 }
 
 /*
- * The window writes may go to: LBAs [first, end) of logical unit lun. Once for the run: a second call is refused
- * unless it asks for the very same window. 0, or EPERM (the list's self-test went wrong, or another window).
+ * Irreversible read-only latch: once set (by ufs_ro=1 or a board with no storage { }), any write window is zeroed
+ * and refused, ufshc_write()/ufshc_flush() return EPERM, and ufshc_permitted() short-circuits to hc_refusal().
  */
-int
+void
+ufshc_latch_ro(void)
+{
+	lck_mtx_lock(&hc_lock);
+	hc_ro_latched = true;
+	hc_write_lun = 0xff;
+	hc_write_first = 0;
+	hc_write_end = 0;
+	lck_mtx_unlock(&hc_lock);
+}
+
+bool
+ufshc_ro_latched(void)
+{
+	return hc_ro_latched;
+}
+
+/*
+ * The window writes may go to: LBAs [first, end) of logical unit lun. Once for the run: a second call is refused
+ * unless it asks for the very same window. true on success, false if latched read-only, invalid, or mismatched.
+ */
+bool
 ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end)
 {
+	if (hc_ro_latched) {
+		lck_mtx_lock(&hc_lock);
+		hc_write_lun = 0xff;
+		hc_write_first = 0;
+		hc_write_end = 0;
+		lck_mtx_unlock(&hc_lock);
+		hc_say("ufs: native: no window for writes: read-only latch is set (ufs_ro=1)\n");
+		return false;
+	}
 	if (lun >= 8 || end <= first || end > 0x100000000ULL) {
-		return EINVAL;
+		return false;
 	}
 	if (hc_write_end != 0) {
-		return hc_write_lun == lun && hc_write_first == first && hc_write_end == end ? 0 : EPERM;
+		return hc_write_lun == lun && hc_write_first == first && hc_write_end == end;
 	}
 	if (!hc_write_selftest()) {
 		hc_say("ufs: native: no window for writes: the write list is wrong\n");
-		return EPERM;
+		return false;
 	}
 	lck_mtx_lock(&hc_lock);
+	if (hc_ro_latched) {
+		hc_write_lun = 0xff;
+		hc_write_first = 0;
+		hc_write_end = 0;
+		lck_mtx_unlock(&hc_lock);
+		return false;
+	}
 	hc_write_lun = lun;
 	hc_write_first = first;
 	hc_write_end = end;
 	lck_mtx_unlock(&hc_lock);
 	hc_say("ufs: native: writes may go to LUN %u, blocks %llu..%llu (%llu MB), and nowhere else\n", lun, first, end - 1,
 	    (end - first) * BLOCK >> 20);
-	return 0;
+	return true;
 }
 
 bool
 ufshc_can_write(void)
 {
-	return hc_usable && hc_in && !hc_dead && !hc_closed && hc_write_end != 0;
+	return !hc_ro_latched && hc_usable && hc_in && !hc_dead && !hc_closed && hc_write_end != 0;
 }
 
 /*
@@ -1118,9 +1188,13 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 	struct hc_slot *q[SLOTS];
 	uint32_t qlba[SLOTS], qblocks[SLOTS];
 	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
-	uint64_t started = mach_absolute_time();
+	uint64_t started;
 	int error = 0;
 
+	if (hc_ro_latched) {
+		return EPERM;
+	}
+	started = mach_absolute_time();
 	if (!ufshc_can_write()) {
 		return ENXIO;
 	}
@@ -1203,6 +1277,9 @@ ufshc_flush(uint8_t lun)
 	struct hc_cmd c;
 	int e;
 
+	if (hc_ro_latched) {
+		return EPERM;
+	}
 	if (!ufshc_can_write()) {
 		return ENXIO;
 	}
@@ -1278,14 +1355,178 @@ hc_prove(void)
 	return 0;
 }
 
+/* ---- Auto-Hibernate 8 (UFSHC_AHIT) and Hibern8-safe quiesce wake ---- */
+
+/*
+ * Encode an Auto-Hibernate 8 idle timeout in microseconds (1000..100000000 us) into UFSHC_AHIT (0x18):
+ *   AH8ITV = [9:0] (1..1023), TS = [12:10] (0=1us, 1=10us, 2=100us, 3=1ms, 4=10ms, 5=100ms).
+ * Uses the smallest TS in [2..5] (100 us..100 ms, matching the 1 ms minimum) where ceil(us / 10^TS) <= 1023,
+ * so ufs_ah8=5000 encodes TS=2, AH8ITV=50 -> 0x0832 and ufs_ah8=150000 encodes TS=3, AH8ITV=150 -> 0x0c96.
+ * Returns 0 for out-of-range inputs (0 disables AH8).
+ */
+static uint32_t
+hc_ahit_encode(uint32_t us)
+{
+	static const uint32_t scale_us[6] = { 1u, 10u, 100u, 1000u, 10000u, 100000u };
+
+	if (us < AH8_MIN_US || us > AH8_MAX_US) {
+		return 0;
+	}
+	for (uint32_t ts = 2; ts <= 5; ts++) {
+		uint32_t div = scale_us[ts];
+		uint32_t val = (us + div - 1u) / div;
+
+		if (val >= 1u && val <= 1023u) {
+			return (ts << 10) | val;
+		}
+	}
+	return 0;
+}
+
+static void
+hc_ah8_parse(void)
+{
+	uint32_t us = 0;
+
+	if (hc_ah8_parsed) {
+		return;
+	}
+	hc_ah8_parsed = true;
+	/*
+	 * ufs_ah8=US: Auto-Hibernate 8 idle timeout in microseconds (1000..100000000 us; default 0 leaves AHIT untouched).
+	 * Programmed into UFSHC_AHIT (0x18) after native list proof succeeds and restored to UEFI's baseline on quiesce.
+	 */
+	if (PE_parse_boot_argn("ufs_ah8", &us, sizeof(us)) && us != 0) {
+		hc_ah8_us = us;
+		hc_ahit_target = hc_ahit_encode(us);
+		if (hc_ahit_target == 0) {
+			hc_say("ufs: native: ufs_ah8=%u refused (valid range %u..%u us); AHIT left untouched\n",
+			    us, AH8_MIN_US, AH8_MAX_US);
+		}
+	}
+}
+
+/*
+ * Program UFSHC_AHIT after our transfer list is active (and proven). Never touches GCC clocks, GDSC, PHY,
+ * PMIC rails, or UIC error registers 0x38..0x48. Any precondition or readback failure logs and leaves RO reads running.
+ */
+static void
+hc_ah8_enable(void)
+{
+	uint32_t cap = 0, utrl = 0, utmrl = 0, hcs = 0, got = 0;
+	const char *skip = NULL;
+	boolean_t istate;
+	bool mismatch = false;
+
+	hc_ah8_parse();
+	if (hc_ahit_target == 0) {
+		return;
+	}
+	lck_mtx_lock(&hc_lock);
+	istate = ml_set_interrupts_enabled(FALSE);
+	cap = hc_read(UFSHC_CAP);
+	utrl = hc_read(UFSHC_UTRLDBR);
+	utmrl = hc_read(UFSHC_UTMRLDBR);
+	hcs = hc_read(UFSHC_HCS);
+	if (!hc_ahit_uefi_saved) {
+		hc_ahit_uefi = hc_read(UFSHC_AHIT);
+		hc_ahit_uefi_saved = true;
+	}
+	if ((cap & CAP_AUTOH8) == 0) {
+		skip = "CAP.AUTOH8 (bit 23) clear";
+	} else if (utrl != 0 || utmrl != 0) {
+		skip = "doorbell busy";
+	} else if ((hcs & HCS_UCRDY) == 0) {
+		skip = "HCS.UCRDY (bit 3) clear";
+	} else {
+		hc_write(UFSHC_AHIT, hc_ahit_target);
+		got = hc_read(UFSHC_AHIT);
+		if (got != hc_ahit_target) {
+			hc_write(UFSHC_AHIT, hc_ahit_uefi);
+			hc_ahit_active = false;
+			mismatch = true;
+		} else {
+			hc_ahit_active = true;
+		}
+	}
+	ml_set_interrupts_enabled(istate);
+	lck_mtx_unlock(&hc_lock);
+	if (skip != NULL) {
+		hc_say("ufs: native: auto-hibernate skipped (%s; CAP %08x, HCS %08x, UTRLDBR %08x, UTMRLDBR %08x); AHIT untouched\n",
+		    skip, cap, hcs, utrl, utmrl);
+	} else if (mismatch) {
+		hc_say("ufs: native: auto-hibernate failed: AHIT wrote %08x, read back %08x; restored baseline %08x\n",
+		    hc_ahit_target, got, hc_ahit_uefi);
+	} else {
+		hc_say("ufs: native: auto-hibernate enabled: ufs_ah8=%u us -> AHIT %08x (UEFI baseline %08x)\n",
+		    hc_ah8_us, hc_ahit_target, hc_ahit_uefi);
+	}
+}
+
+/*
+ * Bounded polled UIC command (no locks, no printing: safe inside hc_put_back() and hakios_ufs_quiesce()).
+ * Clears only IS.UCCS (0x400) for DME_GET or IS.UCCS|IS.UHXS (0x420) for DME_HIBERNATE_EXIT; never reads 0x38..0x48.
+ */
+static bool
+hc_uic_cmd(uint32_t cmd, uint32_t arg1, uint32_t *arg3_out)
+{
+	uint32_t link_bit = (cmd == UIC_DME_HIBERNATE_EXIT) ? IS_UHXS : 0u;
+	uint32_t clear_bits = IS_UCCS | link_bit;
+	uint64_t t;
+	uint32_t is, res;
+	bool ok;
+
+	for (t = mach_absolute_time(); (hc_read(UFSHC_HCS) & HCS_UCRDY) == 0 && hc_us_since(t) < 100000;) {
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_HCS) & HCS_UCRDY) == 0) {
+		return false;
+	}
+	hc_write(UFSHC_IS, clear_bits);
+	hc_write(UFSHC_UICCMDARG1, arg1);
+	hc_write(UFSHC_UICCMDARG2, 0);
+	hc_write(UFSHC_UICCMDARG3, 0);
+	hc_write(UFSHC_UICCMD, cmd);
+	for (t = mach_absolute_time(); (hc_read(UFSHC_IS) & IS_UCCS) == 0 && hc_us_since(t) < 100000;) {
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_IS) & IS_UCCS) == 0) {
+		return false;
+	}
+	res = hc_read(UFSHC_UICCMDARG2) & 0xffu;
+	if (res != 0) {
+		hc_write(UFSHC_IS, clear_bits);
+		return false;
+	}
+	if (link_bit != 0) {
+		for (t = mach_absolute_time(); ((is = hc_read(UFSHC_IS)) & link_bit) == 0 &&
+		    (is & IS_FATAL) == 0 && hc_us_since(t) < 500000;) {
+			__builtin_arm_yield();
+		}
+		is = hc_read(UFSHC_IS);
+		ok = (is & link_bit) != 0 && (is & IS_FATAL) == 0 &&
+		    ((hc_read(UFSHC_HCS) & HCS_UPMCRS_MASK) >> HCS_UPMCRS_SHIFT) == HCS_UPMCRS_PWR_LOCAL;
+		hc_write(UFSHC_IS, clear_bits);
+		return ok;
+	}
+	if (arg3_out != NULL) {
+		*arg3_out = hc_read(UFSHC_UICCMDARG3);
+	}
+	hc_write(UFSHC_IS, clear_bits);
+	return true;
+}
+
 struct hc_put_back_result {
 	uint32_t db_before, db_after_clear, lo, hi, rsr, db, is, cnr, cnr_ours;
+	uint32_t ahit_after, tx_fsm_before, tx_fsm_after;
 	bool cleared, ok;
+	bool ah8_was_active, ah8_tur_sent, ah8_tur_ok, ahit_cleared, uic_checked, h8_exit_attempted, h8_exit_ok;
 };
 
 /*
  * UEFI's list back into the controller: what is in flight waited for (1 s), cleared if it does
- * not finish (every slot of this list is this kernel's), the list stopped, UEFI's address
+ * not finish (every slot of this list is this kernel's), Auto-Hibernate 8 woken and disabled
+ * (slot-0 TUR -> AHIT=0 -> DME_GET / DME_HIBERNATE_EXIT), the list stopped, UEFI's address
  * written, the list started, read back. Interrupts off, no locks, no printing (the quiesce).
  */
 static void
@@ -1304,6 +1545,67 @@ hc_put_back(struct hc_put_back_result *r)
 		hc_write(UFSHC_UTRLCLR, 0);
 		for (t = mach_absolute_time(); (r->db_after_clear = hc_read(UFSHC_UTRLDBR)) != 0 && hc_us_since(t) < 1000000;) {
 			__builtin_arm_yield();
+		}
+	}
+	/*
+	 * Hibern8-safe quiesce BEFORE restoring UEFI's UTRLBA/UTRLBAU:
+	 * (a) Submit 1 whitelisted slot-0 TEST UNIT READY (LUN 0) while AHIT != 0 so HW auto-exits Hibern8.
+	 * (b) Immediately write UFSHC_AHIT = hc_ahit_uefi (0), barrier, readback-verify.
+	 * (c) Verify via UIC DME_GET(0x00410000); if still in HIBERN8 (1), run DME_HIBERNATE_EXIT (0x18).
+	 */
+	if (hc_ahit_active || (hc_ahit_uefi_saved && hc_read(UFSHC_AHIT) != hc_ahit_uefi)) {
+		uint32_t tx_fsm = 0xffffffffu;
+
+		r->ah8_was_active = true;
+		if (hc_read(UFSHC_AHIT) != 0 && hc_read(UFSHC_UTRLDBR) == 0 &&
+		    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+		    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_retired & (1u << SLOT_PROOF)) == 0 &&
+		    *hc_loader.take_back == 0 && hc_lun_mask != 0) {
+			struct hc_slot *s = &hc_slots[SLOT_PROOF];
+			struct hc_cmd c;
+			uint8_t lun = (hc_lun_mask & 1u) ? 0 : (uint8_t)__builtin_ctz(hc_lun_mask);
+
+			hc_make_tur(&c, lun, SLOT_PROOF);
+			if (hc_place(s, &c, 0) == 0) {
+				r->ah8_tur_sent = true;
+				hc_write(UFSHC_UTRLDBR, 1u << SLOT_PROOF);
+				for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & (1u << SLOT_PROOF)) != 0 &&
+				    hc_us_since(t) < 500000;) {
+					__builtin_arm_yield();
+				}
+				if ((hc_read(UFSHC_UTRLDBR) & (1u << SLOT_PROOF)) != 0) {
+					hc_retired |= (1u << SLOT_PROOF);
+					hc_write(UFSHC_UTRLCLR, ~(1u << SLOT_PROOF));
+					for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & (1u << SLOT_PROOF)) != 0 &&
+					    hc_us_since(t) < 200000;) {
+						__builtin_arm_yield();
+					}
+				} else {
+					hakios_barrier();
+					r->ah8_tur_ok = (s->utrd[2] & 0xff) == OCS_SUCCESS;
+				}
+			}
+		}
+		hc_write(UFSHC_AHIT, hc_ahit_uefi);
+		r->ahit_after = hc_read(UFSHC_AHIT);
+		r->ahit_cleared = (r->ahit_after == hc_ahit_uefi);
+		hc_ahit_active = false;
+		r->uic_checked = true;
+		r->tx_fsm_before = 0xffffffffu;
+		r->tx_fsm_after = 0xffffffffu;
+		if (hc_uic_cmd(UIC_DME_GET, UIC_MPHY_TX_FSM_STATE_L0, &tx_fsm)) {
+			r->tx_fsm_before = tx_fsm;
+			r->tx_fsm_after = tx_fsm;
+			if (tx_fsm == MPHY_TX_FSM_HIBERN8) {
+				r->h8_exit_attempted = true;
+				r->h8_exit_ok = hc_uic_cmd(UIC_DME_HIBERNATE_EXIT, 0, NULL);
+				if (r->h8_exit_ok && hc_uic_cmd(UIC_DME_GET, UIC_MPHY_TX_FSM_STATE_L0, &tx_fsm)) {
+					r->tx_fsm_after = tx_fsm;
+					if (tx_fsm == MPHY_TX_FSM_HIBERN8) {
+						r->h8_exit_ok = false;
+					}
+				}
+			}
 		}
 	}
 	/* the completion notifications this kernel's requests left: exactly those bits, written with ones */
@@ -1340,6 +1642,12 @@ hc_put_back_print(const char *why, const struct hc_put_back_result *r, bool late
 	if (r->cleared) {
 		say("ufs: native: %s: doorbell %08x did not clear in 1 s: this kernel's slots cleared (UTRLCLR), doorbell "
 		    "then %08x\n", why, r->db_before, r->db_after_clear);
+	}
+	if (r->ah8_was_active) {
+		say("ufs: native: %s: AH8 quiesce: TUR %s, AHIT %08x (%s), TX_FSM %x->%x%s\n", why,
+		    r->ah8_tur_sent ? (r->ah8_tur_ok ? "ok" : "err") : "skipped", r->ahit_after,
+		    r->ahit_cleared ? "restored" : "MISMATCH", r->tx_fsm_before, r->tx_fsm_after,
+		    r->h8_exit_attempted ? (r->h8_exit_ok ? " (DME_HIBERNATE_EXIT ok)" : " (DME_HIBERNATE_EXIT FAILED)") : "");
 	}
 	say("ufs: native: %s: transfer list %s UEFI's %08x:%08x (run %u, doorbell %08x; IS %08x, at the switch %08x; "
 	    "completion %08x after clearing this kernel's %08x, at the switch %08x%s)\n", why, r->ok ? "back to" :
@@ -1452,6 +1760,7 @@ ufshc_switch_in(bool prove)
 			return e;
 		}
 	}
+	hc_ah8_enable();
 	return 0;
 }
 
@@ -1529,6 +1838,11 @@ hc_report(const char *when, bool late)
 		    hc_flight_hist[3], hc_flight_hist[4], hc_flight_hist[5]);
 		(late ? hc_say_late : hc_say)("ufs: native: %s: waiters spin %u us, then sleep: %llu slept; the poller %llu "
 		    "rounds, %llu doorbell reads\n", when, hc_spin_us, hc_sleeps, hc_poller_rounds, hc_poller_polls);
+		if (late || hc_ro_latched || hc_write_end != 0 || hc_writes != 0) {
+			(late ? hc_say_late : hc_say)("ufs: native: %s: ro=%u, hc_writes=%llu, hc_write_bytes=%llu, flushes=%llu, "
+			    "write_errors=%llu\n", when, hc_ro_latched ? 1u : 0u, hc_writes, hc_write_bytes, hc_flushes,
+			    hc_write_errors);
+		}
 	}
 }
 
@@ -1587,6 +1901,18 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
 	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
+	/*
+	 * ufs_ro=1: irreversible read-only latch (default 1 when the board has no storage { }); refuses write windows,
+	 * WRITE, and SYNCHRONIZE CACHE with EPERM and short-circuits ufshc_permitted() to the read-only whitelist.
+	 */
+	{
+		uint32_t ro = 0;
+
+		if (PE_parse_boot_argn("ufs_ro", &ro, sizeof(ro)) && ro != 0) {
+			ufshc_latch_ro();
+		}
+	}
+	hc_ah8_parse();
 	hc_at = loader->hc_pa;
 	if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff) || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
 	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
@@ -1610,6 +1936,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	ie = hc_read(UFSHC_IE);
 	iacr = hc_read(UFSHC_UTRIACR);
 	ahit = hc_read(UFSHC_AHIT);
+	if (!hc_ahit_uefi_saved) {
+		hc_ahit_uefi = ahit;
+		hc_ahit_uefi_saved = true;
+	}
 	base = hc_read(UFSHC_UTRLBA);
 	baseu = hc_read(UFSHC_UTRLBAU);
 	db = hc_read(UFSHC_UTRLDBR);

@@ -3202,7 +3202,10 @@ static struct {
 static uint32_t gpr_in, gpr_out, gpr_next_token = GPR_AUTO_TOKEN_FIRST;
 static bool gpr_up, gpr_stopping;
 static uint32_t gpr_ready_opening;
-static hakios_gpr_events_t gpr_events;
+static hakios_gpr_events_t gpr_events, gpr_events_second;
+static void (*mic_ext_dsp_up)(void);
+static void (*mic_ext_dsp_down)(void);
+static void (*mic_ext_quiesce)(void);
 static LCK_MTX_DECLARE(gpr_lock, &adsp_lock_group);      /* one synchronous question at a time */
 static LCK_MTX_DECLARE(gpr_wait_lock, &adsp_lock_group); /* leaf lock: gpr_wait, gpr_up, gpr_ready_opening, gpr_stopping */
 static LCK_MTX_DECLARE(gpr_calling, &adsp_lock_group);   /* held around gpr_events callbacks and registration */
@@ -3295,6 +3298,9 @@ gpr_input(const uint8_t *data, uint32_t length, uint32_t opening)
 		lck_mtx_lock(&gpr_calling);
 		if (gpr_events != NULL) {
 			handled = gpr_events(header.src_port, header.dest_port, header.opcode, header.token, words, copy_len);
+		}
+		if (!handled && gpr_events_second != NULL) {
+			handled = gpr_events_second(header.src_port, header.dest_port, header.opcode, header.token, words, copy_len);
 		}
 		lck_mtx_unlock(&gpr_calling);
 		if (handled) {
@@ -3461,6 +3467,28 @@ hakios_adsp_gpr_events(hakios_gpr_events_t handler)
 	if (outside) {
 		lck_mtx_unlock(&gpr_calling);
 	}
+}
+
+void
+hakios_adsp_gpr_events_second(hakios_gpr_events_t handler)
+{
+	bool outside = link_thread_is == NULL || current_thread() != link_thread_is;
+
+	if (outside) {
+		lck_mtx_lock(&gpr_calling);
+	}
+	gpr_events_second = handler;
+	if (outside) {
+		lck_mtx_unlock(&gpr_calling);
+	}
+}
+
+void
+hakios_adsp_register_mic(void (*dsp_up)(void), void (*dsp_down)(void), void (*quiesce)(void))
+{
+	mic_ext_dsp_up = dsp_up;
+	mic_ext_dsp_down = dsp_down;
+	mic_ext_quiesce = quiesce;
 }
 
 bool
@@ -3858,6 +3886,7 @@ link_stop(void)
 	if (!link_runs) {
 		link_thread_is = NULL;
 		hakios_adsp_gpr_events(NULL);
+		hakios_adsp_gpr_events_second(NULL);
 	}
 	lck_mtx_lock(&glink_lock);
 	glink.up = false;
@@ -4159,7 +4188,11 @@ hakios_adsp_stop(void)
 	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
 	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
-	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
+	if (mic_ext_dsp_down != NULL) {
+		mic_ext_dsp_down();            /* ... and the board's registered microphone driver (e.g. WCD9395) */
+	} else {
+		hakios_mic_dsp_down();         /* ... and the microphones' path: its stream, its votes and clocks, the codec */
+	}
 	lck_mtx_lock(&dsp_lock);
 	if (dsp_started) {
 		unsigned services = 0;
@@ -4198,6 +4231,9 @@ hakios_adsp_quiesce(void)
 	bool main_down = !dsp_started;
 
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
+	if (mic_ext_quiesce != NULL) {
+		mic_ext_quiesce();
+	}
 	leaving = true;
 	new_from = ~0u;
 	if (dsp_started) {
@@ -4257,7 +4293,11 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    adsp_no_apr ? (hakios_adsp_gpr_ready() ? ", its audio services up (GPR/AudioReach)" : " (no APR, GPR not ready)") :
 		    ", its audio services up (APR)", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
-		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+		if (mic_ext_dsp_up != NULL) {
+			mic_ext_dsp_up();      /* (boot-arg mic=N: registered microphone codec driver, e.g. board/mic_wcd9395.c) */
+		} else {
+			hakios_mic_dsp_up();   /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+		}
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */

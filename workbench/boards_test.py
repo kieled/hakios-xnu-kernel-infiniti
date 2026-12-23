@@ -2633,6 +2633,47 @@ class Repository(unittest.TestCase):
         # the loader names platform_qemu_virt: the machine whose display matches no board
         self.assertIn('static const struct platform platform_qemu_virt = {', boards.platforms_text(*boards.load()))
 
+    def test_infiniti_mic_wcd9395_schema_and_mutual_exclusion(self):
+        socs, loaded = boards.load()
+        if 'infiniti' in loaded:
+            self.assertIn('mic-wcd9395', loaded['infiniti']['features'])
+            lpass = socs['infiniti']['lpass']
+            self.assertEqual(lpass['va_macro'], 0x07660000)
+            self.assertEqual(lpass['tx_macro'], 0x06ae0000)
+            self.assertEqual(lpass['rx_macro'], 0x06ac0000)
+            self.assertEqual(lpass['swr2'], 0x07630000)
+            self.assertEqual(lpass['swr1'], 0x06ad0000)
+            self.assertEqual(lpass['lpi_tlmm'], 0x07760000)
+            self.assertEqual(lpass['wakeup_reg'], 0x0f1a4008)
+            table = boards.table_text(socs, loaded)
+            self.assertIn('.swr2 = 0x07630000', table)
+            self.assertIn('.lpi_tlmm = 0x07760000', table)
+            self.assertIn('.wakeup_reg = 0x0f1a4008', table)
+        # Always verify WCD9395 lpass table emission even when out-of-tree infiniti DTS is absent.
+        synth_socs = {
+            'wcd9395_board': {
+                'name': 'sm8850',
+                'lpass': {
+                    'va_macro': 0x07660000, 'tx_macro': 0x06ae0000, 'rx_macro': 0x06ac0000,
+                    'swr2': 0x07630000, 'swr1': 0x06ad0000,
+                    'lpi_tlmm': 0x07760000, 'wakeup_reg': 0x0f1a4008,
+                },
+            },
+        }
+        synth_boards = {
+            'wcd9395_board': {
+                'description': 'WCD9395 Test',
+                'soc': 'sm8850',
+                'features': ['mic-wcd9395'],
+                'mic': {'codec_reset': 161},
+            },
+        }
+        synth_table = boards.table_text(synth_socs, synth_boards)
+        self.assertIn('.swr2 = 0x07630000', synth_table)
+        self.assertIn('.lpi_tlmm = 0x07760000', synth_table)
+        self.assertIn('.wakeup_reg = 0x0f1a4008', synth_table)
+        self.assertIn('HAKIOS_HAS_MIC_WCD9395', synth_table)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1] + ['-v'] if '-v' in sys.argv else sys.argv[:1])

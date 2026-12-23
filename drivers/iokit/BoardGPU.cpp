@@ -704,20 +704,24 @@ struct gpu_kept {
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 /*
- * Pre-allocated spare GPU buffers (1..4 MiB, bucketed into <=1.5x size classes): a background thread
+ * Pre-allocated spare GPU buffers (1..16 MiB, bucketed into <=1.5x size classes): a background thread
  * keeps hot size classes (requested >= GPU_SPARE_MIN_ASKED times) wired, zeroed, cache-flushed, and
- * mapped into the GPU SMMU so gemNew serves repeated allocations without blocking frames.
+ * mapped into the GPU SMMU so gemNew serves repeated allocations (including 16 MiB Vulkan blocks)
+ * without blocking frames. Every spare is zeroed + cache-cleaned via gpuMakeMemory() off the
+ * critical path before being published, preserving cross-process isolation.
  */
-#define GPU_SPARE_SIZES         6
-#define GPU_SPARE_EACH          2
+#define GPU_SPARE_SIZES         9               /* 1, 1.5, 2, 3, 4, 6, 8, 12, 16 MiB */
+#define GPU_SPARE_EACH          4
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
 #define GPU_SPARE_FROM          (1ull << 20)
-#define GPU_SPARE_TO            (4ull << 20)
-#define GPU_SPARE_BYTES         (32ull << 20)
+#define GPU_SPARE_TO            (16ull << 20)
+#define GPU_SPARE_BYTES         (128ull << 20)
 #define GPU_SPARE_MIN_ASKED     2               /* require >= 2 hits before pre-allocating a size class */
 #define GPU_SPARE_SECONDS       45
 #define GPU_SPARE_RUN           256
 #define GPU_SPARE_PRIORITY      20
+#define GPU_TRIM_EVERY          5
+#define GPU_TRIM_LOW            15
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
 struct gpu_spare_size {
 	uint64_t                        size, last;
@@ -736,6 +740,7 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continua
     thread_t * new_thread);
 extern "C" void thread_deallocate(thread_t thread);
 
+extern "C" unsigned int memorystatus_level;     /* (bsd/kern/kern_memorystatus.c: the memory available, per cent) */
 extern "C" uint64_t hakios_gpu_trim_all(void);
 
 static IOBufferMemoryDescriptor *
@@ -767,8 +772,9 @@ gpuMakeMemory(uint64_t size)
 
 /*
  * Map a requested size in [GPU_SPARE_FROM, GPU_SPARE_TO] to a page-aligned spare size class within
- * 1.5x of `size` (1, 1.5, 2, 3, 4 MiB) so varied render-target sizes coalesce into the tracked slots
- * instead of thrashing exact-size entries. Returns 0 outside the spare range.
+ * 1.5x of `size` (1, 1.5, 2, 3, 4, 6, 8, 12, 16 MiB) so varied render-target and Vulkan pool block
+ * sizes coalesce into the tracked slots instead of thrashing exact-size entries. Returns 0 outside
+ * the spare range.
  */
 static uint64_t
 spareBucket(uint64_t size)
@@ -779,6 +785,10 @@ spareBucket(uint64_t size)
 		2ull << 20,             /* 2.0 MiB */
 		3ull << 20,             /* 3.0 MiB */
 		4ull << 20,             /* 4.0 MiB */
+		6ull << 20,             /* 6.0 MiB */
+		8ull << 20,             /* 8.0 MiB */
+		12ull << 20,            /* 12.0 MiB */
+		16ull << 20,            /* 16.0 MiB */
 	};
 
 	if (size < GPU_SPARE_FROM || size > GPU_SPARE_TO) {
@@ -819,10 +829,10 @@ spareAsked(uint64_t size, bool missed)
 		e->asked = 0;
 	}
 	e->last = mach_absolute_time();
+	if (e->asked < UINT32_MAX) {
+		e->asked++;
+	}
 	if (missed) {
-		if (e->asked < UINT32_MAX) {
-			e->asked++;
-		}
 		gSpareMissed++;
 	}
 	if (!missed || e->asked >= GPU_SPARE_MIN_ASKED) {
@@ -939,7 +949,7 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 		 * via LRU eviction of strictly older sizes).
 		 */
 		struct gpu_spare_size * best = NULL;
-		if (hakios_gpu_ready()) {
+		if (hakios_gpu_ready() && (memorystatus_level == 0 || memorystatus_level >= GPU_TRIM_LOW)) {
 			for (uint32_t j = 0; j < GPU_SPARE_SIZES; j++) {
 				struct gpu_spare_size * e = &gSpareSizes[j];
 				uint32_t have = 0;
@@ -1284,12 +1294,30 @@ HakiosGPUUserClient::trimKept(uint64_t now, uint64_t age, struct gpu_release_bat
  * under GPU_TRIM_LOW per cent) -- and all of them, every program's, before a buffer or a surface is refused for want of
  * memory (hakios_gpu_trim_all).
  */
-#define GPU_TRIM_EVERY  5
-#define GPU_TRIM_LOW    15
 extern "C" uint32_t hakios_gpu_kept_seconds;    /* (board/adreno.c: sysctl kern.hakios.gpu_kept_seconds; 0: no trimming) */
-extern "C" unsigned int memorystatus_level;     /* (bsd/kern/kern_memorystatus.c: the memory available, per cent) */
 static thread_call_t gGPUTrimCall;
 static uint64_t gGPUTrimmed;                    /* bytes let go so, for the report */
+
+/* With gGPULock held: detach all idle pre-allocated spare buffers and clear hot-size tracking on memory pressure. */
+static uint64_t
+spareTrimAllLocked(struct gpu_release_batch * batch)
+{
+	uint64_t freed = 0;
+
+	bzero(gSpareSizes, sizeof(gSpareSizes));
+	for (uint32_t i = 0; i < GPU_SPARES; i++) {
+		if (gSpares[i].memory != NULL && !gSpares[i].making) {
+			uint64_t size = gSpares[i].size;
+			IOBufferMemoryDescriptor * m = spareDetachLocked(&gSpares[i]);
+
+			if (m != NULL) {
+				freed += size;
+				gpuReleaseAddLocked(batch, NULL, m, NULL);
+			}
+		}
+	}
+	return freed;
+}
 
 extern "C" uint64_t
 hakios_gpu_trim_all(void)
@@ -1313,7 +1341,13 @@ hakios_gpu_trim_all(void)
 			IOLockLock(gGPULock);
 		}
 	}
+	{
+		uint64_t spareFreed = spareTrimAllLocked(&batch);
+		freed += spareFreed;
+		gGPUTrimmed += spareFreed;
+	}
 	IOLockUnlock(gGPULock);
+	gpuReleaseFlushUnlocked(&batch);
 	return freed;
 }
 
@@ -1381,8 +1415,8 @@ hakios_gpu_memory_report(char * out, size_t room)
 		}
 	}
 	if (at < room) {
-		at += (size_t) snprintf(out + at, room - at, "gpu: %u clients, own %llu MB, surfaces %llu MB, kept %llu MB; trimmed %llu MB so far\n",
-		    clients, allOwn >> 20, allSurfaces >> 20, allKept >> 20, gGPUTrimmed >> 20);
+		at += (size_t) snprintf(out + at, room - at, "gpu: %u clients, own %llu MB, surfaces %llu MB, kept %llu MB, spares %llu MB; trimmed %llu MB so far\n",
+		    clients, allOwn >> 20, allSurfaces >> 20, allKept >> 20, gSpareBytes >> 20, gGPUTrimmed >> 20);
 	}
 	IOLockUnlock(gGPULock);
 	if (at < room) {
@@ -1928,8 +1962,18 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			for (uint32_t e = 0; e < expiredCount; e++) {
 				expired[e]->release();
 			}
-			if (gGPUKeep == 2 && b->kernel != NULL) {
-				bzero(b->kernel, (size_t) b->size);
+			if (gGPUKeep == 2) {
+				if (b->kernel != NULL) {
+					bzero(b->kernel, (size_t) b->size);
+					hakios_gpu_to_memory(b->kernel, b->size);
+				} else {
+					IOMemoryMap * passing = b->memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+					if (passing != NULL) {
+						bzero((void *) passing->getVirtualAddress(), (size_t) b->size);
+						hakios_gpu_to_memory((void *) passing->getVirtualAddress(), b->size);
+						passing->release();
+					}
+				}
 			}
 			return kIOReturnSuccess;
 		}
@@ -2072,7 +2116,9 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 				request->handle = i + 1;
 				gGPUStat.made++;
 				gGPUStat.making += mach_absolute_time() - began;
-				spareAsked(size, true);
+				if (!(request->flags & MSM_BO_GPU_READONLY)) {
+					spareAsked(size, true);
+				}
 				break;
 			}
 		}

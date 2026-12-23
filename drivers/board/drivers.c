@@ -131,6 +131,13 @@ hakios_drivers_init(void)
 	if (CONFIG_WIFI_WCN6750) {
 		hakios_wifi_init();  /* boot-arg wifi=1 */
 	}
+	if (hakios_board_has(HAKIOS_HAS_MIC_WCD9395)) {
+		if (CONFIG_MIC_WCD9395) {
+			hakios_mic_wcd9395_init();  /* boot-arg mic=N: WCD9395 over SoundWire v2.0.2 (registers ADSP mic hooks) */
+		} else {
+			hakios_say("mic: this board's WCD9395 codec has no driver in this kernel (CONFIG_MIC_WCD9395)\n");
+		}
+	}
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
 	}

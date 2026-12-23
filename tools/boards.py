@@ -111,8 +111,10 @@ SOC_SCHEMA = {
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
-    'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, True), 'tx_swr_hctl': (int, True),
-              'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True)},
+    'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, False), 'tx_swr_hctl': (int, False),
+              'lpi': (int, False), 'lpi_slew': (int, False), 'swr_tx_pins': ([int], False), 'swr_tx_slew': ([int], False),
+              'rx_macro': (int, False), 'swr2': (int, False), 'swr1': (int, False),
+              'lpi_tlmm': (int, False), 'wakeup_reg': (int, False)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True)},
@@ -215,6 +217,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'haptic-qcom-hv': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'mic-wcd9395': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9865': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
@@ -247,6 +250,7 @@ FEATURE_BOOTARGS = {
     'camera-sm7325': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
+    'mic-wcd9395': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
@@ -254,7 +258,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'gpu-gen8': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'speaker-tfa9865': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'speaker-tfa9865': 'speaker', 'mic-wcd938x': 'mic', 'mic-wcd9395': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics': 'touch', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
@@ -266,6 +270,12 @@ HAPTIC_CHIPS = ('haptic-aw86927', 'haptic-qcom-hv')
 # the speaker amplifier drivers, each a feature: a board has one pair; AW88261 also requires interrupts
 SPEAKER_NEEDS = {'speaker-aw88261': ('interrupts',)}
 SPEAKER_CHIPS = ('speaker-aw88261', 'speaker-tfa9865')
+# the microphone codec drivers, each a feature: a board has one; each generation needs its own keys of [lpass]
+LPASS_NEEDS = {
+    'mic-wcd938x': ('tx_swr', 'tx_swr_hctl', 'lpi', 'lpi_slew', 'swr_tx_pins', 'swr_tx_slew'),
+    'mic-wcd9395': ('rx_macro', 'swr2', 'swr1', 'lpi_tlmm', 'wakeup_reg'),
+}
+MIC_CHIPS = ('mic-wcd938x', 'mic-wcd9395')
 # the GPU generations, each a feature: a board has one; each generation needs its own keys of [gpu]
 GPU_NEEDS = {'gpu-a660': ('primitive_fifo', 'gaming_fuse', 'gcc_debug_gpucc'),
              'gpu-gen8': ('zap_memory', 'zap_size')}
@@ -389,6 +399,9 @@ def feature_needs(feature, board, soc):
     spmi, display = soc.get('spmi'), soc.get('display')
     if feature in WRITES_TO_PMIC and isinstance(spmi, dict) and 'channels' not in spmi:
         needs.append(f'channels in [spmi] of {soc_file}')
+    lpass = soc.get('lpass')
+    if isinstance(lpass, dict) and any(key not in lpass for key in LPASS_NEEDS.get(feature, ())):
+        needs.append(' and '.join(key for key in LPASS_NEEDS[feature] if key not in lpass) + f' in [lpass] of {soc_file}')
     smmu = soc.get('smmu')
     if feature in STREAM_OF and isinstance(smmu, dict) and STREAM_OF[feature] not in smmu:
         needs.append(f'{STREAM_OF[feature]} in [smmu] of {soc_file}')
@@ -410,6 +423,8 @@ def feature_requirements(feature):
     of_soc = {section: [] for section in FEATURE_NEEDS.get(feature, ())}
     if feature in WRITES_TO_PMIC:
         of_soc.setdefault('spmi', []).append('channels')
+    if feature in LPASS_NEEDS:
+        of_soc['lpass'].extend(LPASS_NEEDS[feature])
     if feature in STREAM_OF:
         of_soc['smmu'].append(STREAM_OF[feature])
     if feature == 'display-scan':
@@ -675,6 +690,8 @@ def load_soc(path, problems):
                          '(two to four, 0 to 15), swr_tx_slew each one\'s field in the slew register (an even bit, 0 to 30)')
     if isinstance(lpass, dict) and isinstance(lpass.get('tx_swr_hctl'), int) and lpass['tx_swr_hctl'] & 3:
         problems.add(f'{shown(path)} [lpass]', 'tx_swr_hctl is a register: its address is a multiple of 4')
+    if isinstance(lpass, dict) and isinstance(lpass.get('wakeup_reg'), int) and lpass['wakeup_reg'] & 3:
+        problems.add(f'{shown(path)} [lpass]', 'wakeup_reg is a register: its address is a multiple of 4')
     camera = data.get('camera')
     if isinstance(camera, dict) and all(isinstance(camera.get(key), list) for key in CAMCC_LISTS):
         mclks, phys = [len(camera[key]) for key in CAMCC_LISTS[:2]], [len(camera[key]) for key in CAMCC_LISTS[2:]]
@@ -1056,6 +1073,9 @@ def load(problems=None):
         if sum(chip in data.get('features', []) for chip in SPEAKER_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in SPEAKER_CHIPS if chip in data['features']) +
                          '" are drivers of different speaker amplifiers: a board has one, list the one it has')
+        if sum(chip in data.get('features', []) for chip in MIC_CHIPS) > 1:
+            problems.add(rel, 'features "' + '", "'.join(chip for chip in MIC_CHIPS if chip in data['features']) +
+                         '" are drivers of different microphone codecs: a board has one, list the one it has')
         if sum(chip in data.get('features', []) for chip in GPU_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in GPU_CHIPS if chip in data['features']) +
                          '" are drivers of different GPU generations: a board has one, list the one it has')
@@ -1271,13 +1291,19 @@ def table_text(socs, boards):
         lpass = soc.get('lpass')
         if lpass:
             out += ['\t\t.lpass = {',
-                    f'\t\t\t.tx_macro = {lpass["tx_macro"]:#010x}, .va_macro = {lpass["va_macro"]:#010x},',
-                    f'\t\t\t.tx_swr = {lpass["tx_swr"]:#010x}, .tx_swr_hctl = {lpass["tx_swr_hctl"]:#010x},',
-                    f'\t\t\t.lpi = {lpass["lpi"]:#010x}, .lpi_slew = {lpass["lpi_slew"]:#010x},',
-                    f'\t\t\t.swr_tx_pin_count = {len(lpass["swr_tx_pins"])}, '
-                    f'.swr_tx_pins = {{ {", ".join(str(v) for v in lpass["swr_tx_pins"])} }}, '
-                    f'.swr_tx_slew = {{ {", ".join(str(v) for v in lpass["swr_tx_slew"])} }},',
-                    '\t\t},']
+                    f'\t\t\t.tx_macro = {lpass["tx_macro"]:#010x}, .va_macro = {lpass["va_macro"]:#010x},']
+            if any(key in lpass for key in ('tx_swr', 'tx_swr_hctl', 'lpi', 'lpi_slew', 'swr_tx_pins')):
+                out += [f'\t\t\t.tx_swr = {lpass.get("tx_swr", 0):#010x}, .tx_swr_hctl = {lpass.get("tx_swr_hctl", 0):#010x},',
+                        f'\t\t\t.lpi = {lpass.get("lpi", 0):#010x}, .lpi_slew = {lpass.get("lpi_slew", 0):#010x},']
+                if 'swr_tx_pins' in lpass:
+                    out.append(f'\t\t\t.swr_tx_pin_count = {len(lpass["swr_tx_pins"])}, '
+                               f'.swr_tx_pins = {{ {", ".join(str(v) for v in lpass["swr_tx_pins"])} }}, '
+                               f'.swr_tx_slew = {{ {", ".join(str(v) for v in lpass.get("swr_tx_slew", []))} }},')
+            if any(key in lpass for key in ('rx_macro', 'swr2', 'swr1', 'lpi_tlmm', 'wakeup_reg')):
+                out += [f'\t\t\t.rx_macro = {lpass.get("rx_macro", 0):#010x}, .swr2 = {lpass.get("swr2", 0):#010x}, '
+                        f'.swr1 = {lpass.get("swr1", 0):#010x},',
+                        f'\t\t\t.lpi_tlmm = {lpass.get("lpi_tlmm", 0):#010x}, .wakeup_reg = {lpass.get("wakeup_reg", 0):#010x},']
+            out.append('\t\t},')
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
                               for key in ('audio_stream', 'audio_stream_alt', 'wifi_stream', 'camera_stream', 'fastrpc_stream', 'fastrpc_stream_alt')

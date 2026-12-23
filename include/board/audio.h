@@ -176,8 +176,10 @@ typedef bool (*hakios_gpr_events_t)(uint32_t src_port, uint32_t dest_port, uint3
 bool hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload,
     uint32_t length, uint32_t wait_ms, struct hakios_gpr_answer *answer);
 void hakios_adsp_gpr_events(hakios_gpr_events_t handler);
+void hakios_adsp_gpr_events_second(hakios_gpr_events_t handler);
 bool hakios_adsp_gpr_ready(void);
 void hakios_adsp_audio_cancel(bool cancel);
+void hakios_adsp_register_mic(void (*dsp_up)(void), void (*dsp_down)(void), void (*quiesce)(void));
 
 void hakios_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */
 void hakios_sound_dsp_down(void);      /* before the DSP is shut down at the run's end: everything of the sound's stopped */
@@ -193,6 +195,10 @@ void hakios_adsp_apr_events_second(hakios_apr_events_t handler);
 bool hakios_audio_recording_mic(void);
 void hakios_mic_dsp_up(void);          /* the DSP's audio services are up (adsp=1): boot-arg mic=N begins */
 void hakios_mic_dsp_down(void);        /* before the DSP is shut down at the run's end: what the microphones' path asked for given back */
+void hakios_mic_wcd9395_init(void);    /* boot-arg mic=N on SM8850 WCD9395 (board/mic_wcd9395.c): registers ADSP mic hooks */
+void hakios_mic_wcd9395_dsp_up(void);
+void hakios_mic_wcd9395_dsp_down(void);
+void hakios_mic_wcd9395_quiesce(void);
 #endif
 
 #endif /* _SYS_HAKIOS_AUDIO_H_ */

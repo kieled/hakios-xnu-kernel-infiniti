@@ -119,6 +119,7 @@ side to see it by.
 | `bsd/dev/board/audio.c` | `/dev/hakios-audio`: what Darwin plays, to whichever sink is there. | — | any |
 | `bsd/dev/board/sound.c`, `board/guard.c` | What the DSP is told (APR or AudioReach GPR) so the speakers play; speaker protection. | `speaker-aw88261` or `speaker-tfa9865` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM/MI2S interface and the DSP's stream(s) are data (`speaker { }`, `smmu { }`) |
 | `bsd/dev/board/mic.c` | The microphones on a WCD938x codec, through the DSP. | `mic-wcd938x` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the LPASS blocks and the SoundWire pins (`lpass { }`) |
+| `bsd/dev/board/mic_wcd9395.c` | SM8850 LPASS SoundWire v2.0.2 master and WCD9395 codec probe/bring-up over AudioReach GPR. | `mic-wcd9395` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the SM8850 LPASS blocks (`lpass { }`) |
 | `bsd/dev/board/speaker.c` | Two Awinic AW88261 amplifiers on I2C. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
 | `bsd/dev/board/speaker_tfa9865.c` | Two NXP TFA9865 smart amplifiers on I2C, configured from `tfa98xx.cnt`. | `speaker-tfa9865` / `speaker_probe=` | part; the bus's pins, addresses, optional reset pins and the sound's four pins are data (`speaker { }`) |
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
@@ -232,6 +233,7 @@ says what each test covers and what it leaves out.
 | `board/sound.c` (its pins, the SMMU, the stream's events) | `sound_driver_test.c` | the pin controller's registers, with pins that toggle; the apps SMMU's, with what the boot chain set up |
 | `board/wifi.c` (the radio's SMMU match, the doorbells, GLINK's channel, the DSP's text, its giving up) | `wifi_driver_test.c` | the apps SMMU's registers, as the boot chain or a kernel before left them; IPCC's doorbells; the shared memory with GLINK's queues and the DSP's items, the DSP's side played by the test |
 | `board/mic.c` (its blocks, pins, DSP, SoundWire, codec) | `mic_driver_test.c` | registers that keep what is written; the DSP as a script of answers; the TX SoundWire master's link and command FIFO, with the codec's registers behind it |
+| `board/mic_wcd9395.c` (SM8850 SoundWire v2.0.2 + WCD9395 probe & SCP ID) | `mic_wcd9395_test.c` | PRM GPR mock, TLMM/wakeup/LPI TLMM/VA-macro/SWR2 v2.0.2 register model with WCD9395 slave `0x000e01170223` |
 | `board/input.c` | `input_queue_test.c` | (none: the drivers' posts in, a program's reads and writes of `/dev/hakios-touch` out) |
 | `board/sparse.c` | `sparse_driver_test.c` | the RAM disk's memory, with the image at its end as the build writes it and as it must not be believed |
 | `board/goodix.c`, `board/fts.c` (their wiring) | `touch_goodix_wiring_test.c`, `touch_fts_wiring_test.c` | (none: only where each takes its wiring from) |

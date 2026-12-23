@@ -3117,6 +3117,94 @@ hm_seed_m2v_cache(const char *seed_root, const char *dst_root)
 	}
 }
 
+static void
+hm_enable_ca_triple_buffer(void)
+{
+	static bool done;
+
+	if (done || !hm_window_server()) {
+		return;
+	}
+	done = true;
+	if (!hm_boot_arg_set("ca_triple=1")) {
+		return;
+	}
+	void (*set_option)(unsigned, bool) =
+	    (void (*)(unsigned, bool))dlsym(RTLD_DEFAULT, "CASetDebugOption");
+	const char *(*option_name)(unsigned) =
+	    (const char *(*)(unsigned))dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName");
+	if (set_option == NULL || option_name == NULL) {
+		hm_print("ca_triple=1: QuartzCore debug option symbols absent (set=%d name=%d)\n",
+		    set_option != NULL, option_name != NULL);
+		return;
+	}
+	unsigned index = ~0u;
+	for (unsigned i = 0; i < 1024; i++) {
+		const char *name = option_name(i);
+		if (name == NULL) {
+			break;
+		}
+		if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
+			index = i;
+			break;
+		}
+	}
+	if (index != ~0u) {
+		set_option(index, true);
+		hm_print("ca_triple=1: CA_FORCE_TRIPLE_BUFFERED_LATENCY enabled (option %u)\n", index);
+	} else {
+		hm_print("ca_triple=1: CA_FORCE_TRIPLE_BUFFERED_LATENCY not found\n");
+	}
+}
+
+static size_t (*hm_tu_render_stats_fn(void))(char *, size_t)
+{
+	static size_t (*fn)(char *, size_t);
+	static bool looked_up;
+
+	if (!looked_up) {
+		looked_up = true;
+		fn = (size_t (*)(char *, size_t))dlsym(RTLD_DEFAULT, "tu_pandora_render_stats");
+		if (fn == NULL) {
+			void *h = dlopen("/hakios/lib/libvulkan_freedreno.dylib", RTLD_NOLOAD | RTLD_LAZY);
+			if (h != NULL) {
+				fn = (size_t (*)(char *, size_t))dlsym(h, "tu_pandora_render_stats");
+				dlclose(h);
+			}
+		}
+	}
+	return fn;
+}
+
+static void
+hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
+{
+	size_t (*fn)(char *, size_t) = hm_tu_render_stats_fn();
+	static char prev[512];
+	char buf[512] = "";
+
+	if (fn == NULL || fn(buf, sizeof(buf)) == 0 || buf[0] == 0) {
+		return;
+	}
+	if (only_changed && strcmp(buf, prev) == 0) {
+		return;
+	}
+	strlcpy(prev, buf, sizeof(prev));
+	unsigned long long gmem = 0, sysmem = 0;
+	(void)sscanf(buf, "gmem %llu", &gmem);
+	const char *sp = strstr(buf, "sysmem ");
+	if (sp != NULL) {
+		(void)sscanf(sp, "sysmem %llu", &sysmem);
+	}
+	unsigned long long total = gmem + sysmem;
+	if (total > 0) {
+		hm_print("%s %d: TU (gmem %.1f%%) %s\n", prefix, seconds,
+		    (100.0 * (double)gmem) / (double)total, buf);
+	} else {
+		hm_print("%s %d: TU %s\n", prefix, seconds, buf);
+	}
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other system client of this
@@ -3132,6 +3220,7 @@ hm_seed_m2v_cache(const char *seed_root, const char *dst_root)
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}
+	hm_enable_ca_triple_buffer();
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1") && !hm_native_wanted(getprogname())) {
@@ -3367,7 +3456,8 @@ hm_seed_m2v_cache(const char *seed_root, const char *dst_root)
 					 * cache pushes), V and T (pipeline makings), L (texture shadow copies), N (no-copy buffers)
 					 */
 					{
-						static int every = -1, tick;
+						static int every = -1, tick, tu_tick;
+						static bool tele_explicit_off;
 
 						if (every < 0) {
 							char args[1024] = "";
@@ -3376,27 +3466,37 @@ hm_seed_m2v_cache(const char *seed_root, const char *dst_root)
 
 							every = 0;
 							if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
-							    (at = strstr(args, "m2v_tele=")) != NULL && atoi(at + 9) > 0) {
-								every = atoi(at + 9) / 5 > 0 ? atoi(at + 9) / 5 : 1;
+							    (at = strstr(args, "m2v_tele=")) != NULL) {
+								int secs = atoi(at + 9);
+								if (secs > 0) {
+									every = secs / 5 > 0 ? secs / 5 : 1;
+								} else {
+									tele_explicit_off = true;
+								}
 							}
 						}
-						if (every > 0 && native_bridge_metal_telemetry != NULL && ++tick % every == 0) {
-							static char rows[8192];
-							static const char *const wanted[] = {"MEM ", "PS ", "RM ", "H ", "G ", "J ", "V ", "T ", "L ", "N ", "SH ", "ST ", "SC ", "SCb"};
+						if (every > 0 && ++tick % every == 0) {
+							if (native_bridge_metal_telemetry != NULL) {
+								static char rows[8192];
+								static const char *const wanted[] = {"MEM ", "PS ", "RM ", "H ", "G ", "J ", "V ", "T ", "L ", "N ", "SH ", "ST ", "SC ", "SCb"};
 
-							rows[0] = 0;
-							native_bridge_metal_telemetry(rows, sizeof(rows));
-							for (char *row = rows, *next; row != NULL && *row != 0; row = next) {
-								if ((next = strchr(row, '\n')) != NULL) {
-									*next++ = 0;
-								}
-								for (size_t w = 0; w < sizeof(wanted) / sizeof(wanted[0]); w++) {
-									if (strncmp(row, wanted[w], strlen(wanted[w])) == 0) {
-										hm_print("m2v-tele %d: %s\n", tick * 5, row);
-										break;
+								rows[0] = 0;
+								native_bridge_metal_telemetry(rows, sizeof(rows));
+								for (char *row = rows, *next; row != NULL && *row != 0; row = next) {
+									if ((next = strchr(row, '\n')) != NULL) {
+										*next++ = 0;
+									}
+									for (size_t w = 0; w < sizeof(wanted) / sizeof(wanted[0]); w++) {
+										if (strncmp(row, wanted[w], strlen(wanted[w])) == 0) {
+											hm_print("m2v-tele %d: %s\n", tick * 5, row);
+											break;
+										}
 									}
 								}
 							}
+							hm_log_tu_render_stats("m2v-tele", tick * 5, false);
+						} else if (every == 0 && !tele_explicit_off && hm_window_server() && ++tu_tick % 3 == 0) {
+							hm_log_tu_render_stats("m2v-tu", tu_tick * 5, true);
 						}
 					}
 					if (hm_m2v_last_stderr[0] != 0) {

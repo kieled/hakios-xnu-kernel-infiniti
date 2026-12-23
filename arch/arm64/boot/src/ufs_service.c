@@ -228,6 +228,37 @@ block_start(void)
 			log_len = saved;        /* (no DSU image: nothing to say about it) */
 		}
 	}
+	/*
+	 * Deterministic slot-0 READ(10) seed before offering native takeover: a prior run's write_logs()
+	 * flush leaves UEFI's slot 0 holding SYNCHRONIZE CACHE(10) (CDB 0x35), which ufshc_probe() refuses.
+	 * Issue one benign 1-block ReadBlocks(lun=0, lba=0) so slot 0 deterministically holds CDB 0x28.
+	 */
+	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1) && nunits > 0) {
+		efi_block_io *seed_bio = NULL;
+
+		for (uint64_t u = 0; u < nunits; u++) {
+			if (units[u].lun == 0) {
+				seed_bio = units[u].bio;
+				break;
+			}
+		}
+		if (seed_bio == NULL && units[0].lun == 0xff) {
+			seed_bio = units[0].bio;
+		}
+		if (seed_bio != NULL && seed_bio->media->block_size > 0 &&
+		    seed_bio->media->block_size <= BLOCK_BUFFER_SIZE) {
+			efi_status s = seed_bio->read_blocks(seed_bio, seed_bio->media->media_id, 0,
+			    seed_bio->media->block_size, block_buffer);
+
+			flush_dcache((uint64_t)(uintptr_t)block_buffer,
+			    (uint64_t)(uintptr_t)block_buffer + seed_bio->media->block_size);
+			if (EFI_ERROR(s)) {
+				print("ufs: native: slot-0 READ(10) seed failed (%x)\n", s);
+			} else {
+				print("ufs: native: seeded UEFI slot 0 via 1-block ReadBlocks(lun=0, lba=0)\n");
+			}
+		}
+	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
 	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
 		memset(hc_area, 0, sizeof(hc_area));

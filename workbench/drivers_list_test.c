@@ -21,7 +21,7 @@ STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input
 STARTS(hakios_ft5x06_init) STARTS(hakios_synaptics_init)
 STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init) STARTS(hakios_vbat_init)
 STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
-STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
+STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_mic_wcd9395_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
 STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_speaker_tfa9865_init) STARTS(hakios_haptic_init) STARTS(hakios_haptic_qcom_hv_init)
 STARTS(hakios_imu_init) STARTS(hakios_torch_init)
 STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
@@ -73,7 +73,7 @@ times(const char *name)
 }
 
 static void
-all_once_with_drivers(const char *touch, const char *haptic, const char *speaker, bool expect_bt_wcn6750)
+all_once_with_drivers(const char *touch, const char *haptic, const char *speaker, bool expect_bt_wcn6750, bool expect_mic_wcd9395)
 {
 	static const char *const every[] = {
 		"hakios_bt_uart_init ", "hakios_input_init ", "hakios_board_init ", "hakios_scmi_perf_init ", "hakios_cpufreq_init ", "hakios_virtio_input_init ", "hakios_prof_start ",
@@ -87,6 +87,11 @@ all_once_with_drivers(const char *touch, const char *haptic, const char *speaker
 		CHECK(times(every[i]) == 1, "%sis started %u times", every[i], times(every[i]));
 	}
 	CHECK(times("hakios_bt_wcn6750_init ") == (expect_bt_wcn6750 ? 1u : 0u), "the WCN6750 BT driver: %s", started);
+	CHECK(times("hakios_mic_wcd9395_init ") == (expect_mic_wcd9395 ? 1u : 0u), "the WCD9395 mic driver: %s", started);
+	if (expect_mic_wcd9395) {
+		before("hakios_board_init ", "hakios_mic_wcd9395_init ");
+		before("hakios_mic_wcd9395_init ", "hakios_adsp_init ");
+	}
 	CHECK(times("hakios_fts_init ") == (strcmp(touch, "hakios_fts_init ") == 0), "the FT3658U's driver: %s", started);
 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
 	CHECK(times("hakios_ft5x06_init ") == (strcmp(touch, "hakios_ft5x06_init ") == 0), "the FT5x06 family's driver: %s", started);
@@ -125,7 +130,7 @@ all_once_with_drivers(const char *touch, const char *haptic, const char *speaker
 static void
 all_once(const char *touch)
 {
-	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ", true);
+	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ", true, false);
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */
@@ -155,7 +160,7 @@ board_with_goodix(void)
 	board = "phone-video";
 	boot_args = "";
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_goodix_init ", "hakios_haptic_init ", "hakios_speaker_init ", false);
+	all_once_with_drivers("hakios_goodix_init ", "hakios_haptic_init ", "hakios_speaker_init ", false, false);
 }
 
 /* a board without a touch controller: no touch driver, and that is said when one was asked for */
@@ -218,7 +223,7 @@ board_with_synaptics_and_hv_haptic(void)
 	use_override_features = true;
 	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV | HAKIOS_HAS_SPEAKER_TFA9865;
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", true);
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", true, false);
 	CHECK(!logged("touch:"), "nothing is said of a board with Synaptics: %s", log_text);
 }
 
@@ -228,7 +233,7 @@ board_infiniti(void)
 	board = "infiniti";
 	boot_args = "touchscreen=1 haptic=5 bt=2";
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", false);
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", false, true);
 	CHECK(!logged("touch:"), "nothing is said of infiniti touch: %s", log_text);
 }
 

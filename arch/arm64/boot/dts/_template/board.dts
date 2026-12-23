@@ -27,7 +27,7 @@
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, speaker-tfa9865,
 	// haptic-aw86927, haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c, camera-sm7325,
-	// wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// wifi-wcn6750, mic-wcd938x, mic-wcd9395, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;

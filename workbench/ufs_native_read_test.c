@@ -71,9 +71,19 @@ static volatile uint8_t ocs_given;              /* the OCS the controller gives 
 static volatile unsigned clears;                /* writes to UTRLCLR */
 static volatile uint8_t answer_status;          /* the SCSI status the unit answers with (0: good) */
 static volatile uint32_t residual_given;         /* bytes the unit says it did not move (its response's residual, underflow) */
+static volatile bool in_hibern8;                 /* simulated M-PHY Hibern8 link state */
+static volatile bool tur_wakes_hibern8 = true;   /* HW auto-exits Hibern8 on doorbell while AHIT != 0 */
+static volatile bool ahit_mismatch;              /* inject UFSHC_AHIT readback mismatch */
+static volatile unsigned uic_dme_get_count;      /* DME_GET(MPHY_TX_FSM_STATE) commands issued */
+static volatile unsigned uic_h8_exit_count;      /* DME_HIBERNATE_EXIT commands issued */
+static volatile bool h8_exit_before_uefi_utrlba; /* DME_HIBERNATE_EXIT ran before UEFI UTRLBA restore */
+static volatile unsigned ah8_tur_while_ahit_nonzero;
+static volatile uint32_t is_cleared_mask;        /* union of IS bits cleared via RW1C writes */
 static struct { uint8_t lun, slot; uint32_t lba, blocks; } asked[64];
 
 #define REG(r)          registers[(r) / 4]
+#define UEFI_LO         0x9b000000u
+#define UEFI_UCD_PA     0x9b100000ull
 
 /* the registers as the controller has them: a write to the doorbell rings the slots whose bits are set in it, and no others */
 uint32_t
@@ -88,6 +98,13 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	switch (address - hc) {
 	case UFSHC_UTRLDBR:
 		doorbells++;
+		if ((value & (1u << SLOT_PROOF)) != 0 && __atomic_load_n(&REG(UFSHC_AHIT), __ATOMIC_ACQUIRE) != 0) {
+			ah8_tur_while_ahit_nonzero++;
+			if (__atomic_load_n(&in_hibern8, __ATOMIC_ACQUIRE) && tur_wakes_hibern8) {
+				__atomic_store_n(&in_hibern8, false, __ATOMIC_RELEASE);
+				__atomic_or_fetch(&REG(UFSHC_IS), IS_UHXS, __ATOMIC_RELEASE);
+			}
+		}
 		__atomic_or_fetch(&REG(UFSHC_UTRLDBR), value, __ATOMIC_RELEASE);
 		return;
 	case UFSHC_UTRLCLR:                     /* a slot whose bit is written 0 is cleared */
@@ -96,6 +113,39 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		return;
 	case UFSHC_UTRLCNR:                     /* written with ones: those notifications taken */
 		__atomic_and_fetch(&REG(UFSHC_UTRLCNR), ~value, __ATOMIC_RELEASE);
+		return;
+	case UFSHC_IS:                          /* RW1C: clear only bits written as 1 */
+		__atomic_or_fetch(&is_cleared_mask, value, __ATOMIC_RELEASE);
+		__atomic_and_fetch(&REG(UFSHC_IS), ~value, __ATOMIC_RELEASE);
+		return;
+	case UFSHC_AHIT:
+		if (ahit_mismatch && value != 0) {
+			__atomic_store_n(&REG(UFSHC_AHIT), value ^ 1u, __ATOMIC_RELEASE);
+			return;
+		}
+		break;
+	case UFSHC_UICCMD:
+		__atomic_store_n(&REG(UFSHC_UICCMD), value, __ATOMIC_RELEASE);
+		if (value == UIC_DME_GET && __atomic_load_n(&REG(UFSHC_UICCMDARG1), __ATOMIC_ACQUIRE) == UIC_MPHY_TX_FSM_STATE_L0) {
+			uic_dme_get_count++;
+			__atomic_store_n(&REG(UFSHC_UICCMDARG2), 0u, __ATOMIC_RELEASE);
+			__atomic_store_n(&REG(UFSHC_UICCMDARG3), __atomic_load_n(&in_hibern8, __ATOMIC_ACQUIRE) ? MPHY_TX_FSM_HIBERN8 : 2u,
+			    __ATOMIC_RELEASE);
+			__atomic_or_fetch(&REG(UFSHC_IS), IS_UCCS, __ATOMIC_RELEASE);
+		} else if (value == UIC_DME_HIBERNATE_EXIT) {
+			uint32_t cur_lo = __atomic_load_n(&REG(UFSHC_UTRLBA), __ATOMIC_ACQUIRE);
+
+			uic_h8_exit_count++;
+			if (cur_lo != UEFI_LO) {
+				h8_exit_before_uefi_utrlba = true;
+			}
+			__atomic_store_n(&in_hibern8, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&REG(UFSHC_UICCMDARG2), 0u, __ATOMIC_RELEASE);
+			__atomic_store_n(&REG(UFSHC_HCS),
+			    (__atomic_load_n(&REG(UFSHC_HCS), __ATOMIC_ACQUIRE) & ~HCS_UPMCRS_MASK) |
+			    (HCS_UPMCRS_PWR_LOCAL << HCS_UPMCRS_SHIFT), __ATOMIC_RELEASE);
+			__atomic_or_fetch(&REG(UFSHC_IS), IS_UCCS | IS_UHXS, __ATOMIC_RELEASE);
+		}
 		return;
 	case UFSHC_UTRLRSR:
 		if (value == 0 && run_sticks) {
@@ -239,9 +289,6 @@ in(void)
 
 /* ---- the switches: UEFI's list and this kernel's ---------------------------------------------------------- */
 
-#define UEFI_LO         0x9b000000u
-#define UEFI_UCD_PA     0x9b100000ull
-
 static uint32_t uefi_list[8], uefi_ucd[256];
 static uint32_t list_in, switched_in, switched_out, cnr_at_switch;
 
@@ -253,10 +300,12 @@ uefi_has_it(void)
 
 	in_with(2);
 	hc_in = false;
+	REG(UFSHC_CAP) = CAP_AUTOH8 | CAP_64AS | (SLOTS - 1);
+	REG(UFSHC_AHIT) = 0;
 	REG(UFSHC_UTRLBA) = UEFI_LO;
 	REG(UFSHC_UTRLBAU) = 0;
 	REG(UFSHC_UTRLRSR) = 1;
-	REG(UFSHC_HCS) = HCS_UTRLRDY;
+	REG(UFSHC_HCS) = HCS_DP | HCS_UTRLRDY | HCS_UCRDY | (HCS_UPMCRS_PWR_LOCAL << HCS_UPMCRS_SHIFT);
 	REG(UFSHC_UTRLCNR) = 0x1;
 	hc_make_read(&c, 0, 0, 1000, 8);
 	memcpy(uefi_ucd, c.upiu, sizeof(c.upiu));
@@ -625,6 +674,105 @@ no_read_before_the_proof(void)
 	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0 && commands == 1, "rung once proven");
 }
 
+/* ufs_ah8=5000 encodes 0x0832, programs UFSHC_AHIT with readback verification, and recovers cleanly on mismatch */
+static void
+ah8_encode_and_program(void)
+{
+	static uint8_t out[BLOCK];
+
+	CHECK(hc_ahit_encode(0) == 0, "0 disables AH8");
+	CHECK(hc_ahit_encode(999) == 0, "below 1000 us rejected");
+	CHECK(hc_ahit_encode(1000) == 0x080au, "1000 us -> TS=2, AH8ITV=10 (0x080a): %#x", hc_ahit_encode(1000));
+	CHECK(hc_ahit_encode(5000) == 0x0832u, "5000 us -> TS=2, AH8ITV=50 (0x0832): %#x", hc_ahit_encode(5000));
+	CHECK(hc_ahit_encode(102300) == 0x0bffu, "102300 us -> TS=2, AH8ITV=1023 (0x0bff): %#x", hc_ahit_encode(102300));
+	CHECK(hc_ahit_encode(102301) == 0x0c67u, "102301 us -> TS=3, AH8ITV=103 (0x0c67): %#x", hc_ahit_encode(102301));
+	CHECK(hc_ahit_encode(150000) == 0x0c96u, "150000 us -> TS=3, AH8ITV=150 (0x0c96): %#x", hc_ahit_encode(150000));
+	CHECK(hc_ahit_encode(100000000) == 0x17e8u, "100000000 us -> TS=5, AH8ITV=1000 (0x17e8): %#x", hc_ahit_encode(100000000));
+	CHECK(hc_ahit_encode(100000001) == 0, "above 100000000 us rejected");
+
+	boot_args = "ufs_ah8=5000";
+	uefi_has_it();
+	CHECK(ufshc_switch_in(true) == 0, "switch_in with ufs_ah8=5000: %s", log_text);
+	CHECK(REG(UFSHC_AHIT) == 0x0832u && hc_ahit_active, "AHIT programmed to 0x0832: %#x", REG(UFSHC_AHIT));
+	CHECK(logged("auto-hibernate enabled: ufs_ah8=5000 us -> AHIT 00000832"), "logged: %s", log_text);
+	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0 && is_unit(0, 0, out, sizeof(out)), "RO read succeeds under AH8");
+	CHECK(ufshc_switch_out("done") == 0 && REG(UFSHC_AHIT) == 0 && !hc_ahit_active, "AHIT restored to 0 on switch_out");
+
+	/* Readback mismatch restores baseline 0 without aborting RO reads */
+	ahit_mismatch = true;
+	CHECK(ufshc_switch_in(true) == 0, "switch_in survives AHIT readback mismatch");
+	CHECK(REG(UFSHC_AHIT) == 0 && !hc_ahit_active, "mismatch restores baseline 0: %#x", REG(UFSHC_AHIT));
+	CHECK(logged("auto-hibernate failed: AHIT wrote 00000832, read back 00000833; restored baseline 00000000"),
+	    "mismatch logged: %s", log_text);
+	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0, "RO reads still work after AHIT mismatch");
+	ahit_mismatch = false;
+	CHECK(ufshc_switch_out("done2") == 0, "clean switch_out");
+}
+
+/* CAP.AUTOH8 (bit 23) == 0 skips AHIT programming without failing RO reads */
+static void
+ah8_cap_autoh8_zero_skips(void)
+{
+	static uint8_t out[BLOCK];
+
+	boot_args = "ufs_ah8=5000";
+	uefi_has_it();
+	REG(UFSHC_CAP) &= ~CAP_AUTOH8;
+	CHECK(ufshc_switch_in(true) == 0, "switch_in succeeds with CAP.AUTOH8=0");
+	CHECK(REG(UFSHC_AHIT) == 0 && !hc_ahit_active, "AHIT left untouched: %#x", REG(UFSHC_AHIT));
+	CHECK(logged("auto-hibernate skipped (CAP.AUTOH8 (bit 23) clear"), "logged skip: %s", log_text);
+	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0 && is_unit(0, 0, out, sizeof(out)), "RO read still succeeds");
+	CHECK(ufshc_switch_out("done") == 0 && uic_dme_get_count == 0 && uic_h8_exit_count == 0, "no UIC commands when AH8 inactive");
+}
+
+/* Quiesce with AH8 active: submits slot-0 TUR while AHIT != 0 -> clears AHIT=0 -> DME_GET confirms link awake */
+static void
+ah8_quiesce_tur_wake(void)
+{
+	boot_args = "ufs_ah8=5000";
+	uefi_has_it();
+	CHECK(ufshc_switch_in(true) == 0 && REG(UFSHC_AHIT) == 0x0832u, "AH8 active");
+	in_hibern8 = true;
+	tur_wakes_hibern8 = true;
+	REG(UFSHC_IS) = IS_UHES;                /* benign unrelated status bit: must not be cleared */
+	is_cleared_mask = 0;
+	ah8_tur_while_ahit_nonzero = 0;
+	CHECK(ufshc_switch_out("ah8 quiesce") == 0, "switch_out: %s", log_text);
+	CHECK(ah8_tur_while_ahit_nonzero == 1, "slot-0 TUR rung while AHIT != 0: %u", ah8_tur_while_ahit_nonzero);
+	CHECK(REG(UFSHC_AHIT) == 0 && !hc_ahit_active, "AHIT restored to 0");
+	CHECK(uic_dme_get_count == 1 && uic_h8_exit_count == 0, "DME_GET verified awake without needing DME_HIBERNATE_EXIT (%u, %u)",
+	    uic_dme_get_count, uic_h8_exit_count);
+	CHECK(!in_hibern8, "link exited Hibern8 via TUR");
+	CHECK((is_cleared_mask & ~IS_HIBERN8_EXIT) == 0 && (REG(UFSHC_IS) & IS_UHES) != 0,
+	    "only UCCS/UHXS bits touched in IS (cleared=%#x, IS=%#x)", is_cleared_mask, REG(UFSHC_IS));
+	CHECK(REG(UFSHC_UTRLBA) == UEFI_LO && REG(UFSHC_UTRLRSR) == 1, "UEFI list restored and running");
+}
+
+/* Simulated stuck Hibern8 after TUR: triggers DME_HIBERNATE_EXIT (0x18) BEFORE restoring UEFI UTRLBA */
+static void
+ah8_quiesce_stuck_hibern8_exit(void)
+{
+	boot_args = "ufs_ah8=5000";
+	uefi_has_it();
+	CHECK(ufshc_switch_in(true) == 0 && REG(UFSHC_AHIT) == 0x0832u, "AH8 active");
+	in_hibern8 = true;
+	tur_wakes_hibern8 = false;              /* link stays stuck in Hibern8 even after TUR */
+	REG(UFSHC_IS) = IS_UHES;
+	is_cleared_mask = 0;
+	ah8_tur_while_ahit_nonzero = 0;
+	CHECK(ufshc_switch_out("ah8 stuck") == 0, "switch_out: %s", log_text);
+	CHECK(ah8_tur_while_ahit_nonzero == 1, "slot-0 TUR attempted first while AHIT != 0");
+	CHECK(REG(UFSHC_AHIT) == 0 && !hc_ahit_active, "AHIT cleared to 0");
+	CHECK(uic_h8_exit_count == 1 && uic_dme_get_count == 2, "DME_HIBERNATE_EXIT ran + DME_GET before/after (%u, %u)",
+	    uic_h8_exit_count, uic_dme_get_count);
+	CHECK(h8_exit_before_uefi_utrlba, "DME_HIBERNATE_EXIT ran strictly BEFORE UEFI UTRLBA restore");
+	CHECK(!in_hibern8, "link woke out of Hibern8");
+	CHECK(is_cleared_mask == IS_HIBERN8_EXIT && (REG(UFSHC_IS) & IS_UHES) != 0,
+	    "cleared only 0x420 in IS (cleared=%#x, IS=%#x)", is_cleared_mask, REG(UFSHC_IS));
+	CHECK(logged("DME_HIBERNATE_EXIT ok"), "logged Hibern8 exit: %s", log_text);
+	CHECK(REG(UFSHC_UTRLBA) == UEFI_LO && REG(UFSHC_UTRLRSR) == 1, "UEFI list restored after Hibern8 exit");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -634,6 +782,8 @@ main(int argc, char **argv)
 		{ "the_controller_refuses", the_controller_refuses }, { "proved", proved }, { "stuck_when_going_out", stuck_when_going_out }, { "reads_in_flight", reads_in_flight }, { "two_readers", two_readers }, { "a_slow_controller", a_slow_controller }, { "not_usable", not_usable },
 		{ "lost_when_going_out", lost_when_going_out }, { "a_short_read", a_short_read },
 		{ "cleared_slots_retired", cleared_slots_retired }, { "no_read_before_the_proof", no_read_before_the_proof },
+		{ "ah8_encode_and_program", ah8_encode_and_program }, { "ah8_cap_autoh8_zero_skips", ah8_cap_autoh8_zero_skips },
+		{ "ah8_quiesce_tur_wake", ah8_quiesce_tur_wake }, { "ah8_quiesce_stuck_hibern8_exit", ah8_quiesce_stuck_hibern8_exit },
 	};
 
 	if (argc < 2) {
