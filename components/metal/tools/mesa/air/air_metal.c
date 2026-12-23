@@ -174,7 +174,67 @@ struct rwa_device {
    struct rwa_texture *imported_textures;
    int imported_ids[64];
    unsigned imported_count;
+
+   /* Cached bound framebuffer state so consecutive draws in the same render pass stay
+    * in one Freedreno batch without per-draw set_framebuffer_state({0}) thrashing.
+    */
+   bool fb_bound;
+   struct pipe_framebuffer_state fb_state;
+
+   /* GPU-to-CPU synchronization tracking for persistently mapped buffers: gpu_gen
+    * increments on every GPU read or write of a buffer, gpu_synced_gen advances to
+    * gpu_gen once a GPU fence completes, and last_flush_fence tracks async rwa_flush().
+    */
+   uint64_t gpu_gen;
+   uint64_t gpu_synced_gen;
+   struct pipe_fence_handle *last_flush_fence;
 };
+
+static bool
+fb_state_equal(const struct pipe_framebuffer_state *a,
+               const struct pipe_framebuffer_state *b)
+{
+   if (a->width != b->width || a->height != b->height ||
+       a->nr_cbufs != b->nr_cbufs || a->samples != b->samples)
+      return false;
+   if (a->zsbuf.texture != b->zsbuf.texture ||
+       (a->zsbuf.texture && (a->zsbuf.format != b->zsbuf.format ||
+                             a->zsbuf.level != b->zsbuf.level ||
+                             a->zsbuf.first_layer != b->zsbuf.first_layer ||
+                             a->zsbuf.last_layer != b->zsbuf.last_layer)))
+      return false;
+   for (unsigned i = 0; i < a->nr_cbufs; i++) {
+      if (a->cbufs[i].texture != b->cbufs[i].texture)
+         return false;
+      if (a->cbufs[i].texture &&
+          (a->cbufs[i].format != b->cbufs[i].format ||
+           a->cbufs[i].level != b->cbufs[i].level ||
+           a->cbufs[i].first_layer != b->cbufs[i].first_layer ||
+           a->cbufs[i].last_layer != b->cbufs[i].last_layer))
+         return false;
+   }
+   return true;
+}
+
+static void
+rwa_set_framebuffer(struct rwa_device *device, const struct pipe_framebuffer_state *fb)
+{
+   if (device->fb_bound && fb_state_equal(&device->fb_state, fb))
+      return;
+   device->pipe->set_framebuffer_state(device->pipe, fb);
+   device->fb_state = *fb;
+   device->fb_bound = true;
+}
+
+static void
+rwa_unbind_framebuffer(struct rwa_device *device)
+{
+   if (!device || !device->fb_bound)
+      return;
+   device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
+   memset(&device->fb_state, 0, sizeof(device->fb_state));
+   device->fb_bound = false;
+}
 
 /*
  * WHAT AN MTLArgumentEncoder LEAVES BEHIND, which is a record and not bytes.
@@ -226,6 +286,8 @@ struct rwa_buffer {
    struct pipe_transfer *xfer;
    void *map;
    size_t size;
+   uint64_t gpu_write_gen;
+   uint64_t gpu_use_gen;
 
    /* The encodings an MTLArgumentEncoder recorded into this buffer, and this buffer's
     * place in the device's list of buffers that hold any -- joined when the first member
@@ -1744,6 +1806,9 @@ rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   rwa_unbind_framebuffer(device);
+   if (device->last_flush_fence)
+      device->screen->fence_reference(device->screen, &device->last_flush_fence, NULL);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    if (device->null_view)
@@ -2974,6 +3039,13 @@ rwa_texture_destroy(struct rwa_texture *texture)
       texture->surface_id = 0;
    }
    argbuf_scrub(texture->device, NULL, texture, NULL);
+   if (texture->device && texture->device->fb_bound && texture->res) {
+      bool uses = (texture->device->fb_state.zsbuf.texture == texture->res);
+      for (unsigned i = 0; !uses && i < texture->device->fb_state.nr_cbufs; i++)
+         uses = (texture->device->fb_state.cbufs[i].texture == texture->res);
+      if (uses)
+         rwa_unbind_framebuffer(texture->device);
+   }
    /* The view first: it holds a reference of its own on the resource. Nothing has to
     * be unbound here, because rwa_dispatch unbinds every texture it bound once its
     * fence has come back -- a context left holding this would be holding freed memory
@@ -4695,15 +4767,24 @@ rwa_draw_wait(int wait)
 }
 
 static int
-finish_or_say_why(struct rwa_device *device, bool required, const char *what,
-                  char *why, size_t why_size)
+finish_or_say_why(struct rwa_device *device, bool required, bool unbind_fb,
+                  const char *what, char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   bool from_last = false;
    device->pipe->flush(device->pipe, &fence, 0);
    device->imported_count = 0;
+   if (unbind_fb)
+      rwa_unbind_framebuffer(device);
+   if (!fence && device->last_flush_fence) {
+      device->screen->fence_reference(device->screen, &fence, device->last_flush_fence);
+      from_last = true;
+   }
    if (!fence) {
-      if (!required)
+      if (!required) {
+         device->gpu_synced_gen = device->gpu_gen;
          return 0;
+      }
       say(why, why_size, "the GPU driver gave no fence for the %s, so nothing can tell "
                          "whether it finished; a dispatch nobody waited for is not a "
                          "result", what);
@@ -4712,8 +4793,11 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
 
    bool done = device->screen->fence_finish(device->screen, NULL, fence,
                                             RWA_FENCE_TIMEOUT_NS);
-   device->screen->fence_reference(device->screen, &fence, NULL);
    if (!done) {
+      /* Preserve an unfinished fence so a later sync cannot falsely mark GPU work synced. */
+      if (!from_last)
+         device->screen->fence_reference(device->screen, &device->last_flush_fence, fence);
+      device->screen->fence_reference(device->screen, &fence, NULL);
       say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
                          "the buffers is what was put there, not what the shader "
                          "computed. The likeliest reason is the shader's input: a "
@@ -4725,7 +4809,69 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                          "dispatch in it is vacuous too", what);
       return -1;
    }
+   device->screen->fence_reference(device->screen, &fence, NULL);
+   if (device->last_flush_fence)
+      device->screen->fence_reference(device->screen, &device->last_flush_fence, NULL);
+   device->gpu_synced_gen = device->gpu_gen;
    return 0;
+}
+
+static int
+sync_buffer_for_cpu(struct rwa_device *device, const struct rwa_buffer *buffer,
+                    bool for_write, const char *what, char *why, size_t why_size)
+{
+   if (!device || !buffer)
+      return 0;
+   uint64_t need = for_write ? buffer->gpu_use_gen : buffer->gpu_write_gen;
+   if (need <= device->gpu_synced_gen)
+      return 0;
+   /* Keep any active framebuffer bound: bind_stage() can call us mid-rwa_render_draw(). */
+   return finish_or_say_why(device, false, false, what, why, why_size);
+}
+
+int
+rwa_flush(struct rwa_device *device, struct rwa_fence **fence_out,
+          char *why, size_t why_size)
+{
+   (void)why;
+   (void)why_size;
+   struct pipe_fence_handle *fence = NULL;
+   device->pipe->flush(device->pipe, &fence, 0);
+   device->imported_count = 0;
+   rwa_unbind_framebuffer(device);
+   if (fence)
+      device->screen->fence_reference(device->screen, &device->last_flush_fence, fence);
+   if (fence_out) {
+      *fence_out = (struct rwa_fence *)fence;
+   } else if (fence) {
+      device->screen->fence_reference(device->screen, &fence, NULL);
+   }
+   return 0;
+}
+
+int
+rwa_fence_wait(struct rwa_device *device, struct rwa_fence *fence,
+               char *why, size_t why_size)
+{
+   if (!fence)
+      return 0;
+   bool done = device->screen->fence_finish(device->screen, NULL,
+                                            (struct pipe_fence_handle *)fence,
+                                            RWA_FENCE_TIMEOUT_NS);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the work within two seconds");
+      return -1;
+   }
+   return 0;
+}
+
+void
+rwa_fence_destroy(struct rwa_device *device, struct rwa_fence *fence)
+{
+   if (!device || !fence)
+      return;
+   struct pipe_fence_handle *f = (struct pipe_fence_handle *)fence;
+   device->screen->fence_reference(device->screen, &f, NULL);
 }
 
 /* What the shader calls a texture slot, in the words a Metal programmer wrote it in,
@@ -5204,9 +5350,28 @@ struct rwa_bound {
    unsigned num_back;
    struct {
       struct pipe_resource *copy, *home;
+      struct rwa_buffer *buf;
       unsigned offset, size;
    } back[PIPE_MAX_SHADER_BUFFERS];
+   unsigned num_written;
+   struct rwa_buffer *written[PIPE_MAX_SHADER_BUFFERS];
+   unsigned num_used;
+   struct rwa_buffer *used[PIPE_MAX_SHADER_BUFFERS + PIPE_MAX_CONSTANT_BUFFERS];
 };
+
+static void
+mark_stage_writes(struct rwa_device *device, const struct rwa_bound *bound)
+{
+   if (bound->num_written == 0 && bound->num_used == 0)
+      return;
+   uint64_t gen = ++device->gpu_gen;
+   for (unsigned i = 0; i < bound->num_used; i++)
+      bound->used[i]->gpu_use_gen = gen;
+   for (unsigned i = 0; i < bound->num_written; i++) {
+      bound->written[i]->gpu_write_gen = gen;
+      bound->written[i]->gpu_use_gen = gen;
+   }
+}
 
 /*
  * Bind one stage's resources, each as the kind its own instructions ask for, and record
@@ -5251,6 +5416,8 @@ image_view_level(const struct air_resource *r, const struct rwa_bindings *bindin
                                                      : "the buffer is shorter than that");
          return -1;
       }
+      if (sync_buffer_for_cpu(b->device, b, false, "image level read", why, why_size) != 0)
+         return -1;
       uint32_t v = 0;
       memcpy(&v, (const uint8_t *)b->map + at, r->level_bytes);
       if (r->level_float) {
@@ -5344,7 +5511,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
       if (r->argbuf_set != ~0u) {
          if (argbuf_member(r, table, table_count, name, &b, &boffset, &t, &sm, why,
                            why_size) != 0)
-            return -1;
+            goto fail;
       } else {
          switch (r->kind) {
          case AIR_RESOURCE_DEVICE_BUFFER:
@@ -5353,7 +5520,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             /* and Metal's own offset on it, which check_bindings has already judged */
             if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
                                      why_size) != 0)
-               return -1;
+               goto fail;
             break;
          case AIR_RESOURCE_TEXTURE:
          case AIR_RESOURCE_IMAGE: {
@@ -5375,7 +5542,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (r->index >= ARRAY_SIZE(sb)) {
             say(why, why_size, "%s binds a buffer at index %u, past the %u Gallium has "
                                "slots for", name, r->index, (unsigned)ARRAY_SIZE(sb));
-            return -1;
+            goto fail;
          }
          sb[r->index].buffer = b->res;
          /* Metal's own `offset:`, for a member of a set and for a buffer argument
@@ -5397,7 +5564,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (r->write && boffset % device->ssbo_offset_align != 0 &&
              bound->num_back < ARRAY_SIZE(bound->back)) {
             /* written as well: a copy made by the GPU (so it follows whatever the GPU wrote there
-             * before), bound, and copied back by unbind_stage once the shader has run */
+             * before), bound, and copied back by copyback_stage once the shader has run */
             size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
                                   : b->size - MIN2(b->size, boffset);
             struct pipe_resource *copy =
@@ -5407,7 +5574,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                say(why, why_size, "%s writes buffer %u at offset %zu, which this GPU cannot "
                                   "fetch from, and no buffer could be made to copy it to",
                    name, r->index, boffset);
-               return -1;
+               goto fail;
             }
             if (left) {
                struct pipe_box box;
@@ -5420,10 +5587,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             bound->back[bound->num_back].copy = copy;   /* (the reference is the list's) */
             bound->back[bound->num_back].home = NULL;
             pipe_resource_reference(&bound->back[bound->num_back].home, b->res);
+            bound->back[bound->num_back].buf = b;
             bound->back[bound->num_back].offset = (unsigned)boffset;
             bound->back[bound->num_back].size = (unsigned)left;
             bound->num_back++;
          } else if (!r->write && boffset % device->ssbo_offset_align != 0 && b->map) {
+            if (sync_buffer_for_cpu(device, b, false, "unaligned buffer read", why, why_size) != 0)
+               goto fail;
             size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
                                   : MIN2(b->size - MIN2(b->size, boffset), (size_t)RWA_UNSIZED_COPY);
             struct pipe_resource *copy =
@@ -5433,7 +5603,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                say(why, why_size, "%s reads buffer %u at offset %zu, which this GPU cannot "
                                   "fetch from, and no buffer could be made to copy it to",
                    name, r->index, boffset);
-               return -1;
+               goto fail;
             }
             if (left)
                pipe->buffer_subdata(pipe, copy, PIPE_MAP_WRITE, 0, (unsigned)left,
@@ -5447,8 +5617,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                pipe_resource_reference(&copy, NULL);   /* (cannot happen: one per slot) */
          }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
-         if (r->write)
+         if (bound->num_used < ARRAY_SIZE(bound->used))
+            bound->used[bound->num_used++] = b;
+         if (r->write) {
             writable |= 1u << r->index;
+            if (bound->num_written < ARRAY_SIZE(bound->written))
+               bound->written[bound->num_written++] = b;
+         }
          break;
 
       case AIR_RESOURCE_CONSTANT_BUFFER: {
@@ -5456,7 +5631,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             say(why, why_size, "%s binds a constant buffer at index %u, past the %u "
                                "Gallium has slots for", name, r->index,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS);
-            return -1;
+            goto fail;
          }
          size_t left = b->size - MIN2(b->size, boffset);
          /*
@@ -5482,9 +5657,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          };
          if (boffset % device->ubo_offset_align == 0) {
             cb.buffer = b->res;
+            if (bound->num_used < ARRAY_SIZE(bound->used))
+               bound->used[bound->num_used++] = b;
          } else {
             /* (and where the metadata has no size, at most RWA_UNSIZED_UPLOAD: the rest of the window server's
              * megabyte of uniforms, uploaded for every draw, was 60% of its processor time on Adreno 830) */
+            if (sync_buffer_for_cpu(device, b, false, "unaligned uniform read", why, why_size) != 0)
+               goto fail;
             size_t want = r->size && r->size <= left ? r->size : MIN2(left, RWA_UNSIZED_UPLOAD);
 
             cb.user_buffer = (const char *)b->map + boffset;
@@ -5512,7 +5691,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                say(why, why_size, "%s would not make a sampler view of the %s bound at "
                                   "texture %u", rwa_device_name(device), t->format_name,
                    r->index);
-               return -1;
+               goto fail;
             }
          }
          views[r->index] = t->view;
@@ -5523,7 +5702,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          unsigned level = 0;
          if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
                                    why_size) != 0)
-            return -1;
+            goto fail;
          images[r->index] = (struct pipe_image_view){
             .resource = t->res,
             .format = TEXFMT(t),
@@ -5557,7 +5736,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                struct pipe_sampler_state st;
                if (!sampler_state_from_air(&r->sampler, r->index, &as_metal, why, why_size) ||
                    !sampler_state_from_metal(&as_metal, &st, why, why_size))
-                  return -1;
+                  goto fail;
                /* One state object and not two, unlike an API sampler: this word
                 * belongs to this shader, so whether a shadow instruction reads it is
                 * already known and the other object would never be bound.
@@ -5577,7 +5756,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                                         "own word says compare_func::none, which is not "
                                         "one of MTLCompareFunction's eight: a sampler "
                                         "that was not made to compare", name, r->index);
-                     return -1;
+                     goto fail;
                   }
                   st.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
                }
@@ -5585,7 +5764,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                if (!own_sampler[r->index]) {
                   say(why, why_size, "%s would not make the sampler %s declares at index %u",
                       rwa_device_name(device), name, r->index);
-                  return -1;
+                  goto fail;
                }
             }
             samplers[r->index] = own_sampler[r->index];
@@ -5639,7 +5818,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
       samplers[i] = stage == MESA_SHADER_COMPUTE ? default_sampler(device) : null_sampler(device);
       if (!samplers[i]) {
          say(why, why_size, "%s would not make a sampler at all", rwa_device_name(device));
-         return -1;
+         goto fail;
       }
       num_samplers = MAX2(num_samplers, i + 1);
    }
@@ -5660,6 +5839,41 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    bound->num_images = num_images;
    bound->num_samplers = num_samplers;
    return 0;
+
+fail:
+   for (unsigned i = 0; i < num_copies; i++)
+      pipe_resource_reference(&copies[i], NULL);
+   for (unsigned i = 0; i < bound->num_back; i++) {
+      pipe_resource_reference(&bound->back[i].copy, NULL);
+      pipe_resource_reference(&bound->back[i].home, NULL);
+   }
+   bound->num_back = 0;
+   return -1;
+}
+
+/* Copy back any writable unaligned SSBO scratch copies into their home buffers before
+ * flushing or finishing the stage, so both synchronous and batched callers observe the
+ * writes once the fence completes. */
+static void
+copyback_stage(struct rwa_device *device, struct rwa_bound *bound)
+{
+   struct pipe_context *pipe = device->pipe;
+   for (unsigned i = 0; i < bound->num_back; i++) {
+      struct pipe_resource *copy = bound->back[i].copy, *home = bound->back[i].home;
+      if (bound->back[i].size) {
+         struct pipe_box box;
+         u_box_1d(0, (int)bound->back[i].size, &box);
+         pipe->resource_copy_region(pipe, home, 0, bound->back[i].offset, 0, 0, copy, 0, &box);
+         if (bound->back[i].buf) {
+            uint64_t gen = ++device->gpu_gen;
+            bound->back[i].buf->gpu_write_gen = gen;
+            bound->back[i].buf->gpu_use_gen = gen;
+         }
+      }
+      pipe_resource_reference(&bound->back[i].copy, NULL);
+      pipe_resource_reference(&bound->back[i].home, NULL);
+   }
+   bound->num_back = 0;
 }
 
 /* Take back the views, images and samplers once the fence is in, which is why it can be
@@ -5670,19 +5884,14 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
  */
 static void
 unbind_stage(struct rwa_device *device, mesa_shader_stage stage,
-             const struct rwa_bound *bound)
+             struct rwa_bound *bound)
 {
    struct pipe_context *pipe = device->pipe;
    for (unsigned i = 0; i < bound->num_back; i++) {
-      struct pipe_resource *copy = bound->back[i].copy, *home = bound->back[i].home;
-      if (bound->back[i].size) {
-         struct pipe_box box;
-         u_box_1d(0, (int)bound->back[i].size, &box);
-         pipe->resource_copy_region(pipe, home, 0, bound->back[i].offset, 0, 0, copy, 0, &box);
-      }
-      pipe_resource_reference(&copy, NULL);
-      pipe_resource_reference(&home, NULL);
+      pipe_resource_reference(&bound->back[i].copy, NULL);
+      pipe_resource_reference(&bound->back[i].home, NULL);
    }
+   bound->num_back = 0;
    if (bound->num_views)
       pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, NULL);
    if (bound->num_images)
@@ -5748,7 +5957,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       fb.zsbuf.texture = depth->res;
       fb.zsbuf.format = depth->res->format;
    }
-   pipe->set_framebuffer_state(pipe, &fb);
+   rwa_set_framebuffer(any->device, &fb);
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
       if (!color[i] || !(clear_mask & (1u << i)))
          continue;
@@ -5768,7 +5977,8 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
                   clear_depth ? (double)*clear_depth : 0.0,
                   clear_stencil ? *clear_stencil & 0xff : 0);
    }
-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   if (any->device->software)
+      pipe->flush(pipe, NULL, 0);
    return 0;
 }
 
@@ -5844,6 +6054,10 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *ds
    u_box_1d((int)src_offset, (int)size, &box);
    src->device->pipe->resource_copy_region(src->device->pipe, dst->res, 0, (unsigned)dst_offset,
                                            0, 0, src->res, 0, &box);
+   uint64_t gen = ++dst->device->gpu_gen;
+   src->gpu_use_gen = gen;
+   dst->gpu_write_gen = gen;
+   dst->gpu_use_gen = gen;
    return 0;
 }
 
@@ -5861,6 +6075,9 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
    uint32_t word = value * 0x01010101u;
    dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
                                    (unsigned)size, &word, 1);
+   uint64_t gen = ++dst->device->gpu_gen;
+   dst->gpu_write_gen = gen;
+   dst->gpu_use_gen = gen;
    return 0;
 }
 
@@ -5919,6 +6136,9 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
       say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
       return -1;
    }
+
+   if (sync_buffer_for_cpu(buffer->device, buffer, !to_texture, "buffer texture copy", why, why_size) != 0)
+      return -1;
 
    bool conv94 = texture_needs_fmt94_conv(texture);
    if (to_texture) {
@@ -6168,18 +6388,23 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
                                 ? variable_shared : 0,
    };
    pipe->launch_grid(pipe, &grid);
+   mark_stage_writes(device, &bound);
+   copyback_stage(device, &bound);
    /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
     * here as after a draw) */
    if (device->software)
       pipe->flush(pipe, NULL, 0);
 
-   /* Waited for here, and not left to rwa_finish, because this is the call that can
-    * say which dispatch did not come back -- and because the buffers are mapped the
-    * whole time, so a caller that read them before the fence would read what it wrote
-    * and call it a result. rwa_finish is for a caller that wants to wait again, or to
-    * wait for work dispatched through another pipeline of the same device.
+   /* When batched (rwa_draw_wait(false)), emit a GPU-side memory barrier instead of
+    * flushing and blocking CPU after every compute dispatch; standalone callers still
+    * get synchronous completion here.
     */
-   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
+   int rc = 0;
+   if (rwa_draws_waited) {
+      rc = finish_or_say_why(device, true, true, "dispatch", why, why_size);
+   } else if (!device->software && pipe->memory_barrier) {
+      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
+   }
    unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
    return rc;
 }
@@ -6187,7 +6412,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
 int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
-   return finish_or_say_why(device, false, "work", why, why_size);
+   return finish_or_say_why(device, false, true, "work", why, why_size);
 }
 
 /*
@@ -10219,6 +10444,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
              draw->index_buffer_offset, need, have);
          return -1;
       }
+      if (sync_buffer_for_cpu(render->device, draw->index_buffer, false, "index buffer read", why,
+                              why_size) != 0)
+         return -1;
       index_start = (unsigned)(draw->index_buffer_offset / index_size);
       has_indices = index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
                                 draw->index_buffer_offset, draw->vertex_count, index_size,
@@ -10418,7 +10646,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf.texture = draw->depth->res;
       fb.zsbuf.format = draw->depth->res->format;
    }
-   pipe->set_framebuffer_state(pipe, &fb);
+   rwa_set_framebuffer(device, &fb);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -10694,6 +10922,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       };
       if (!index_size || has_indices)
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
+      mark_stage_writes(device, &fbound);
+      copyback_stage(device, &fbound);
+      if (!render->generated_vertex) {
+         mark_stage_writes(device, &vbound);
+         copyback_stage(device, &vbound);
+      }
+      if (index_size && draw->index_buffer)
+         draw->index_buffer->gpu_use_gen = ++device->gpu_gen;
+      for (unsigned k = 0; vst->count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
+         if ((vst->stream_mask & (1u << k)) && k < draw->vertex_stream_count &&
+             draw->vertex_streams && draw->vertex_streams[k].buffer)
+            draw->vertex_streams[k].buffer->gpu_use_gen = ++device->gpu_gen;
+      }
       /* softpipe keeps what a draw wrote in its render tile cache, and what a sampler read in its
        * texture tile cache, until a flush: a pass that samples a texture an earlier pass drew,
        * with no flush between, reads the texture as it was. Flushed after each draw, as the
@@ -10709,7 +10950,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * come back (docs/air.md section 5). A link error between the stages, which ir3 only
     * finds now, surfaces as this not finishing.
     */
-   rc = rwa_draws_waited ? finish_or_say_why(device, true, "draw", why, why_size) : 0;
+   rc = rwa_draws_waited ? finish_or_say_why(device, true, true, "draw", why, why_size) : 0;
 
 unbind:
    unbind_stage(device, MESA_SHADER_FRAGMENT, &fbound);
@@ -10717,12 +10958,6 @@ unbind:
       pipe_sampler_view_reference(&fetch_views[i], NULL);
    if (!render->generated_vertex)
       unbind_stage(device, MESA_SHADER_VERTEX, &vbound);
-   /* The framebuffer is released before the surfaces are destroyed, and both before the
-    * caller's next call, which may be rwa_texture_destroy on one of these attachments:
-    * a context still holding a surface of a freed resource is the same trap as a bound
-    * sampler state (rwa_sampler_destroy).
-    */
-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
    return rc;
 }
 

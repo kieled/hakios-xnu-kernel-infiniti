@@ -233,6 +233,7 @@ struct rwa_constant {
 struct rwa_buffer;
 struct rwa_texture;
 struct rwa_sampler;
+struct rwa_fence;
 struct rwa_compute;
 struct rwa_compute_info {
 	unsigned max_threads_per_group, thread_execution_width, static_shared_bytes;
@@ -684,9 +685,10 @@ __attribute__((constructor)) static void
 rw_make_tolerant(void)
 {
 	static const char *names[] = { "HakiosMetalDevice", "HakiosMetalBuffer", "HakiosMetalTexture",
-		"HakiosMetalSampler", "HakiosMetalDepthStencilState", "HakiosMetalComputePipeline",
-		"HakiosMetalRenderPipeline", "HakiosMetalCommandQueue", "HakiosMetalCommandBuffer",
-		"HakiosMetalRenderEncoder", "HakiosMetalComputeEncoder", "HakiosMetalArgumentEncoder" };
+		"HakiosMetalHeap", "HakiosMetalSampler", "HakiosMetalDepthStencilState",
+		"HakiosMetalComputePipeline", "HakiosMetalRenderPipeline", "HakiosMetalCommandQueue",
+		"HakiosMetalCommandBuffer", "HakiosMetalRenderEncoder", "HakiosMetalComputeEncoder",
+		"HakiosMetalArgumentEncoder" };
 
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		Class c = objc_getClass(names[i]);
@@ -771,6 +773,9 @@ static struct {
 							  char *, size_t);
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
+	int (*flush)(struct rwa_device *, struct rwa_fence **, char *, size_t);
+	int (*fence_wait)(struct rwa_device *, struct rwa_fence *, char *, size_t);
+	void (*fence_destroy)(struct rwa_device *, struct rwa_fence *);
 	void (*draw_wait)(int);
 	void (*constants_register)(const void *, size_t, const struct rwa_constant *, unsigned);
 	/* rwa_linked_register: what a pipeline links into a stage (MTLLinkedFunctions) */
@@ -847,6 +852,9 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_create = dlsym(mesa.handle, "rwa_depth_stencil_create");
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
+	*(void **)&mesa.flush = dlsym(mesa.handle, "rwa_flush");
+	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
+	*(void **)&mesa.fence_destroy = dlsym(mesa.handle, "rwa_fence_destroy");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
 	*(void **)&mesa.constants_register = dlsym(mesa.handle, "rwa_constants_register");
 	*(void **)&mesa.linked_register = dlsym(mesa.handle, "rwa_linked_register");
@@ -1050,6 +1058,12 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
 
 @interface _MTLResource : _MTLObjectWithLabel
 @end
+
+@interface _MTLHeap : _MTLObjectWithLabel
+- (instancetype)initWithType:(MTLHeapType)type options:(MTLResourceOptions)options;
+@end
+
+@class HakiosMetalHeap;
 
 @interface _MTLCommandQueue : _MTLObjectWithLabel
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
@@ -1282,14 +1296,24 @@ rw_function_handle(id device, NSArray *linked, id function)
 - (struct rwa_compute *)compute;
 @end
 
+@class HakiosMetalCommandBuffer;
+
 @interface HakiosMetalCommandQueue : _MTLCommandQueue
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device descriptor:(id)descriptor;
+- (HakiosMetalCommandBuffer *)hakiosReplaceLastCommitted:(HakiosMetalCommandBuffer *)buffer;
+- (void)hakiosClearLastCommittedIf:(HakiosMetalCommandBuffer *)buffer;
+- (void)hakiosEnqueue:(HakiosMetalCommandBuffer *)buffer;
+- (void)hakiosCancelEnqueued:(HakiosMetalCommandBuffer *)buffer;
+- (void)hakiosCommitBuffer:(HakiosMetalCommandBuffer *)buffer;
 @end
 
 @interface HakiosMetalCommandBuffer : _MTLCommandBuffer
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)recordWork:(HakiosMetalWork *)work;
 - (id)device;
+- (BOOL)hakiosCommitReadyLocked;
+- (void)hakiosMarkCommitReadyLocked;
+- (void)hakiosSubmitWork;
 @end
 
 @interface HakiosMetalComputeEncoder : _MTLCommandEncoder
@@ -1532,13 +1556,22 @@ rw_bisect_within(void)
 	void (^_deallocator)(void *, NSUInteger);
 	void *_noCopyBytes;
 	NSUInteger _noCopyLength;
+	/* owning heap when suballocated from HakiosMetalHeap */
+	HakiosMetalHeap *_heap;
+	NSUInteger _heapOffset;
+	NSUInteger _heapCharged;
+	BOOL _aliasable;
 }
 - (void)copyFromSurface:(IOSurfaceRef)surface;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
+- (BOOL)hakiosHasCopiedSurface;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator
 		       bytes:(void *)bytes
 		      length:(NSUInteger)length;
+- (void)hakiosAttachHeap:(HakiosMetalHeap *)heap
+		  offset:(NSUInteger)offset
+	     chargedSize:(NSUInteger)charged;
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
@@ -1604,19 +1637,41 @@ rw_bisect_within(void)
 	BOOL _isHost;             /* YES when backed directly by caller's pages (zero-copy kHakiosHost/UserMemory) */
 	BOOL _isHostReadOnly;     /* YES when kernel wired the pages read-only (never dc civac from EL0!) */
 	unsigned _hostFlushEpoch; /* command buffer epoch of last post-GPU dcache invalidation */
+	HakiosMetalHeap *_heap;   /* owning heap when suballocated from HakiosMetalHeap */
+	NSUInteger _heapOffset;
+	NSUInteger _heapCharged;
+	BOOL _aliasable;
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
 - (void)followCallerBytes:(void *)bytes;
 - (void)noteGPUWriteAtOffset:(NSUInteger)offset length:(NSUInteger)length;
+- (BOOL)hakiosHasCallerBytes;
 - (BOOL)hakiosIsHostBuffer;
-- (void)hakiosFlushHostCache;
+- (void)hakiosFlushHostCacheForEpoch:(unsigned)epoch;
 - (void)hakiosFlushHostCacheOffset:(NSUInteger)offset length:(NSUInteger)length;
+- (void)hakiosAttachHeap:(HakiosMetalHeap *)heap
+		  offset:(NSUInteger)offset
+	     chargedSize:(NSUInteger)charged;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 		     hostBytes:(void *)bytes
 			length:(NSUInteger)length;
+@end
+
+@interface HakiosMetalHeap : _MTLHeap {
+	HakiosMetalDevice *_owner;
+	MTLHeapDescriptor *_descriptor;
+	NSUInteger _size;
+	NSUInteger _used;
+	os_unfair_lock _lock;
+}
+- (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device
+			  descriptor:(MTLHeapDescriptor *)descriptor;
+- (BOOL)hakiosReserveBytes:(NSUInteger)bytes;
+- (void)hakiosReleaseBytes:(NSUInteger)bytes;
+- (void)hakiosReleaseCharged:(NSUInteger *)charged;
 @end
 
 @interface HakiosMetalDeallocNote : NSObject {
@@ -1697,6 +1752,123 @@ rw_tight_level(NSUInteger width, NSUInteger height, NSUInteger levels,
 	*offset = at;
 	*rowBytes = 0;
 	*rows = 0;
+}
+
+/* Page-aligned byte footprint of a texture, shared between -heapTextureSizeAndAlignWithDescriptor:
+ * and -[HakiosMetalTexture allocatedSize] so RenderBox and MetalPerformanceShaders see consistent
+ * heap accounting. */
+static NSUInteger
+rw_texture_allocated_size(unsigned pixel_format, unsigned type, NSUInteger width,
+			  NSUInteger height, NSUInteger depth, NSUInteger array_length,
+			  NSUInteger mip_levels, NSUInteger sample_count)
+{
+	unsigned bw = 1, bh = 1, bpb = 4;
+
+	if (width == 0) {
+		return 0;
+	}
+	if (width > UINT32_MAX || height > UINT32_MAX || depth > UINT32_MAX ||
+	    array_length > UINT32_MAX || sample_count > UINT32_MAX || mip_levels > 32) {
+		return 0;
+	}
+	if (!rw_format_block(pixel_format, &bw, &bh, &bpb)) {
+		switch (pixel_format) {
+		case 240: case 241: bpb = 2; break;
+		case 255: case 262: case 554: case 555: bpb = 4; break;
+		case 261: case 552: case 553: bpb = 8; break;
+		default: bpb = 4; break;
+		}
+	}
+	NSUInteger h0 = height ? height : 1;
+	NSUInteger d0 = (type == MTLTextureType3D && depth) ? depth : 1;
+	NSUInteger levels = mip_levels ? mip_levels : 1;
+	NSUInteger samples = sample_count ? sample_count : 1;
+	NSUInteger slices = 1;
+
+	switch (type) {
+	case MTLTextureType1DArray:
+	case MTLTextureType2DArray:
+	case MTLTextureType2DMultisampleArray:
+		slices = array_length ? array_length : 1;
+		break;
+	case MTLTextureTypeCube:
+		slices = 6;
+		break;
+	case MTLTextureTypeCubeArray:
+		if (__builtin_mul_overflow(array_length ? array_length : 1, (NSUInteger)6, &slices)) {
+			return 0;
+		}
+		break;
+	default:
+		break;
+	}
+
+	NSUInteger perSlice = 0;
+	for (NSUInteger l = 0; l < levels; l++) {
+		NSUInteger w = MAX(width >> l, (NSUInteger)1);
+		NSUInteger h = MAX(h0 >> l, (NSUInteger)1);
+		NSUInteger d = (type == MTLTextureType3D) ? MAX(d0 >> l, (NSUInteger)1) : 1;
+		NSUInteger tmpW = 0, tmpH = 0, row = 0, plane = 0, levelBytes = 0;
+
+		if (__builtin_add_overflow(w, (NSUInteger)(bw - 1), &tmpW) ||
+		    __builtin_add_overflow(h, (NSUInteger)(bh - 1), &tmpH) ||
+		    __builtin_mul_overflow(tmpW / bw, (NSUInteger)bpb, &row) ||
+		    __builtin_mul_overflow(row, tmpH / bh, &plane) ||
+		    __builtin_mul_overflow(plane, d, &levelBytes) ||
+		    __builtin_mul_overflow(levelBytes, samples, &levelBytes) ||
+		    __builtin_add_overflow(perSlice, levelBytes, &perSlice)) {
+			return 0;
+		}
+	}
+	NSUInteger total = 0, aligned = 0;
+	if (__builtin_mul_overflow(perSlice, slices, &total) || total == 0 ||
+	    __builtin_add_overflow(total, (NSUInteger)4095u, &aligned)) {
+		return 0;
+	}
+	return aligned & ~(NSUInteger)4095u;
+}
+
+/* Overflow-safe byte span of a 2D texture laid over a buffer, including the final row's
+ * pixel width so reads and writebacks can never reach past the buffer's length. */
+static BOOL
+rw_buffer_texture_span(unsigned pixel_format, NSUInteger width, NSUInteger height,
+		       NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bufLen,
+		       size_t *spanOut)
+{
+	unsigned bw = 1, bh = 1, bpb = 4;
+
+	if (width == 0 || height == 0 || bytesPerRow == 0 || offset >= bufLen) {
+		return NO;
+	}
+	if (!rw_format_block(pixel_format, &bw, &bh, &bpb)) {
+		switch (pixel_format) {
+		case 240: case 241: bpb = 2; break;
+		case 255: case 262: case 554: case 555: bpb = 4; break;
+		case 261: case 552: case 553: bpb = 8; break;
+		default: bpb = 4; break;
+		}
+	}
+	NSUInteger tmpW = 0, tmpH = 0, rowBytes = 0, strideSpan = 0, span = 0, end = 0;
+
+	if (__builtin_add_overflow(width, (NSUInteger)(bw - 1), &tmpW) ||
+	    __builtin_add_overflow(height, (NSUInteger)(bh - 1), &tmpH) ||
+	    __builtin_mul_overflow(tmpW / bw, (NSUInteger)bpb, &rowBytes)) {
+		return NO;
+	}
+	NSUInteger blockRows = tmpH / bh;
+	if (blockRows == 0 || bytesPerRow < rowBytes) {
+		return NO;
+	}
+	if (__builtin_mul_overflow(blockRows - 1, bytesPerRow, &strideSpan) ||
+	    __builtin_add_overflow(strideSpan, rowBytes, &span) ||
+	    __builtin_add_overflow(offset, span, &end) ||
+	    end > bufLen) {
+		return NO;
+	}
+	if (spanOut != NULL) {
+		*spanOut = (size_t)span;
+	}
+	return YES;
 }
 
 /* Linear tight-packed texture layout for ImageIO's ASTCTwiddler and CoreAnimation.
@@ -2743,20 +2915,40 @@ static NSData *rw_function_air(id function);
 {
 	char why[256] = { 0 };
 
-	if (_mesa == NULL) {
-		rw_print("a texture needs the compiler library\n");
+	if (_mesa == NULL || descriptor == nil) {
+		if (_mesa == NULL) {
+			rw_print("a texture needs the compiler library\n");
+		}
+		return nil;
+	}
+	NSUInteger pf = [descriptor pixelFormat];
+	NSUInteger tt = [descriptor textureType];
+	NSUInteger w = [descriptor width];
+	NSUInteger h = [descriptor height];
+	NSUInteger d = [descriptor depth];
+	NSUInteger al = [descriptor arrayLength];
+	NSUInteger ml = [descriptor mipmapLevelCount];
+	NSUInteger sc = [descriptor sampleCount];
+	NSUInteger us = [descriptor usage];
+	if (pf > UINT32_MAX || tt > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX ||
+	    d > UINT32_MAX || al > UINT32_MAX || ml > 32 || sc > UINT32_MAX ||
+	    us > UINT32_MAX || rw_texture_allocated_size((unsigned)pf, (unsigned)tt,
+							 w, h, d, al, ml, sc) == 0) {
+		rw_print("texture descriptor dimensions out of range (%lux%lux%lu mips %lu array %lu)\n",
+		         (unsigned long)w, (unsigned long)h, (unsigned long)d,
+		         (unsigned long)ml, (unsigned long)al);
 		return nil;
 	}
 	struct rwa_texture_shape shape = {
-		.pixel_format = (unsigned)[descriptor pixelFormat],
-		.type = (unsigned)[descriptor textureType],
-		.width = (unsigned)[descriptor width],
-		.height = (unsigned)[descriptor height],
-		.depth = (unsigned)[descriptor depth],
-		.array_length = (unsigned)[descriptor arrayLength],
-		.mip_levels = (unsigned)[descriptor mipmapLevelCount],
-		.sample_count = (unsigned)[descriptor sampleCount],
-		.usage = (unsigned)[descriptor usage],
+		.pixel_format = (unsigned)pf,
+		.type = (unsigned)tt,
+		.width = (unsigned)w,
+		.height = (unsigned)h,
+		.depth = (unsigned)d,
+		.array_length = (unsigned)al,
+		.mip_levels = (unsigned)ml,
+		.sample_count = (unsigned)sc,
+		.usage = (unsigned)us,
 	};
 	struct rwa_texture *texture = MESA(texture_create, _mesa, &shape, why, sizeof(why));
 
@@ -3353,18 +3545,52 @@ static NSData *rw_function_air(id function);
 	return 16;   /* a placeholder: the real figure is per format and belongs to Mesa */
 }
 
-/* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
- * contract allows nil and a zero size-and-align, so these decline rather than lie. */
-- (id)newHeapWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+/* Heaps: budget-tracked allocations backed by the device's own resources (RenderBox allocates
+ * intermediate widget/SwiftUI render targets through RB::ResourceHeap -> newHeapWithDescriptor:
+ * and reuses heaps via usedSize / makeAliasable). Each resource stays an independent GPU object
+ * with accurate byte accounting and reclamation on -makeAliasable or -dealloc. */
+- (id)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
+{
+	if (descriptor == nil || [descriptor size] == 0 ||
+	    [descriptor size] > [self maxBufferLength] ||
+	    [descriptor type] != MTLHeapTypeAutomatic) {
+		return nil;
+	}
+	MTLStorageMode sm = [descriptor storageMode];
+	if (sm != MTLStorageModeShared && sm != MTLStorageModePrivate) {
+		return nil;
+	}
+	if ((NSUInteger)[descriptor hazardTrackingMode] > MTLHazardTrackingModeTracked) {
+		return nil;
+	}
+	return [[HakiosMetalHeap alloc] initWithHakiosDevice:self descriptor:descriptor];
+}
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	(void)length; (void)options;
-	return (MTLSizeAndAlign){ 0, 0 };
+	(void)options;
+	if (length == 0 || length > [self maxBufferLength]) {
+		return (MTLSizeAndAlign){ 0, 0 };
+	}
+	NSUInteger aligned = 0;
+	if (__builtin_add_overflow(length, (NSUInteger)255u, &aligned)) {
+		return (MTLSizeAndAlign){ 0, 0 };
+	}
+	return (MTLSizeAndAlign){ aligned & ~(NSUInteger)255u, 256 };
 }
-- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	(void)descriptor;
-	return (MTLSizeAndAlign){ 0, 0 };
+	if (descriptor == nil) {
+		return (MTLSizeAndAlign){ 0, 0 };
+	}
+	NSUInteger bytes = rw_texture_allocated_size((unsigned)[descriptor pixelFormat],
+						     (unsigned)[descriptor textureType],
+						     [descriptor width],
+						     [descriptor height],
+						     [descriptor depth],
+						     [descriptor arrayLength],
+						     [descriptor mipmapLevelCount],
+						     [descriptor sampleCount]);
+	return (MTLSizeAndAlign){ bytes, bytes ? 4096 : 0 };
 }
 
 /* Everything else the two protocols require and this driver has not built. Each returns the
@@ -3870,13 +4096,18 @@ static const struct { uint32_t chip; const char *name; } known_chips[] = {
 	return _isHost;
 }
 
-- (void)hakiosFlushHostCache
+- (BOOL)hakiosHasCallerBytes
+{
+	return _callerBytes != NULL;
+}
+
+- (void)hakiosFlushHostCacheForEpoch:(unsigned)epoch
 {
 	if (!_isHost || _isHostReadOnly || _contents == NULL || _length == 0 ||
-	    _hostFlushEpoch == rw_commit_epoch) {
+	    _hostFlushEpoch == epoch) {
 		return;
 	}
-	_hostFlushEpoch = rw_commit_epoch;
+	_hostFlushEpoch = epoch;
 	sys_dcache_flush(_contents, _length);
 }
 
@@ -3888,12 +4119,6 @@ static const struct { uint32_t chip; const char *name; } known_chips[] = {
 	size_t n = MIN(length, _length - offset);
 	if (n == 0) {
 		return;
-	}
-	if (offset == 0 && n == _length) {
-		if (_hostFlushEpoch == rw_commit_epoch) {
-			return;
-		}
-		_hostFlushEpoch = rw_commit_epoch;
 	}
 	sys_dcache_flush((uint8_t *)_contents + offset, n);
 }
@@ -3969,8 +4194,27 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	return _mesa;
 }
 
+- (void)hakiosAttachHeap:(HakiosMetalHeap *)heap
+		  offset:(NSUInteger)offset
+	     chargedSize:(NSUInteger)charged
+{
+	if (_heap != nil) {
+		[_heap hakiosReleaseCharged:&_heapCharged];
+		[_heap release];
+	}
+	_heap = [heap retain];
+	_heapOffset = offset;
+	_heapCharged = charged;
+	_aliasable = NO;
+}
+
 - (void)dealloc
 {
+	if (_heap != nil) {
+		[_heap hakiosReleaseCharged:&_heapCharged];
+		[_heap release];
+		_heap = nil;
+	}
 	if (_mesa != NULL) {
 		MESA_VOID(buffer_destroy, _mesa);
 		[super dealloc];
@@ -4002,10 +4246,10 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 
 /* What was asked for does not change what was given: every allocation here is one kind of
  * memory, and the honest answer is the kind it is. */
-- (NSUInteger)storageMode        { return 0; }   /* MTLStorageModeShared */
+- (NSUInteger)storageMode        { return _heap != nil ? [_heap storageMode] : 0; }   /* MTLStorageModeShared unless heap-owned */
 - (NSUInteger)cpuCacheMode       { return _isHost ? 0 : 1; } /* DefaultCache : WriteCombined */
-- (NSUInteger)resourceOptions    { return 0; }
-- (NSUInteger)hazardTrackingMode { return 0; }   /* MTLHazardTrackingModeDefault */
+- (NSUInteger)resourceOptions    { return _heap != nil ? [_heap resourceOptions] : 0; }
+- (NSUInteger)hazardTrackingMode { return _heap != nil ? [_heap hazardTrackingMode] : 0; }   /* MTLHazardTrackingModeDefault */
 
 /* MTLPurgeableStateNonVolatile (2), whatever was asked for, and that is the answer and not
  * a refusal: this memory is never volatile -- the kernel holds it from kMsmGemNew to
@@ -4014,10 +4258,16 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
  * a path that then believes the resource was purged: see -addPurgedResource: on the command
  * buffer.) */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                      { return nil; }
-- (NSUInteger)heapOffset        { return 0; }
-- (BOOL)isAliasable             { return NO; }
-- (void)makeAliasable           { }
+- (id)heap                      { return _heap; }
+- (NSUInteger)heapOffset        { return _heapOffset; }
+- (BOOL)isAliasable             { return _aliasable; }
+- (void)makeAliasable
+{
+	if (_heap != nil) {
+		_aliasable = YES;
+		[_heap hakiosReleaseCharged:&_heapCharged];
+	}
+}
 
 /*
  * What <MTLResourceSPI> and <MTLBuffer> require and nothing in this chain answered: ten
@@ -4076,10 +4326,12 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	 * GPU draws into it written back (-[HakiosMetalTexture copyFromBuffer:...], the way a surface the
 	 * GPU cannot take is served). backboardd asks for one at its first frames under QEMU, and had nil.
 	 */
+	NSUInteger width = [descriptor width];
 	NSUInteger height = [descriptor height] ? [descriptor height] : 1;
 
-	if (_contents == NULL || bytesPerRow == 0 || [descriptor textureType] != MTLTextureType2D ||
-	    offset + bytesPerRow * (height - 1) > _length) {
+	if (_contents == NULL || [descriptor textureType] != MTLTextureType2D ||
+	    !rw_buffer_texture_span((unsigned)[descriptor pixelFormat], width, height,
+				    offset, bytesPerRow, _length, NULL)) {
 		RW_ONCE("hakiosmetal: a texture over a buffer was asked for that this driver cannot copy "
 			"(a 2D one, inside the buffer, with its rows given, is what it can)\n");
 		return nil;
@@ -4156,8 +4408,27 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	_noCopyLength = length;
 }
 
+- (void)hakiosAttachHeap:(HakiosMetalHeap *)heap
+		  offset:(NSUInteger)offset
+	     chargedSize:(NSUInteger)charged
+{
+	if (_heap != nil) {
+		[_heap hakiosReleaseCharged:&_heapCharged];
+		[_heap release];
+	}
+	_heap = [heap retain];
+	_heapOffset = offset;
+	_heapCharged = charged;
+	_aliasable = NO;
+}
+
 - (void)dealloc
 {
+	if (_heap != nil) {
+		[_heap hakiosReleaseCharged:&_heapCharged];
+		[_heap release];
+		_heap = nil;
+	}
 	if (_texture != NULL) {
 		MESA_VOID(texture_destroy, _texture);
 	}
@@ -4323,12 +4594,14 @@ rw_surface_is_bgra8_for_fmt94(IOSurfaceRef surface, unsigned pixel_format)
 	if (_copiedFromBuffer != nil) {
 		uint8_t *base = [_copiedFromBuffer contents];
 		size_t rows = _shape.height ? _shape.height : 1;
+		size_t bufLen = [_copiedFromBuffer length];
+		size_t sliceLen = 0;
 
-		if (base != NULL) {
+		if (base != NULL &&
+		    rw_buffer_texture_span(_shape.pixel_format, _shape.width, rows,
+					   _bufferOffset, _bufferRow, bufLen, &sliceLen)) {
 			[self getBytes:base + _bufferOffset bytesPerRow:_bufferRow
 			    fromRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0];
-			size_t bufLen = [_copiedFromBuffer length];
-			size_t sliceLen = (_bufferOffset < bufLen) ? MIN(_bufferRow * rows, bufLen - _bufferOffset) : 0;
 			BOOL isHost = [_copiedFromBuffer respondsToSelector:@selector(hakiosIsHostBuffer)] &&
 				      [(HakiosMetalBuffer *)_copiedFromBuffer hakiosIsHostBuffer];
 			if (!isHost && [_copiedFromBuffer respondsToSelector:@selector(noteGPUWriteAtOffset:length:)]) {
@@ -4463,7 +4736,11 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	}
 	size_t rows = _shape.height ? _shape.height : 1;
 	size_t bufLen = [buffer length];
-	size_t sliceLen = (offset < bufLen) ? MIN(row * rows, bufLen - offset) : 0;
+	size_t sliceLen = 0;
+	if (!rw_buffer_texture_span(_shape.pixel_format, _shape.width, rows,
+				    offset, row, bufLen, &sliceLen)) {
+		return;
+	}
 	uint64_t h = rw_bytes_hash_all(base + offset, sliceLen);
 	_copiedEpoch = rw_commit_epoch;
 	if (_copiedAt != 0 && h == _copiedHash) {
@@ -4506,6 +4783,11 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	return _texture;
 }
 
+- (BOOL)hakiosHasCopiedSurface
+{
+	return _copiedFrom != NULL;
+}
+
 - (id)device                       { return _owner; }
 - (NSUInteger)width                { return _shape.width; }
 - (NSUInteger)height               { return _shape.height; }
@@ -4536,20 +4818,39 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
  * storage mode this reports and the calls that work on it say the same thing. */
 - (NSUInteger)storageMode
 {
+	if (_heap != nil) {
+		return [_heap storageMode];
+	}
 	return _shape.sample_count > 1 ? 2 : 0;   /* MTLStorageModePrivate : Shared */
 }
-- (NSUInteger)cpuCacheMode         { return 1; }
-- (NSUInteger)resourceOptions      { return 0; }
-- (NSUInteger)hazardTrackingMode   { return 0; }
-- (NSUInteger)allocatedSize        { return 0; }   /* not accounted for yet, and says so */
+- (NSUInteger)cpuCacheMode         { return _heap != nil ? [_heap cpuCacheMode] : 1; }
+- (NSUInteger)resourceOptions      { return _heap != nil ? [_heap resourceOptions] : 0; }
+- (NSUInteger)hazardTrackingMode   { return _heap != nil ? [_heap hazardTrackingMode] : 0; }
+- (NSUInteger)allocatedSize
+{
+	return rw_texture_allocated_size(_shape.pixel_format, _shape.type,
+					 _shape.width, _shape.height, _shape.depth,
+					 _shape.array_length, _shape.mip_levels,
+					 _shape.sample_count);
+}
 /* MTLPurgeableStateNonVolatile, for the reason written over the buffer's own: a texture of
  * the compiler library's is held until it is destroyed, so there is no volatile state to
  * report and zero was not a state at all. */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                         { return nil; }
-- (NSUInteger)heapOffset           { return 0; }
-- (BOOL)isAliasable                { return NO; }
-- (void)makeAliasable              { }
+- (id)heap                         { return _parent != nil ? [_parent heap] : _heap; }
+- (NSUInteger)heapOffset           { return _parent != nil ? [_parent heapOffset] : _heapOffset; }
+- (BOOL)isAliasable                { return _parent != nil ? [_parent isAliasable] : _aliasable; }
+- (void)makeAliasable
+{
+	if (_parent != nil) {
+		[_parent makeAliasable];
+		return;
+	}
+	if (_heap != nil) {
+		_aliasable = YES;
+		[_heap hakiosReleaseCharged:&_heapCharged];
+	}
+}
 
 - (void)replaceRegion:(MTLRegion)region
 	  mipmapLevel:(NSUInteger)level
@@ -4780,6 +5081,197 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
 }
 - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+
+@end
+
+@implementation HakiosMetalHeap
+
++ (void)load
+{
+	const char *names[] = { "MTLHeap", "MTLHeapSPI" };
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Protocol *p = objc_getProtocol(names[i]);
+
+		if (p == NULL) {
+			continue;
+		}
+		if (!class_conformsToProtocol(self, p) && !class_addProtocol(self, p)) {
+			rw_print("class_addProtocol(%s) refused\n", names[i]);
+		}
+	}
+}
+
+- (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device
+			  descriptor:(MTLHeapDescriptor *)descriptor
+{
+	self = [super initWithType:[descriptor type] options:[descriptor resourceOptions]];
+	if (self == nil) {
+		return nil;
+	}
+	_owner = [device retain];
+	_descriptor = [descriptor copy];
+	_size = [descriptor size];
+	_used = 0;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	return self;
+}
+
+- (void)dealloc
+{
+	[_owner release];
+	[_descriptor release];
+	[super dealloc];
+}
+
+- (id)device                          { return _owner; }
+- (MTLStorageMode)storageMode         { return [_descriptor storageMode]; }
+- (MTLCPUCacheMode)cpuCacheMode       { return [_descriptor cpuCacheMode]; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return [_descriptor hazardTrackingMode]; }
+- (MTLResourceOptions)resourceOptions { return [_descriptor resourceOptions]; }
+- (MTLResourceOptions)unfilteredResourceOptions { return [_descriptor resourceOptions]; }
+- (MTLHeapType)type                   { return [_descriptor type]; }
+- (NSUInteger)protectionOptions       { return 0; }
+- (NSUInteger)size                    { return _size; }
+- (NSUInteger)currentAllocatedSize    { return _size; }
+- (NSUInteger)allocatedSize           { return _size; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+	(void)state;
+	return MTLPurgeableStateNonVolatile;
+}
+
+- (NSUInteger)usedSize
+{
+	os_unfair_lock_lock(&_lock);
+	NSUInteger used = _used;
+	os_unfair_lock_unlock(&_lock);
+	return used;
+}
+
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+	os_unfair_lock_lock(&_lock);
+	NSUInteger avail = _size > _used ? _size - _used : 0;
+	os_unfair_lock_unlock(&_lock);
+	if (alignment > 1) {
+		avail -= avail % alignment;
+	}
+	return avail;
+}
+
+- (BOOL)hakiosReserveBytes:(NSUInteger)bytes
+{
+	os_unfair_lock_lock(&_lock);
+	if (bytes > _size || _used > _size - bytes) {
+		os_unfair_lock_unlock(&_lock);
+		return NO;
+	}
+	_used += bytes;
+	os_unfair_lock_unlock(&_lock);
+	return YES;
+}
+
+- (void)hakiosReleaseBytes:(NSUInteger)bytes
+{
+	os_unfair_lock_lock(&_lock);
+	_used = bytes >= _used ? 0 : _used - bytes;
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)hakiosReleaseCharged:(NSUInteger *)charged
+{
+	os_unfair_lock_lock(&_lock);
+	NSUInteger bytes = *charged;
+	*charged = 0;
+	_used = bytes >= _used ? 0 : _used - bytes;
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	NSUInteger sm = (options >> 4) & 0xfu;
+	NSUInteger ht = (options >> 8) & 0x3u;
+	if ((sm != MTLStorageModeShared && sm != MTLStorageModePrivate) ||
+	    ht > MTLHazardTrackingModeTracked) {
+		return nil;
+	}
+	NSUInteger need = [_owner heapBufferSizeAndAlignWithLength:length options:options].size;
+	if (need == 0 || ![self hakiosReserveBytes:need]) {
+		return nil;
+	}
+	id buf = [_owner newBufferWithLength:length options:options];
+	if (buf == nil || ![buf isKindOfClass:[HakiosMetalBuffer class]]) {
+		[self hakiosReleaseBytes:need];
+		[buf release];
+		return nil;
+	}
+	[(HakiosMetalBuffer *)buf hakiosAttachHeap:self offset:0 chargedSize:need];
+	return buf;
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	if (descriptor == nil) {
+		return nil;
+	}
+	MTLStorageMode sm = [descriptor storageMode];
+	if ((sm != MTLStorageModeShared && sm != MTLStorageModePrivate) ||
+	    (NSUInteger)[descriptor hazardTrackingMode] > MTLHazardTrackingModeTracked) {
+		return nil;
+	}
+	NSUInteger need = [_owner heapTextureSizeAndAlignWithDescriptor:descriptor].size;
+	if (need == 0 || ![self hakiosReserveBytes:need]) {
+		return nil;
+	}
+	id tex = [_owner newTextureWithDescriptor:descriptor];
+	if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]]) {
+		[self hakiosReleaseBytes:need];
+		[tex release];
+		return nil;
+	}
+	[(HakiosMetalTexture *)tex hakiosAttachHeap:self offset:0 chargedSize:need];
+	return tex;
+}
+
+- (id)newBufferWithLength:(NSUInteger)length
+		  options:(MTLResourceOptions)options
+		   offset:(NSUInteger)offset
+{
+	(void)length; (void)options; (void)offset;
+	return nil; /* placement aliasing is not supported; only MTLHeapTypeAutomatic heaps are created */
+}
+
+- (id)newBufferWithLength:(NSUInteger)length
+		  options:(MTLResourceOptions)options
+		 atOffset:(NSUInteger)offset
+{
+	return [self newBufferWithLength:length options:options offset:offset];
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+{
+	(void)descriptor; (void)offset;
+	return nil; /* placement aliasing is not supported; only MTLHeapTypeAutomatic heaps are created */
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor atOffset:(NSUInteger)offset
+{
+	return [self newTextureWithDescriptor:descriptor offset:offset];
+}
+
+- (id)newAccelerationStructureWithSize:(NSUInteger)size { (void)size; return nil; }
+- (id)newAccelerationStructureWithDescriptor:(id)d { (void)d; return nil; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset
+{
+	(void)size; (void)offset;
+	return nil;
+}
+- (id)newAccelerationStructureWithDescriptor:(id)d offset:(NSUInteger)offset
+{
+	(void)d; (void)offset;
+	return nil;
+}
 
 @end
 
@@ -5301,12 +5793,11 @@ static dispatch_semaphore_t
 hakios_queue_semaphore(id queue)
 {
 	static Ivar ivar;
-	static BOOL looked;
+	static dispatch_once_t once;
 
-	if (!looked) {
+	dispatch_once(&once, ^{
 		Class base = objc_getClass("_MTLCommandQueue");
 
-		looked = YES;
 		ivar = base != Nil ? class_getInstanceVariable(base, "_commandBufferSemaphore")
 				   : NULL;
 		if (ivar == NULL) {
@@ -5315,7 +5806,7 @@ hakios_queue_semaphore(id queue)
 			         "command buffer takes cannot be given back and this queue "
 			         "will block on its maxCommandBufferCount'th buffer\n");
 		}
-	}
+	});
 	return ivar != NULL ? (dispatch_semaphore_t)object_getIvar(queue, ivar) : nil;
 }
 
@@ -5328,19 +5819,18 @@ static Ivar
 hakios_completion_ivar(void)
 {
 	static Ivar ivar;
-	static BOOL looked;
+	static dispatch_once_t once;
 
-	if (!looked) {
+	dispatch_once(&once, ^{
 		Class base = objc_getClass("_MTLCommandQueue");
 
-		looked = YES;
 		ivar = base != Nil ? class_getInstanceVariable(base, "_completionQueue") : NULL;
 		if (ivar == NULL) {
 			rw_print("_MTLCommandQueue has no _completionQueue in this "
 			         "Metal, so -setCompletionQueue: keeps the queue in this driver's "
 			         "own field instead of the one Apple's getter reads\n");
 		}
-	}
+	});
 	return ivar;
 }
 
@@ -5350,15 +5840,14 @@ static void
 hakios_clear_semaphore_debt(id commandBuffer)
 {
 	static Ivar ivar;
-	static BOOL looked;
+	static dispatch_once_t once;
 
-	if (!looked) {
+	dispatch_once(&once, ^{
 		Class base = objc_getClass("_MTLCommandBuffer");
 
-		looked = YES;
 		ivar = base != Nil ?
 		    class_getInstanceVariable(base, "_needsCommandBufferSemaphoreSignal") : NULL;
-	}
+	});
 	if (ivar != NULL) {
 		*(unsigned char *)((char *)commandBuffer + ivar_getOffset(ivar)) = 0;
 	}
@@ -5366,8 +5855,12 @@ hakios_clear_semaphore_debt(id commandBuffer)
 
 @implementation HakiosMetalCommandQueue {
 	HakiosMetalDevice *_owner;
+	os_unfair_lock _lock;
 	NSUInteger _outstanding;        /* buffers of this queue that still hold a slot */
 	NSUInteger _made, _returned;
+	HakiosMetalCommandBuffer *_lastCommitted; /* latest committed buffer for in-order completion */
+	NSMutableArray *_fifoOrder;     /* NSValue pointers in strict enqueue/commit FIFO order */
+	BOOL _draining;                 /* YES while one thread is draining ready buffers from _fifoOrder */
 	/* What <MTLCommandQueueSPI> keeps about a queue and this driver cannot act on: the
 	 * two priorities are remembered so that a caller reading back what it set is not
 	 * lied to, and -setCompletionQueue: explains the third below. */
@@ -5385,13 +5878,15 @@ hakios_clear_semaphore_debt(id commandBuffer)
 		return nil;
 	}
 	_owner = device;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	_fifoOrder = [[NSMutableArray alloc] init];
 	/* Said at birth and once: this number is how many command buffers may exist at a
 	 * time before -commandBuffer blocks, and until this driver returned the slot it was
 	 * also how many this process could ever make. */
 	rw_print("this queue takes %lu command buffers at a time "
 	         "(maxCommandBufferCount), and each one waits on the queue's semaphore in "
-	         "-[_MTLCommandBuffer initWithQueue:...]; this driver gives the slot back at "
-	         "-commit%s\n", (unsigned long)[self maxCommandBufferCount],
+	         "-[_MTLCommandBuffer initWithQueue:...]; this driver gives the slot back on "
+	         "completion%s\n", (unsigned long)[self maxCommandBufferCount],
 	         hakios_queue_semaphore(self) != nil ? "" :
 	         ", EXCEPT that the semaphore was not found and it cannot");
 	return self;
@@ -5401,21 +5896,134 @@ hakios_clear_semaphore_debt(id commandBuffer)
 
 /* What the queue itself thinks, for a test that wants the number rather than the
  * inference: how many command buffers of this queue still hold one of those slots. */
-- (NSUInteger)hakiosOutstandingCommandBuffers { return _outstanding; }
-- (NSUInteger)hakiosCommandBuffersMade        { return _made; }
+- (NSUInteger)hakiosOutstandingCommandBuffers
+{
+	os_unfair_lock_lock(&_lock);
+	NSUInteger n = _outstanding;
+	os_unfair_lock_unlock(&_lock);
+	return n;
+}
+
+- (NSUInteger)hakiosCommandBuffersMade
+{
+	os_unfair_lock_lock(&_lock);
+	NSUInteger n = _made;
+	os_unfair_lock_unlock(&_lock);
+	return n;
+}
 
 - (void)hakiosTookSlot
 {
+	os_unfair_lock_lock(&_lock);
 	_outstanding++;
 	_made++;
+	os_unfair_lock_unlock(&_lock);
 }
 
 - (void)hakiosReturnedSlot
 {
+	os_unfair_lock_lock(&_lock);
 	if (_outstanding > 0) {
 		_outstanding--;
 	}
 	_returned++;
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (HakiosMetalCommandBuffer *)hakiosReplaceLastCommitted:(HakiosMetalCommandBuffer *)buffer
+{
+	os_unfair_lock_lock(&_lock);
+	HakiosMetalCommandBuffer *prev = _lastCommitted;
+	_lastCommitted = [buffer retain];
+	os_unfair_lock_unlock(&_lock);
+	return prev; /* caller owns the returned retain */
+}
+
+- (void)hakiosClearLastCommittedIf:(HakiosMetalCommandBuffer *)buffer
+{
+	HakiosMetalCommandBuffer *drop = nil;
+
+	os_unfair_lock_lock(&_lock);
+	if (_lastCommitted == buffer) {
+		drop = _lastCommitted;
+		_lastCommitted = nil;
+	}
+	os_unfair_lock_unlock(&_lock);
+	[drop release];
+}
+
+- (void)hakiosDrainCommitted
+{
+	for (;;) {
+		HakiosMetalCommandBuffer *next = nil;
+
+		os_unfair_lock_lock(&_lock);
+		if (_draining) {
+			os_unfair_lock_unlock(&_lock);
+			return;
+		}
+		if ([_fifoOrder count] > 0) {
+			HakiosMetalCommandBuffer *front =
+			    (HakiosMetalCommandBuffer *)[_fifoOrder[0] pointerValue];
+
+			if ([front hakiosCommitReadyLocked]) {
+				_draining = YES;
+				next = front; /* ownership transferred from hakiosCommitBuffer */
+				[_fifoOrder removeObjectAtIndex:0];
+			}
+		}
+		os_unfair_lock_unlock(&_lock);
+		if (next == nil) {
+			return;
+		}
+		[next hakiosSubmitWork];
+		[next release];
+		os_unfair_lock_lock(&_lock);
+		_draining = NO;
+		os_unfair_lock_unlock(&_lock);
+	}
+}
+
+- (void)hakiosEnqueue:(HakiosMetalCommandBuffer *)buffer
+{
+	NSValue *key = [NSValue valueWithPointer:buffer];
+
+	os_unfair_lock_lock(&_lock);
+	if (![_fifoOrder containsObject:key]) {
+		[_fifoOrder addObject:key];
+	}
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)hakiosCancelEnqueued:(HakiosMetalCommandBuffer *)buffer
+{
+	NSValue *key = [NSValue valueWithPointer:buffer];
+	BOOL removed = NO;
+
+	os_unfair_lock_lock(&_lock);
+	NSUInteger idx = [_fifoOrder indexOfObject:key];
+	if (idx != NSNotFound) {
+		[_fifoOrder removeObjectAtIndex:idx];
+		removed = YES;
+	}
+	os_unfair_lock_unlock(&_lock);
+	if (removed) {
+		[self hakiosDrainCommitted];
+	}
+}
+
+- (void)hakiosCommitBuffer:(HakiosMetalCommandBuffer *)buffer
+{
+	NSValue *key = [NSValue valueWithPointer:buffer];
+
+	[buffer retain]; /* released by hakiosDrainCommitted once submitted */
+	os_unfair_lock_lock(&_lock);
+	if (![_fifoOrder containsObject:key]) {
+		[_fifoOrder addObject:key];
+	}
+	[buffer hakiosMarkCommitReadyLocked];
+	os_unfair_lock_unlock(&_lock);
+	[self hakiosDrainCommitted];
 }
 
 - (id)commandBuffer
@@ -5556,6 +6164,8 @@ hakios_clear_semaphore_debt(id commandBuffer)
 	/* Only the copy this driver keeps itself: the one in Apple's ivar belongs to
 	 * -[_MTLCommandQueue dealloc], and releasing it twice would be worse than leaking
 	 * one dispatch queue in the Metal where that dealloc does not. */
+	[_lastCommitted release];
+	[_fifoOrder release];
 	[_completionQueue release];
 	[super dealloc];
 }
@@ -5601,6 +6211,35 @@ enum {
 	RW_CB_ERROR        = 5,
 };
 
+/* Serial queue for out-of-lock GPU fence waits so -commit never blocks callers or rw_pipe_lock. */
+static dispatch_queue_t
+rw_wait_queue(void)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+		    DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+		q = dispatch_queue_create("hakios.metal.fence-wait", attr);
+	});
+	return q;
+}
+
+static bool
+rw_sync_commits(void)
+{
+	static int sync = -1;
+
+	if (sync < 0) {
+		char args[1024] = "";
+		size_t sz = sizeof(args) - 1;
+		bool has_args = (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0);
+		sync = has_args && (strstr(args, "metal_sync=1") != NULL || strstr(args, "metal_async=0") != NULL);
+	}
+	return sync != 0;
+}
+
 @implementation HakiosMetalCommandBuffer {
 	HakiosMetalCommandQueue *_queue;
 	NSMutableArray *_work;
@@ -5610,6 +6249,15 @@ enum {
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_signals;       /* { event, value } pairs, set once the work is done */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
+	struct rwa_fence *_fence;       /* flushed GPU fence, waited on outside rw_pipe_lock */
+	HakiosMetalCommandBuffer *_prev;/* prior committed buffer on same queue for FIFO completion */
+	pthread_mutex_t _waitLock;      /* serializes state, submission publication, handlers, completion */
+	pthread_cond_t _waitCond;       /* broadcasts _submitted and _completedAll transitions */
+	BOOL _submitted;                /* YES once -commit has flushed and published _fence/_prev */
+	BOOL _waitClaimed;              /* YES once one thread owns waiting/signaling/handler delivery */
+	BOOL _completedAll;             /* YES once GPU done, post-work/signals/handlers finished */
+	BOOL _postWorkDone;
+	BOOL _commitReady;              /* protected by _queue->_lock: YES once -commit is called */
 }
 
 /*
@@ -5684,24 +6332,31 @@ enum {
 		(unsigned)RW_CB_COMPLETED, (unsigned)RW_CB_ERROR);
 	_status = RW_CB_ENQUEUED;   /* nothing is pending yet */
 	_owesSlot = YES;
+	pthread_mutex_init(&_waitLock, NULL);
+	pthread_cond_init(&_waitCond, NULL);
 	[queue hakiosTookSlot];
 	return self;
 }
 
 /*
- * Give the queue's slot back, exactly once. Called at the end of -commit, where this
- * driver's work is already done, and at -dealloc for a buffer that was never committed --
- * which is the case Apple's _needsCommandBufferSemaphoreSignal exists for and the one that
- * would otherwise lose a slot for the life of the process.
+ * Give the queue's slot back, exactly once. Called once GPU work has completed (before
+ * completion handlers run so a handler creating the next buffer cannot deadlock), and at
+ * -dealloc for a buffer that was never committed.
  */
 - (void)hakiosReturnSlot
 {
 	dispatch_semaphore_t semaphore;
+	BOOL hadSlot = NO;
 
-	if (!_owesSlot) {
+	pthread_mutex_lock(&_waitLock);
+	if (_owesSlot) {
+		_owesSlot = NO;
+		hadSlot = YES;
+	}
+	pthread_mutex_unlock(&_waitLock);
+	if (!hadSlot) {
 		return;
 	}
-	_owesSlot = NO;
 	hakios_clear_semaphore_debt(self);
 	[_queue hakiosReturnedSlot];
 	semaphore = hakios_queue_semaphore(_queue);
@@ -5712,7 +6367,15 @@ enum {
 
 - (void)dealloc
 {
+	[_queue hakiosCancelEnqueued:self];
 	[self hakiosReturnSlot];
+	if (_fence != NULL && mesa.fence_destroy != NULL) {
+		MESA_VOID(fence_destroy, [[_queue device] mesaDevice], _fence);
+		_fence = NULL;
+	}
+	[_prev release];
+	pthread_cond_destroy(&_waitCond);
+	pthread_mutex_destroy(&_waitLock);
 	[_work release];
 	[_error release];
 	[_scheduled release];
@@ -5724,8 +6387,20 @@ enum {
 
 - (id)device       { return [_queue device]; }
 - (id)commandQueue { return _queue; }
-- (NSUInteger)status { return _status; }
-- (NSError *)error { return _error; }
+- (NSUInteger)status
+{
+	pthread_mutex_lock(&_waitLock);
+	NSUInteger s = _status;
+	pthread_mutex_unlock(&_waitLock);
+	return s;
+}
+- (NSError *)error
+{
+	pthread_mutex_lock(&_waitLock);
+	NSError *e = _error;
+	pthread_mutex_unlock(&_waitLock);
+	return e;
+}
 - (BOOL)retainedReferences { return YES; }
 
 - (id)computeCommandEncoder
@@ -5779,10 +6454,12 @@ enum {
 	}
 	RW_ONCE("a command buffer signals an event (a %s): its value is set when the buffer is done\n",
 		class_getName(object_getClass(event)));
+	pthread_mutex_lock(&_waitLock);
 	if (_signals == nil) {
 		_signals = [[NSMutableArray alloc] init];
 	}
 	[_signals addObject:@[ event, @(value) ]];
+	pthread_mutex_unlock(&_waitLock);
 }
 
 /* waiting is ordering, and a single in-order ring is ordered already */
@@ -5800,7 +6477,18 @@ enum {
 	[_work addObject:work];
 }
 
-- (void)enqueue { }
+- (BOOL)hakiosCommitReadyLocked { return _commitReady; }
+- (void)hakiosMarkCommitReadyLocked { _commitReady = YES; }
+
+- (void)enqueue
+{
+	pthread_mutex_lock(&_waitLock);
+	BOOL canEnqueue = (_status < RW_CB_COMMITTED);
+	pthread_mutex_unlock(&_waitLock);
+	if (canEnqueue) {
+		[_queue hakiosEnqueue:self];
+	}
+}
 
 /* One blit (HakiosMetalBlitEncoder), at the commit, in its place among the draws and dispatches. */
 enum { RW_BLIT_TEXTURE = 1, RW_BLIT_BUFFER, RW_BLIT_FILL, RW_BLIT_TO_TEXTURE, RW_BLIT_TO_BUFFER, RW_BLIT_MIPMAPS };
@@ -5853,8 +6541,59 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	return NO;
 }
 
+/* Whether any recorded operation writes to a NoCopy buffer or copied IOSurface whose
+ * CPU mirror must be updated atomically before any subsequent command buffer sees it. */
+- (BOOL)hakiosHasCPUWriteback
+{
+	for (HakiosMetalWork *work in _work) {
+		if (work->blit != 0) {
+			if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]] &&
+			    [(HakiosMetalTexture *)work->blitTo hakiosHasCopiedSurface]) {
+				return YES;
+			}
+			if ([work->blitTo isKindOfClass:[HakiosMetalBuffer class]] &&
+			    [(HakiosMetalBuffer *)work->blitTo hakiosHasCallerBytes]) {
+				return YES;
+			}
+			continue;
+		}
+		if (work->pipeline != nil) {
+			for (unsigned i = 0; i < work->textureCount && i < RW_MAX_BUFFERS; i++) {
+				if ([work->textures[i] isKindOfClass:[HakiosMetalTexture class]] &&
+				    [(HakiosMetalTexture *)work->textures[i] hakiosHasCopiedSurface]) {
+					NSUInteger usage = [(HakiosMetalTexture *)work->textures[i] usage];
+					if (usage == 0 || (usage & (MTLTextureUsageShaderWrite | 0x10))) {
+						return YES;
+					}
+				}
+			}
+			continue;
+		}
+		for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+			if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]] &&
+			    [(HakiosMetalTexture *)work->color[i] hakiosHasCopiedSurface]) {
+				return YES;
+			}
+		}
+	}
+	return NO;
+}
+
 /* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
 - (void)commit
+{
+	pthread_mutex_lock(&_waitLock);
+	if (_status >= RW_CB_COMMITTED) {
+		pthread_mutex_unlock(&_waitLock);
+		return;
+	}
+	_status = RW_CB_COMMITTED;
+	pthread_mutex_unlock(&_waitLock);
+
+	[_queue hakiosCommitBuffer:self];
+}
+
+- (void)hakiosSubmitWork
 {
 	char why[512] = { 0 };
 	uint64_t t_wait = mach_absolute_time();
@@ -5874,7 +6613,10 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			dispatches++;
 		}
 	}
-	_status = RW_CB_COMMITTED;
+	BOOL submitFailed = NO;
+	NSError *submitError = nil;
+	struct rwa_fence *fence = NULL;
+
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
@@ -5904,11 +6646,28 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			continue;
 		}
 		if (work->render != nil) {
-			(void)[self runDraw:work why:why size:sizeof(why)];   /* (a draw that fails is said and skipped) */
+			BOOL fatal = NO;
+			(void)[self runDraw:work why:why size:sizeof(why) fatal:&fatal];
+			if (fatal) {
+				submitError = [[NSError errorWithDomain:@"HakiosMetal" code:3
+							       userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
+				submitFailed = YES;
+				break;
+			}
 			continue;
 		}
-		if (work->indirectBuffer != nil && !rw_resolve_indirect_dispatch(work)) {
-			continue;
+		if (work->indirectBuffer != nil) {
+			if (mesa.finish != NULL &&
+			    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+				rw_print("indirect dispatch wait failed: %s\n", why);
+				submitError = [[NSError errorWithDomain:@"HakiosMetal" code:3
+							       userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
+				submitFailed = YES;
+				break;
+			}
+			if (!rw_resolve_indirect_dispatch(work)) {
+				continue;
+			}
 		}
 		struct rwa_buffer *buffers[RW_MAX_BUFFERS] = { NULL };
 		struct rwa_texture *textures[RW_MAX_BUFFERS] = { NULL };
@@ -5973,17 +6732,90 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 		}
 	}
-	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
-	if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
-	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-		rw_print("the command buffer's work did not finish: %s\n", why);
-		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
-					  userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
-		_status = RW_CB_ERROR;
-		goto done;
+	/* Flush the command buffer's batched work inside rw_pipe_lock, then wait on the
+	 * returned GPU fence OUTSIDE rw_pipe_lock so CPU encoding/pipeline compilation
+	 * overlaps with GPU execution (metal_sync=1 or metal_async=0 keeps synchronous waits).
+	 * Buffers that write back to CPU-mirrored NoCopy buffers or copied IOSurfaces finish
+	 * synchronously under rw_pipe_lock so subsequent commits never race with writeback.
+	 */
+	BOOL syncCommit = (mesa.flush == NULL || mesa.fence_wait == NULL ||
+			   mesa.fence_destroy == NULL || rw_sync_commits() ||
+			   [self hakiosHasCPUWriteback]);
+	if (!submitFailed && [_work count] > 0) {
+		if (!syncCommit) {
+			if (mesa.flush([[_queue device] mesaDevice], &fence, why, sizeof(why)) != 0) {
+				rw_print("the command buffer's work did not flush: %s\n", why);
+				submitError = [[NSError errorWithDomain:@"HakiosMetal" code:3
+							       userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
+				submitFailed = YES;
+			}
+		} else if (mesa.draw_wait != NULL && mesa.finish != NULL &&
+			   mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+			rw_print("the command buffer's work did not finish: %s\n", why);
+			submitError = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						       userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
+			submitFailed = YES;
+		}
 	}
-	/* the surfaces this buffer drew, blitted or dispatched into through copies of them, written back (-writeBackToSurface),
-	 * and writable zero-copy host buffers flushed out of CPU dcache so GPU writes are visible to CPU readers */
+	HakiosMetalCommandBuffer *prev = [_queue hakiosReplaceLastCommitted:self];
+	if (syncCommit && !submitFailed && prev == nil) {
+		[self hakiosRunPostWork];
+	}
+	rw_pipe_leave();
+	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
+
+	/* Publish submission state atomically under _waitLock (outside rw_pipe_lock to keep
+	 * strict lock ordering) before delivering scheduled handlers or starting async wait. */
+	NSArray *scheduled;
+	BOOL inlineComplete;
+	pthread_mutex_lock(&_waitLock);
+	_fence = fence;
+	_prev = prev;
+	if (submitFailed) {
+		[_error release];
+		_error = submitError;
+		_status = RW_CB_ERROR;
+	} else {
+		_status = RW_CB_SCHEDULED;
+	}
+	_submitted = YES;
+	scheduled = _scheduled;
+	_scheduled = nil;
+	inlineComplete = (fence == NULL && prev == nil);
+	pthread_cond_broadcast(&_waitCond);
+	pthread_mutex_unlock(&_waitLock);
+
+	for (id handler in scheduled) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[scheduled release];
+
+	if (inlineComplete) {
+		[self hakiosCompleteWork];
+		return;
+	}
+	[self retain];
+	dispatch_async(rw_wait_queue(), ^{
+		[self hakiosCompleteWork];
+		[self release];
+	});
+}
+
+/* Post-completion CPU work (copied-surface writeback and zero-copy host buffer dcache
+ * invalidation): always invoked under rw_pipe_lock so buffer/texture epoch, hash, and
+ * backing-store updates are serialized with subsequent commits. */
+- (void)hakiosRunPostWork
+{
+	static unsigned rw_post_epoch;
+
+	if (_postWorkDone) {
+		return;
+	}
+	_postWorkDone = YES;
+	unsigned epoch = __sync_add_and_fetch(&rw_post_epoch, 1);
+	if (epoch == 0) {
+		epoch = __sync_add_and_fetch(&rw_post_epoch, 1);
+	}
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {
@@ -6004,7 +6836,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		if (work->pipeline != nil) {
 			for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {
 				if ([work->buffers[i] isKindOfClass:[HakiosMetalBuffer class]]) {
-					[(HakiosMetalBuffer *)work->buffers[i] hakiosFlushHostCache];
+					[(HakiosMetalBuffer *)work->buffers[i] hakiosFlushHostCacheForEpoch:epoch];
 				}
 			}
 			for (unsigned i = 0; i < work->textureCount && i < RW_MAX_BUFFERS; i++) {
@@ -6020,7 +6852,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		if (work->render != nil) {
 			for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {
 				if ([work->buffers[i] isKindOfClass:[HakiosMetalBuffer class]]) {
-					[(HakiosMetalBuffer *)work->buffers[i] hakiosFlushHostCache];
+					[(HakiosMetalBuffer *)work->buffers[i] hakiosFlushHostCacheForEpoch:epoch];
 				}
 			}
 		}
@@ -6030,17 +6862,6 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 		}
 	}
-	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
-done:
-	rw_pipe_leave();
-	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
-	/* The queue's slot goes back here and on every way out of this method, a failed draw
-	 * included: a buffer that errored is as finished as one that drew, and a slot kept
-	 * because of an error would turn one bad draw into a queue that blocks for ever. */
-	[self hakiosReturnSlot];
-	/* and only then the handlers, so that a handler which makes the next command buffer
-	 * is not waiting for a slot this one still holds */
-	[self hakiosDeliverHandlers];
 }
 
 /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
@@ -6165,10 +6986,20 @@ rw_bisect_skipped_group(void)
 	return phase;
 }
 
-- (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size
+- (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size fatal:(BOOL *)fatal
 {
-	if (work->indirectBuffer != nil && !rw_resolve_indirect_draw(work)) {
-		return YES;
+	if (work->indirectBuffer != nil) {
+		if (mesa.finish != NULL &&
+		    MESA(finish, [[_queue device] mesaDevice], why, size) != 0) {
+			rw_print("indirect draw wait failed: %s\n", why);
+			if (fatal != NULL) {
+				*fatal = YES;
+			}
+			return NO;
+		}
+		if (!rw_resolve_indirect_draw(work)) {
+			return YES;
+		}
 	}
 	struct rwa_texture *color[8] = { NULL };
 	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS] = { NULL };
@@ -6466,30 +7297,149 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	}
 }
 
+/* Complete this buffer in strict FIFO queue order: wait for submission, prior queue work,
+ * this buffer's GPU fence (outside both locks), serialized post-work under rw_pipe_lock,
+ * shared-event signals (on success only), slot return, and completion handlers. */
+- (void)hakiosCompleteWork
+{
+	pthread_mutex_lock(&_waitLock);
+	while (!_submitted) {
+		pthread_cond_wait(&_waitCond, &_waitLock);
+	}
+	if (_completedAll) {
+		pthread_mutex_unlock(&_waitLock);
+		return;
+	}
+	if (_waitClaimed) {
+		while (!_completedAll) {
+			pthread_cond_wait(&_waitCond, &_waitLock);
+		}
+		pthread_mutex_unlock(&_waitLock);
+		return;
+	}
+	_waitClaimed = YES;
+	struct rwa_fence *fence = _fence;
+	_fence = NULL;
+	HakiosMetalCommandBuffer *prev = _prev;
+	_prev = nil;
+	BOOL hadSubmitError = (_status == RW_CB_ERROR);
+	pthread_mutex_unlock(&_waitLock);
+
+	if (prev != nil) {
+		[prev waitUntilCompleted];
+		[prev release];
+	}
+
+	char why[512] = { 0 };
+	int unfinished = 0;
+	if (fence != NULL) {
+		if (!hadSubmitError && mesa.fence_wait != NULL) {
+			unfinished = mesa.fence_wait([[_queue device] mesaDevice], fence, why, sizeof(why));
+		}
+		if (mesa.fence_destroy != NULL) {
+			MESA_VOID(fence_destroy, [[_queue device] mesaDevice], fence);
+		}
+	}
+	if (!hadSubmitError && unfinished == 0) {
+		rw_pipe_enter();
+		[self hakiosRunPostWork];
+		rw_pipe_leave();
+	}
+
+	NSArray *signals = nil;
+	NSArray *completed = nil;
+	BOOL succeeded = NO;
+	pthread_mutex_lock(&_waitLock);
+	if (unfinished != 0) {
+		rw_print("THE GPU DID NOT FINISH: %s\n", why);
+		if (_error == nil) {
+			_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						  userInfo:@{ NSLocalizedDescriptionKey:
+							      [NSString stringWithUTF8String:why] }] retain];
+		}
+		_status = RW_CB_ERROR;
+	} else if (_status != RW_CB_ERROR) {
+		_status = RW_CB_COMPLETED;
+	}
+	succeeded = (_status == RW_CB_COMPLETED);
+	signals = _signals;
+	_signals = nil;
+	completed = _completed;
+	_completed = nil;
+	pthread_mutex_unlock(&_waitLock);
+
+	if (succeeded) {
+		for (NSArray *pair in signals) {
+			id event = pair[0];
+			uint64_t value = [pair[1] unsignedLongLongValue];
+
+			if ([event respondsToSelector:@selector(setSignaledValue:)] &&
+			    (![event respondsToSelector:@selector(signaledValue)] ||
+			     [(id<MTLSharedEvent>)event signaledValue] < value)) {
+				[(id<MTLSharedEvent>)event setSignaledValue:value];
+			}
+		}
+	}
+	[signals release];
+
+	/* Return the queue semaphore slot only after GPU completion and event signaling,
+	 * and right before invoking completion handlers so handlers creating the next
+	 * command buffer cannot deadlock on a full queue. */
+	[self hakiosReturnSlot];
+
+	for (id handler in completed) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[completed release];
+
+	for (;;) {
+		NSArray *more = nil;
+		pthread_mutex_lock(&_waitLock);
+		if ([_completed count] > 0) {
+			more = _completed;
+			_completed = nil;
+		} else {
+			_completedAll = YES;
+			pthread_cond_broadcast(&_waitCond);
+		}
+		pthread_mutex_unlock(&_waitLock);
+		if (more == nil) {
+			break;
+		}
+		for (id handler in more) {
+			[self hakiosDeliver:(void (^)(id))handler];
+		}
+		[more release];
+	}
+
+	/* Clear _lastCommitted only after signals and completion handlers have finished so
+	 * subsequent buffers on this queue cannot complete or signal out of FIFO order. */
+	[_queue hakiosClearLastCommittedIf:self];
+}
+
 /* The fence is the whole point: a dispatch that the GPU does not finish must not read as a
  * result. air_run learned that the expensive way (docs/air.md section 5). */
 - (void)waitUntilCompleted
 {
-	char why[512] = { 0 };
-
-	if (_status == RW_CB_ERROR) {
+	pthread_mutex_lock(&_waitLock);
+	BOOL committed = (_status >= RW_CB_COMMITTED);
+	pthread_mutex_unlock(&_waitLock);
+	if (!committed) {
 		return;
 	}
-	rw_pipe_enter();
-	int unfinished = MESA(finish, [[_queue device] mesaDevice], why, sizeof(why));
-	rw_pipe_leave();
-	if (unfinished != 0) {
-		rw_print("THE GPU DID NOT FINISH: %s\n", why);
-		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
-					  userInfo:@{ NSLocalizedDescriptionKey:
-						      [NSString stringWithUTF8String:why] }] retain];
-		_status = RW_CB_ERROR;
-		return;
-	}
-	_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
+	[self hakiosCompleteWork];
 }
 
-- (void)waitUntilScheduled { }
+- (void)waitUntilScheduled
+{
+	pthread_mutex_lock(&_waitLock);
+	if (_status >= RW_CB_COMMITTED) {
+		while (!_submitted) {
+			pthread_cond_wait(&_waitCond, &_waitLock);
+		}
+	}
+	pthread_mutex_unlock(&_waitLock);
+}
 
 /*
  * HANDLERS, AND WHERE THEY RUN.
@@ -6527,9 +7477,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (handler == NULL) {
 		return;
 	}
-	/* scheduled or further, an error included (3, 4, 5): the work this handler is about has
-	 * already run, so it is delivered rather than kept */
-	if (_status >= RW_CB_SCHEDULED) {
+	pthread_mutex_lock(&_waitLock);
+	if (_submitted) {
+		pthread_mutex_unlock(&_waitLock);
 		[self hakiosDeliver:handler];
 		return;
 	}
@@ -6537,6 +7487,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		_scheduled = [[NSMutableArray alloc] init];
 	}
 	[_scheduled addObject:[[handler copy] autorelease]];
+	pthread_mutex_unlock(&_waitLock);
 }
 
 - (void)addCompletedHandler:(void (^)(id))handler
@@ -6544,7 +7495,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (handler == NULL) {
 		return;
 	}
-	if (_status >= RW_CB_SCHEDULED) {
+	pthread_mutex_lock(&_waitLock);
+	if (_completedAll) {
+		pthread_mutex_unlock(&_waitLock);
 		[self hakiosDeliver:handler];
 		return;
 	}
@@ -6552,47 +7505,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		_completed = [[NSMutableArray alloc] init];
 	}
 	[_completed addObject:[[handler copy] autorelease]];
-}
-
-/* Called from the one place the work is done. The order is Metal's: scheduled first, then
- * the fence, then completed. */
-- (void)hakiosDeliverHandlers
-{
-	NSArray *scheduled = _scheduled;
-	NSArray *completed = _completed;
-	NSArray *signals = _signals;
-
-	_scheduled = nil;
-	_completed = nil;
-	_signals = nil;
-	for (id handler in scheduled) {
-		[self hakiosDeliver:(void (^)(id))handler];
-	}
-	if ([signals count] > 0) {
-		[self waitUntilCompleted];
-		for (NSArray *pair in signals) {
-			id event = pair[0];
-			uint64_t value = [pair[1] unsignedLongLongValue];
-
-			if ([event respondsToSelector:@selector(setSignaledValue:)] &&
-			    (![event respondsToSelector:@selector(signaledValue)] ||
-			     [(id<MTLSharedEvent>)event signaledValue] < value)) {
-				[(id<MTLSharedEvent>)event setSignaledValue:value];
-			}
-		}
-		[signals release];
-	}
-	if ([completed count] > 0 && _status != RW_CB_ERROR) {
-		/* A completed handler is a promise about the GPU, so it is made true before it
-		 * is kept: -waitUntilCompleted is this driver's fence and sets the status the
-		 * handler will read. */
-		[self waitUntilCompleted];
-	}
-	for (id handler in completed) {
-		[self hakiosDeliver:(void (^)(id))handler];
-	}
-	[scheduled release];
-	[completed release];
+	pthread_mutex_unlock(&_waitLock);
 }
 
 /* -commitWithDeadline: is an abstract entry of _MTLCommandBuffer, so inheriting it aborts

@@ -1475,6 +1475,17 @@ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 		    char *why, size_t why_size);
 
 /*
+ * Split flush + wait: submit pending GPU work and return an opaque fence (or NULL
+ * when nothing is pending), then wait on that fence outside the Gallium context lock.
+ */
+struct rwa_fence;
+int rwa_flush(struct rwa_device *device, struct rwa_fence **fence_out,
+              char *why, size_t why_size);
+int rwa_fence_wait(struct rwa_device *device, struct rwa_fence *fence,
+                   char *why, size_t why_size);
+void rwa_fence_destroy(struct rwa_device *device, struct rwa_fence *fence);
+
+/*
  * What one stage costs the phone's compiler, measured anywhere: the module translated (air_to_nir with the
  * Adreno's NIR options), finalised as rwa_render_create does it for freedreno, and compiled by ir3 for the GPU of
  * `chip_id` (0x44050001: Adreno 830) exactly as freedreno's ir3_shader_state_create and its first variant
