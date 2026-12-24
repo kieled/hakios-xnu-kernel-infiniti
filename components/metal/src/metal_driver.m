@@ -449,6 +449,7 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+	float blend_color[4];
 };
 
 /*
@@ -1524,6 +1525,7 @@ rw_bisect_within(void)
 	/* the encoder's raster state at the draw (rwa_draw.cull_mode and after) */
 	unsigned cullMode, winding, fillMode, depthClamp;
 	float depthBias[3];
+	float blendColor[4];
 	unsigned threadgroupBytes[32];  /* -setThreadgroupMemoryLength:atIndex:, by index */
 	/* a blit (HakiosMetalBlitEncoder): which kind, from what to what, where */
 	unsigned blit;
@@ -1647,6 +1649,7 @@ rw_bisect_within(void)
 - (void)noteGPUWriteAtOffset:(NSUInteger)offset length:(NSUInteger)length;
 - (BOOL)hakiosHasCallerBytes;
 - (BOOL)hakiosIsHostBuffer;
+- (BOOL)hakiosIsNoCopyBuffer;
 - (void)hakiosFlushHostCacheForEpoch:(unsigned)epoch;
 - (void)hakiosFlushHostCacheOffset:(NSUInteger)offset length:(NSUInteger)length;
 - (void)hakiosAttachHeap:(HakiosMetalHeap *)heap
@@ -4101,6 +4104,11 @@ static const struct { uint32_t chip; const char *name; } known_chips[] = {
 	return _callerBytes != NULL;
 }
 
+- (BOOL)hakiosIsNoCopyBuffer
+{
+	return _isHost || _callerBytes != NULL;
+}
+
 - (void)hakiosFlushHostCacheForEpoch:(unsigned)epoch
 {
 	if (!_isHost || _isHostReadOnly || _contents == NULL || _length == 0 ||
@@ -4182,6 +4190,11 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
  */
 - (struct rwa_buffer *)mesaBuffer
 {
+	if (_isHost && !_isHostReadOnly && _contents != NULL && _length > 0 &&
+	    _callerEpoch != rw_commit_epoch) {
+		_callerEpoch = rw_commit_epoch;
+		sys_dcache_flush(_contents, _length);
+	}
 	if (_callerBytes != NULL && _contents != NULL && _callerEpoch != rw_commit_epoch) {
 		uint64_t h = rw_bytes_hash_all(_callerBytes, _length);
 
@@ -6579,6 +6592,57 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	return NO;
 }
 
+static BOOL
+rw_is_nocopy_buffer(id obj)
+{
+	return [obj isKindOfClass:[HakiosMetalBuffer class]] &&
+	       [(HakiosMetalBuffer *)obj hakiosIsNoCopyBuffer];
+}
+
+/* Whether any recorded operation binds a newBufferWithBytesNoCopy: buffer (either
+ * zero-copy kHakiosHost or mirrored _callerBytes). Waiting synchronously at commit
+ * prevents callers that reuse NoCopy pages across async commits from overwriting
+ * live GPU reads while normal GPU-allocated buffers keep full async overlap. */
+- (BOOL)hakiosHasNoCopyAccess
+{
+	for (HakiosMetalWork *work in _work) {
+		if (work->blit != 0) {
+			if (rw_is_nocopy_buffer(work->blitFrom) || rw_is_nocopy_buffer(work->blitTo)) {
+				return YES;
+			}
+			continue;
+		}
+		if (work->pipeline != nil) {
+			if (rw_is_nocopy_buffer(work->indirectBuffer)) {
+				return YES;
+			}
+			for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {
+				if (rw_is_nocopy_buffer(work->buffers[i])) {
+					return YES;
+				}
+			}
+			continue;
+		}
+		if (work->render != nil) {
+			if (rw_is_nocopy_buffer(work->indexBuffer) ||
+			    rw_is_nocopy_buffer(work->indirectBuffer)) {
+				return YES;
+			}
+			for (unsigned i = 0; i < work->vertexBufferCount && i < RW_MAX_BUFFERS; i++) {
+				if (rw_is_nocopy_buffer(work->vertexBuffers[i])) {
+					return YES;
+				}
+			}
+			for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {
+				if (rw_is_nocopy_buffer(work->buffers[i])) {
+					return YES;
+				}
+			}
+		}
+	}
+	return NO;
+}
+
 /* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
 - (void)commit
 {
@@ -6740,7 +6804,8 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	 */
 	BOOL syncCommit = (mesa.flush == NULL || mesa.fence_wait == NULL ||
 			   mesa.fence_destroy == NULL || rw_sync_commits() ||
-			   [self hakiosHasCPUWriteback]);
+			   [self hakiosHasCPUWriteback] ||
+			   [self hakiosHasNoCopyAccess]);
 	if (!submitFailed && [_work count] > 0) {
 		if (!syncCommit) {
 			if (mesa.flush([[_queue device] mesaDevice], &fence, why, sizeof(why)) != 0) {
@@ -7189,6 +7254,8 @@ rw_bisect_skipped_group(void)
 		.depth_bias = work->depthBias[0],
 		.depth_slope_scale = work->depthBias[1],
 		.depth_bias_clamp = work->depthBias[2],
+		.blend_color = { work->blendColor[0], work->blendColor[1],
+				 work->blendColor[2], work->blendColor[3] },
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -7560,6 +7627,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	NSUInteger _indirectOffset;
 	unsigned _cullMode, _winding, _fillMode, _depthClamp;   /* raster state, Metal's enums */
 	float _depthBias[3];
+	float _blendColor[4];
 	id _depth;
 	id _depthStencilState;
 	float _clearDepth;
@@ -7844,7 +7912,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
-	(void)r; (void)g; (void)b; (void)a;
+	_blendColor[0] = r;
+	_blendColor[1] = g;
+	_blendColor[2] = b;
+	_blendColor[3] = a;
 }
 
 - (void)recordDraw:(NSUInteger)primitive
@@ -7931,6 +8002,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	work->fillMode = _fillMode;
 	work->depthClamp = _depthClamp;
 	memcpy(work->depthBias, _depthBias, sizeof(_depthBias));
+	memcpy(work->blendColor, _blendColor, sizeof(_blendColor));
 	work->vertexBufferCount = _vertexBufferCount;
 	for (unsigned i = 0; i < _vertexBufferCount; i++) {
 		work->vertexBuffers[i] = _vertexBuffers[i];

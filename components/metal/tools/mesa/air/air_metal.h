@@ -176,6 +176,12 @@ void rwa_compute_destroy(struct rwa_compute *compute);
  * write, MTLTextureUsageShaderRead for a shader that samples it (which is what Metal's
  * depth2d<float> parameter is, and what Apple's own texturedFragment2DDepth declares).
  */
+/* Internal hint bit in rwa_texture_shape.usage (rwa_texture_from_surface only):
+ * set when an imported MTLPixelFormatBGR10A2Unorm (94) IOSurface actually holds
+ * kernel-substituted linear BGRA8 pixels (iosurface_l10r=0) rather than native
+ * 10-bit 'l10r'. Ignored on rwa_texture_create and stripped from texture->shape.usage. */
+#define RWA_USAGE_SURFACE_BGRA8 0x80000000u
+
 struct rwa_texture_shape {
 	unsigned pixel_format;
 	unsigned type;
@@ -1469,6 +1475,11 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+
+	/* MTLRenderCommandEncoder -setBlendColorRed:green:blue:alpha: (default 0, 0, 0, 0),
+	 * used by MTLBlendFactorBlendColor / OneMinusBlendColor / BlendAlpha /
+	 * OneMinusBlendAlpha. Appended at the END so nothing before it moves. */
+	float blend_color[4];
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

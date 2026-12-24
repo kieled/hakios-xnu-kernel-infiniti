@@ -2636,17 +2636,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * the layer's contents with it (Darwin 27 under QEMU, backboardd). They allow nothing a
     * binding needs: the binding is decided by the bits Metal publishes, and the rest is
     * said once and left out. */
+   bool surface_bgra8 = import && (shape->usage & RWA_USAGE_SURFACE_BGRA8) != 0;
+   unsigned raw_usage = shape->usage & ~RWA_USAGE_SURFACE_BGRA8;
    unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
                     RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW |
                     RWA_USAGE_SHADER_ATOMIC;
-   unsigned usage = shape->usage & known;
-   if (shape->usage & ~known) {
+   unsigned usage = raw_usage & known;
+   if (raw_usage & ~known) {
       static unsigned said;
-      if (!(said & (shape->usage & ~known))) {
-         said |= shape->usage & ~known;
+      if (!(said & (raw_usage & ~known))) {
+         said |= raw_usage & ~known;
          fprintf(stderr, "hakiosmetal: texture usage bits 0x%x are not MTLTextureUsage's "
                          "published ones; taken as hints, and the texture is made from the "
-                         "rest (0x%x)\n", shape->usage & ~known, usage);
+                         "rest (0x%x)\n", raw_usage & ~known, usage);
       }
    }
    bool read = usage == 0 || (usage & RWA_USAGE_SHADER_READ);
@@ -2726,11 +2728,12 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       read = true;
    }
 
-   /* MiniIOSurface substitutes 'l10r' (MTLPixelFormatBGR10A2Unorm, format 94) with linear
-    * 'BGRA' in memory. Backing an imported format-94 IOSurface with PIPE_FORMAT_B8G8R8A8_UNORM
-    * lets the GPU render and sample directly in the surface's true 8-bit BGRA layout while
-    * preserving texture->shape.pixel_format == 94 for Metal pipeline attachment matching. */
-   bool bgra8_for_fmt94 = (import && shape->pixel_format == 94);
+   /* MiniIOSurface with iosurface_l10r=0 substitutes 'l10r' (MTLPixelFormatBGR10A2Unorm,
+    * format 94) with linear 'BGRA' in memory; with native 'l10r' (iosurface_l10r=1/2) the
+    * surface holds true 10-bit BGR10A2 texels. Only back an imported format-94 IOSurface
+    * with PIPE_FORMAT_B8G8R8A8_UNORM when the caller marks it as BGRA8 via
+    * RWA_USAGE_SURFACE_BGRA8; native 'l10r' uses PIPE_FORMAT_B10G10R10A2_UNORM directly. */
+   bool bgra8_for_fmt94 = (import && shape->pixel_format == 94 && surface_bgra8);
    enum pipe_format pipe_fmt = bgra8_for_fmt94 ? PIPE_FORMAT_B8G8R8A8_UNORM : fmt->pipe;
 
    /* A surface somebody else made, imported without MTLTextureUsageShaderWrite, is still
@@ -2793,6 +2796,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    }
    texture->device = device;
    texture->shape = *shape;
+   texture->shape.usage &= ~RWA_USAGE_SURFACE_BGRA8;
    texture->format_name = fmt->name;
    texture->layers = array_size;
    texture->pretended_samples = pretend ? samples : 0;
@@ -9082,13 +9086,6 @@ blend_operation_name(unsigned op)
 static const char *
 blend_factor_refusal(unsigned f)
 {
-   if (f >= 11 && f <= 14)
-      return "one of Metal's BLEND COLOUR factors, whose colour is ENCODER state "
-             "(-setBlendColorRed:green:blue:alpha:) and not pipeline state: this "
-             "contract has nowhere to carry it and the driver's own setter drops it, so "
-             "the blend would be against the zero a Gallium context starts with -- the "
-             "layer would vanish rather than fail. Serving it is one float[4] in "
-             "rwa_draw and one set_blend_color, on the day something asks";
    if (f >= 15 && f <= 18)
       /* Deliberately short: `why` is 512 bytes here and in the driver, and the prefix
        * naming the field takes some of it, so a longer sentence would arrive truncated
@@ -9123,10 +9120,10 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       PIPE_BLENDFACTOR_DST_ALPHA,          /* ...DestinationAlpha                    8 */
       PIPE_BLENDFACTOR_INV_DST_ALPHA,      /* ...OneMinusDestinationAlpha            9 */
       PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE, /* ...SourceAlphaSaturated               10 */
-      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor            11  REFUSED, above */
-      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor    12  REFUSED */
-      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha            13  REFUSED */
-      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha    14  REFUSED */
+      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor                         11 */
+      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor                 12 */
+      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha                         13 */
+      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha                 14 */
       PIPE_BLENDFACTOR_SRC1_COLOR,         /* ...Source1Color          15  REFUSED */
       PIPE_BLENDFACTOR_INV_SRC1_COLOR,     /* ...OneMinusSource1Color  16  REFUSED */
       PIPE_BLENDFACTOR_SRC1_ALPHA,         /* ...Source1Alpha          17  REFUSED */
@@ -9260,7 +9257,9 @@ blend_tables_are_shaped_right(char *why, size_t why_size)
     * One/Zero (Zero IS the one-minus of One in Gallium's construction), then 2/3, 4/5,
     * 6/7, 8/9.
     */
-   static const unsigned pair[][2] = { { 1, 0 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 8, 9 } };
+   static const unsigned pair[][2] = {
+      { 1, 0 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 8, 9 }, { 11, 12 }, { 13, 14 },
+   };
    for (unsigned i = 0; i < ARRAY_SIZE(pair); i++) {
       if (!blend_factor_from_metal(pair[i][0], false, &plain, "", ignored,
                                    sizeof(ignored)) ||
@@ -10684,6 +10683,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
 
    pipe->bind_blend_state(pipe, render->blend);
+   {
+      struct pipe_blend_color bc;
+      memcpy(bc.color, draw->blend_color, sizeof(bc.color));
+      pipe->set_blend_color(pipe, &bc);
+   }
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.
     */
