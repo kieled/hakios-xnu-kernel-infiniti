@@ -386,6 +386,17 @@ hakios_sta_busy(void)
 	return busy;
 }
 
+bool
+hakios_sta_scan_should_abort(void)
+{
+	bool abort;
+
+	lck_mtx_lock(&sta_lock);
+	abort = sta_ops == NULL || asked_join || asked_leave || asked_power;
+	lck_mtx_unlock(&sta_lock);
+	return abort;
+}
+
 int
 hakios_sta_ask_power(bool on)
 {

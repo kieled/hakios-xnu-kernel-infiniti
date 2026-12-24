@@ -15,7 +15,7 @@ extern char log_text[];
 static char started[1024];
 #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
 STARTS(hakios_bt_uart_init)
-STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
+STARTS(hakios_bt_wcn6750_init) STARTS(hakios_pcie_init) STARTS(hakios_hid_init)
 STARTS(hakios_scmi_perf_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
 STARTS(hakios_ft5x06_init) STARTS(hakios_synaptics_init)
@@ -34,10 +34,11 @@ STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_i
 #define CONFIG_HAPTIC_QCOM_HV   0
 #define CONFIG_SPEAKER_TFA9865  0
 #define CONFIG_MIC_WCD9395      0
+#define CONFIG_PCIE_WCN7861     0
 #define CONFIG_MODEM_SM7325     0
 #define CONFIG_VIRTIO_BLK       0
 #define CONFIG_APFS_CHECK       0
-#define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 TOUCH_SYNAPTICS HAPTIC_QCOM_HV SPEAKER_TFA9865 MIC_WCD9395 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
+#define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 TOUCH_SYNAPTICS HAPTIC_QCOM_HV SPEAKER_TFA9865 MIC_WCD9395 PCIE_WCN7861 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
 #define KCONFIG_MADE_OF         "test.config"
 
 #pragma GCC diagnostic ignored "-Wformat"
@@ -77,7 +78,7 @@ off_is_not_started(void)
 	CHECK(strstr(started, "hakios_wifi_init") != NULL && strstr(started, "hakios_ufs_init") != NULL &&
 	    strstr(started, "hakios_cpufreq_init") != NULL && strstr(started, "hakios_bt_uart_init") != NULL,
 	    "the others are: %s", started);
-	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 TOUCH_SYNAPTICS HAPTIC_QCOM_HV SPEAKER_TFA9865 MIC_WCD9395 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
+	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 TOUCH_SYNAPTICS HAPTIC_QCOM_HV SPEAKER_TFA9865 MIC_WCD9395 PCIE_WCN7861 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
 	    "said first: %s", log_text);
 }
 
@@ -119,7 +120,7 @@ synaptics_and_hv_haptic_left_out(void)
 	board = "phone-cmd";
 	boot_args = "touchscreen=1 haptic=1 speaker_probe=1";
 	use_override_features = true;
-	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV | HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_MIC_WCD9395;
+	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV | HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_MIC_WCD9395 | HAKIOS_HAS_PCIE_WCN7861;
 	hakios_drivers_init();
 	CHECK(strstr(started, "hakios_synaptics_init") == NULL, "synaptics not started: %s", started);
 	CHECK(strstr(started, "hakios_haptic_qcom_hv_init") == NULL && strstr(started, "hakios_haptic_init") == NULL,
@@ -127,6 +128,7 @@ synaptics_and_hv_haptic_left_out(void)
 	CHECK(strstr(started, "hakios_speaker_tfa9865_init") == NULL && strstr(started, "hakios_speaker_init") == NULL,
 	    "neither speaker driver started: %s", started);
 	CHECK(strstr(started, "hakios_mic_wcd9395_init") == NULL, "mic_wcd9395 not started: %s", started);
+	CHECK(strstr(started, "hakios_pcie_init") == NULL, "pcie not started: %s", started);
 	CHECK(logged("touch: this board's Synaptics touch screen has no driver in this kernel (CONFIG_TOUCH_SYNAPTICS)"),
 	    "synaptics said: %s", log_text);
 	CHECK(logged("haptic: this board's Qualcomm HV-Haptics has no driver in this kernel (CONFIG_HAPTIC_QCOM_HV)"),
@@ -135,6 +137,8 @@ synaptics_and_hv_haptic_left_out(void)
 	    "tfa9865 said: %s", log_text);
 	CHECK(logged("mic: this board's WCD9395 codec has no driver in this kernel (CONFIG_MIC_WCD9395)"),
 	    "mic_wcd9395 said: %s", log_text);
+	CHECK(logged("pcie: this board's PCIe WCN7861 has no driver in this kernel (CONFIG_PCIE_WCN7861)"),
+	    "pcie said: %s", log_text);
 }
 
 int

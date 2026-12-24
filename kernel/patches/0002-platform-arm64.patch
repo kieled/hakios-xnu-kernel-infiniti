@@ -2679,12 +2679,13 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
  	{
  		.putc = serial_putc_options, .getc = _serial_getc,
-@@ -261,6 +267,10 @@ _cnputc(char c, bool poll)
+@@ -261,6 +267,11 @@ _cnputc(char c, bool poll)
  	}
  
  	cons_ops[idx].putc(c, poll);
 +	/* hakios: the console on the screen as well as on the serial port (QEMU: a log to read, a screen to look at) */
-+	if (idx == SERIAL_CONS_OPS && console_on_screen_too) {
++	if (idx == SERIAL_CONS_OPS && console_on_screen_too && !poll && !console_suspended &&
++	    !debug_mode_active() && ml_get_interrupts_enabled()) {
 +		vcputc_options(c, poll);
 +	}
  }

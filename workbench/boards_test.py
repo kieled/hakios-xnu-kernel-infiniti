@@ -1246,6 +1246,55 @@ class Generate(Sandbox):
         self.soc('smem-lock = <0x1f43000>;\n', '')
         self.assertIn('"smem-lock" is missing', self.problems())
 
+    def test_pcie_wcn7861_needs_soc_and_board_sections_and_validates_addresses_and_pins(self):
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "pcie-wcn7861"')
+        said = self.problems()
+        for needed in ('pins { } in soc.dtsi', 'rpmh { } in soc.dtsi', 'smmu { } in soc.dtsi',
+                       'pcie { } in soc.dtsi', 'pcie { } in the board file'):
+            self.assertIn(f'feature "pcie-wcn7861" needs {needed}', said)
+        self.soc('\tthermal {',
+                 '\tpins {\n\t\ttlmm = <0x0f100000>;\n\t};\n'
+                 '\trpmh {\n\t\tcmd-db = <0x81c60000>;\n\t\tcmd-db-size = <0x20000>;\n\t\trsc = <0x18920000>;\n\t\ttcs-offset = <0xd00>;\n\t};\n'
+                 '\tsmmu {\n\t\tapps = <0x15000000>;\n\t};\n'
+                 '\tpcie {\n'
+                 '\t\tparf = <0x01c00000>;\n\t\tphy = <0x01c06000>;\n\t\ttcsr-clkref = <0x01fd5044>;\n'
+                 '\t\tdbi = <0x40000000>;\n\t\tatu = <0x40001000>;\n\t\tcfg = <0x40100000>;\n'
+                 '\t\tmem32 = <0x40300000>;\n\t\tmem32-size = <0x03d00000>;\n'
+                 '\t};\n\tthermal {')
+        board_path = self.dir / 'devices/phone/board.dts'
+        soc_path = self.dir / 'devices/phone/soc.dtsi'
+        plain_board = board_path.read_text()
+        plain_soc = soc_path.read_text()
+        board_pcie = ('/ {\n\tpcie {\n'
+                      '\t\twlan-en = <16>;\n\t\tsw-ctrl = <18>;\n\t\twlan-sw-ctrl = <19>;\n'
+                      '\t\tperst = <102>;\n\t\tclkreq = <103>;\n\t\twake = <104>;\n'
+                      '\t};\n};\n')
+        board_path.write_text(plain_board + board_pcie)
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('HAKIOS_HAS_PCIE_WCN7861', table)
+        for snippet in ('.parf = 0x01c00000, .phy = 0x01c06000, .tcsr_clkref = 0x01fd5044,',
+                        '.dbi = 0x40000000, .atu = 0x40001000, .cfg = 0x40100000,',
+                        '.mem32 = 0x40300000, .mem32_size = 0x03d00000,',
+                        '.wlan_en = 16, .sw_ctrl = 18, .wlan_sw_ctrl = 19,',
+                        '.perst = 102, .clkreq = 103, .wake = 104, .wired = 1,'):
+            self.assertIn(snippet, table)
+        # board pin validation: duplicate pin or out-of-range pin
+        board_path.write_text(plain_board + board_pcie.replace('sw-ctrl = <18>;', 'sw-ctrl = <16>;'))
+        self.assertIn('six different pins of the SoC, 0 to 255', self.problems())
+        board_path.write_text(plain_board + board_pcie.replace('wake = <104>;', 'wake = <256>;'))
+        self.assertIn('six different pins of the SoC, 0 to 255', self.problems())
+        board_path.write_text(plain_board + board_pcie)
+        # SoC address/alignment/overflow validation
+        soc_path.write_text(plain_soc.replace('parf = <0x01c00000>;', 'parf = <0x01c00004>;'))
+        self.assertIn('parf is a nonzero page-aligned address or size', self.problems())
+        soc_path.write_text(plain_soc.replace('tcsr-clkref = <0x01fd5044>;', 'tcsr-clkref = <0x01fd5042>;'))
+        self.assertIn('tcsr-clkref is a nonzero 4-byte aligned register address', self.problems())
+        soc_path.write_text(plain_soc.replace('mem32 = <0x40300000>;', 'mem32 = <0xff000000>;'))
+        self.assertIn('mem32 + mem32-size overflows 32 bits', self.problems())
+        soc_path.write_text(plain_soc)
+        self.assertEqual(self.problems(), '')
+
     def test_the_way_to_the_other_processors_is_found_in_a_vendors_tree_and_in_linuxs(self):
         # the vendor's: the lock is a slice of a syscon block, the mailbox is a "qmp-mbox"
         vendor = '''/ {
@@ -2673,6 +2722,32 @@ class Repository(unittest.TestCase):
         self.assertIn('.lpi_tlmm = 0x07760000', synth_table)
         self.assertIn('.wakeup_reg = 0x0f1a4008', synth_table)
         self.assertIn('HAKIOS_HAS_MIC_WCD9395', synth_table)
+
+    def test_infiniti_pcie_wcn7861_schema(self):
+        socs, loaded = boards.load()
+        if 'infiniti' not in loaded:
+            self.skipTest('infiniti device package not installed')
+        self.assertIn('pcie-wcn7861', loaded['infiniti']['features'])
+        pcie_soc = socs['infiniti']['pcie']
+        self.assertEqual(pcie_soc['parf'], 0x01c00000)
+        self.assertEqual(pcie_soc['phy'], 0x01c06000)
+        self.assertEqual(pcie_soc['tcsr_clkref'], 0x01fd5044)
+        self.assertEqual(pcie_soc['dbi'], 0x40000000)
+        self.assertEqual(pcie_soc['atu'], 0x40001000)
+        self.assertEqual(pcie_soc['cfg'], 0x40100000)
+        self.assertEqual(pcie_soc['mem32'], 0x40300000)
+        self.assertEqual(pcie_soc['mem32_size'], 0x03d00000)
+        pcie_board = loaded['infiniti']['pcie']
+        self.assertEqual(pcie_board['wlan_en'], 16)
+        self.assertEqual(pcie_board['sw_ctrl'], 18)
+        self.assertEqual(pcie_board['wlan_sw_ctrl'], 19)
+        self.assertEqual(pcie_board['perst'], 102)
+        self.assertEqual(pcie_board['clkreq'], 103)
+        self.assertEqual(pcie_board['wake'], 104)
+        table = boards.table_text(socs, loaded)
+        self.assertIn('HAKIOS_HAS_PCIE_WCN7861', table)
+        self.assertIn('.parf = 0x01c00000, .phy = 0x01c06000, .tcsr_clkref = 0x01fd5044,', table)
+        self.assertIn('.perst = 102, .clkreq = 103, .wake = 104, .wired = 1,', table)
 
 
 if __name__ == '__main__':

@@ -73,6 +73,7 @@ enum {
 	HAKIOS_HAS_SPEAKER_TFA9865 = 1u << 25,  /* two NXP TFA9865 smart amplifiers on I2C (board/speaker_tfa9865.c, board/sound.c) */
 	HAKIOS_HAS_GPU_GEN8        = 1u << 26,  /* an Adreno of the Gen8 family (e.g. Adreno 840v2) behind a GMU (board/adreno.c, gpu=1) */
 	HAKIOS_HAS_MIC_WCD9395     = 1u << 27,  /* WCD9395 codec over SoundWire v2.0.2 on SM8850 LPASS (board/mic_wcd9395.c) */
+	HAKIOS_HAS_PCIE_WCN7861    = 1u << 28,  /* SM8850 PCIe RC0 + WCN7861 17cb:110e (board/pcie.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -463,6 +464,25 @@ struct hakios_board {
 		uint32_t tsens[HAKIOS_TSENS_MAX];       /* the TSENS controllers' readings, 0: none */
 		uint32_t floor_mhz[HAKIOS_CPU_GROUPS];  /* the slowest each group of cores is held back to */
 	} thermal;
+
+	/* PCIe RC0 + WCN7861 (soc: pcie { }; board: pcie { }) */
+	struct {
+		uint32_t parf;              /* PARF wrapper MMIO base (e.g. 0x01c00000) */
+		uint32_t phy;               /* QMP Gen3x2 PHY MMIO base (e.g. 0x01c06000) */
+		uint32_t tcsr_clkref;       /* TCSR_PCIE_0_CLKREF_EN phys addr (e.g. 0x01fd5044) */
+		uint32_t dbi;               /* DW RC DBI base (e.g. 0x40000000) */
+		uint32_t atu;               /* DW RC iATU base (e.g. 0x40001000) */
+		uint32_t cfg;               /* Outbound CFG0 window base (e.g. 0x40100000) */
+		uint32_t mem32;             /* Outbound MEM32 window base (e.g. 0x40300000) */
+		uint32_t mem32_size;        /* Outbound MEM32 window size (e.g. 0x03d00000) */
+		uint16_t wlan_en;           /* TLMM WLAN_EN pin (e.g. 16) */
+		uint16_t sw_ctrl;           /* TLMM SW_CTRL pin (e.g. 18) */
+		uint16_t wlan_sw_ctrl;      /* TLMM WLAN_SW_CTRL pin (e.g. 19) */
+		uint16_t perst;             /* TLMM PERST# pin (e.g. 102) */
+		uint16_t clkreq;            /* TLMM CLKREQ# pin (e.g. 103) */
+		uint16_t wake;              /* TLMM WAKE# pin (e.g. 104) */
+		uint8_t  wired;             /* 1: board pcie { } is present */
+	} pcie;
 };
 
 /* The board this kernel runs on; NULL when the loader named none, or one the table has not got. */
@@ -498,6 +518,11 @@ bool hakios_bt_uart_busy(void);
 
 /* Stop bt_host.c TX/RX workers and clear controller before UART teardown/quiesce. */
 void hakios_bt_host_quiesce(void);
+
+/* SM8850 PCIe RC0 + WCN7861 (drivers/board/pcie.c). */
+void hakios_pcie_init(void);
+void hakios_pcie_stop(void);
+void hakios_pcie_quiesce(void);
 
 /* Unpack Apple 'l10r' (MTLPixelFormatBGR10A2Unorm: B10[9:0], G10[19:10], R10[29:20], A2[31:30]) to 8-bit BGRA. */
 static inline uint32_t

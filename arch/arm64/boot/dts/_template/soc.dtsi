@@ -234,4 +234,16 @@
 		mailbox = <0>;                  // mailbox's physical base
 		doorbell = <0>;                 // aligned register offset inside the mailbox page
 	};
+
+	// PCIe Gen3x2 root complex 0 blocks, for the feature "pcie-wcn7861" (SM8850 PCIe RC0 + WCN7861).
+	pcie {
+		parf = <0x01c00000>;            // Qualcomm PARF wrapper MMIO base (qcom,pcie@1c00000, reg "parf")
+		phy = <0x01c06000>;             // QMP Gen3x2 PCIe PHY MMIO base (phy@1c06000)
+		tcsr-clkref = <0x01fd5044>;     // TCSR_PCIE_0_CLKREF_EN physical register address
+		dbi = <0x40000000>;             // DesignWare PCIe RC DBI base (reg "dbi")
+		atu = <0x40001000>;             // DesignWare PCIe RC iATU base (reg "atu")
+		cfg = <0x40100000>;             // outbound CFG0/CFG1 config space window base (reg "config")
+		mem32 = <0x40300000>;           // outbound 32-bit memory window base (ranges)
+		mem32-size = <0x03d00000>;      // outbound 32-bit memory window size (ranges)
+	};
 };

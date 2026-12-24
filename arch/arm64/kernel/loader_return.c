@@ -42,6 +42,9 @@
 extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
 #endif
+#if defined(GENERIC_PSCI_SMP)
+extern void psci_system_reset(void);
+#endif
 
 void loader_log_putc(char c);
 void loader_return(void);
@@ -72,6 +75,8 @@ extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
 extern void hakios_mic_quiesce(void);
 extern void hakios_bt_uart_quiesce(void);
+extern void hakios_pcie_stop(void);
+extern void hakios_pcie_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_ufs_close(void);
 extern void hakios_virtio_net_quiesce(void);
@@ -79,6 +84,9 @@ extern void hakios_virtio_input_quiesce(void);
 extern void hakios_virtio_sound_quiesce(void);
 extern void hakios_virtio_blk_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* bsd/dev/board/ufs.c: the data volume into the flash */
+extern void console_suspend(void);             /* osfmk/console/serial_console.c */
+static void hv_wdt_feed(void);
+static bool hv_wdt_hard_deadline_exceeded(void);
 void loader_checkpoint(uint64_t n);
 
 /*
@@ -329,6 +337,38 @@ loader_log_line(const char *line)
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
 	__builtin_arm_wsr64("DAIF", daif);
+}
+
+/*
+ * Push the active part of loader_log and its cursors to PoC so a watching loader
+ * ("fastboot oem log" or a post-hang dump) sees recent breadcrumbs even if the
+ * next teardown step stalls or resets the core.
+ */
+static void
+loader_log_flush_cache(void)
+{
+	uint32_t len = os_atomic_load(&loader_log_len, relaxed);
+
+	if (os_atomic_load(&loader_log_wrapped, relaxed) && len < LOADER_LOG_HEAD + LOADER_LOG_RING) {
+		len = LOADER_LOG_HEAD + LOADER_LOG_RING;
+	}
+	if (len > LOADER_LOG_SIZE) {
+		len = LOADER_LOG_SIZE;
+	}
+	for (uintptr_t p = (uintptr_t)loader_log & ~63UL; p < (uintptr_t)loader_log + len; p += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
+	}
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)&loader_log_len & ~63UL) : "memory");
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)&loader_log_ring_at & ~63UL) : "memory");
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)&loader_log_wrapped & ~63UL) : "memory");
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+loader_log_step(const char *line)
+{
+	loader_log_line(line);
+	loader_log_flush_cache();
 }
 
 static void
@@ -595,13 +635,18 @@ loader_return(void)
 {
 	static bool quiescing;
 
+	loader_log_step("--- loader_return: ufs_close ---\n");
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
+	if (!quiescing) {
+		console_suspend();      /* stop console ring/video-console mirroring before stopping CPUs / masking IRQs */
+	}
 #if defined(GENERIC_PSCI_SMP)
 	/*
 	 * With more than one processor: the others switch themselves off first, and the rest of
 	 * this is done by the boot processor, the one the loader gave us. This call comes back
 	 * on that processor only (on another one it has it call loader_return() in its turn).
 	 */
+	loader_log_step("--- loader_return: psci_smp_stop_others ---\n");
 	psci_smp_stop_others();
 #endif
 	/*
@@ -613,11 +658,25 @@ loader_return(void)
 	(void) ml_set_interrupts_enabled(FALSE);
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
+		loader_log_linearize();
+		if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
+		    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
+			loader_log_puts("\n--- panic buffer (reenter) ---\n");
+			for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
+				loader_log_putc(*c);
+			}
+		}
+		loader_log_step("--- loader_return: loader_jump (reenter) ---\n");
 		loader_jump(0, 0);
 		return;
 	}
 	quiescing = true;
+	if (!hv_wdt_hard_deadline_exceeded()) {
+		hv_wdt_feed();          /* give IRQ-off teardown a full watchdog window */
+	}
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
+	loader_log_step("--- loader_return: pcie_quiesce ---\n");
+	hakios_pcie_quiesce();        /* SM8850 PCIe RC0 + WCN7861 link/PERST#/WLAN_EN quiesced if started */
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
@@ -666,6 +725,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+	loader_log_step("\n--- loader_return: loader_jump ---\n");
 	loader_jump(0, 0);
 }
 
@@ -744,6 +804,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	for (const char *c = banner; *c; c++) {
 		loader_log_putc(*c);
 	}
+	loader_log_flush_cache();
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	/* the watched processes once more, as the run ends: what is written now reaches the host in the
 	 * log the loader stages after the return, and the one of ten seconds ago may have been pushed out
@@ -752,10 +813,17 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hk_stack_snapshot();
 	}
 	if (!as_panic) {
+		loader_log_step("--- loader_return_timer: var_save ---\n");
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		loader_log_step("--- loader_return_timer: adreno_stop ---\n");
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		loader_log_step("--- loader_return_timer: pcie_stop ---\n");
+		hakios_pcie_stop();            /* SM8850 PCIe RC0 + WCN7861 Wi-Fi stopped cleanly while threads can still sleep */
+		loader_log_step("--- loader_return_timer: wifi_stop ---\n");
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+		loader_log_step("--- loader_return_timer: adsp_stop ---\n");
 		hakios_adsp_stop();            /* and the audio DSP */
+		loader_log_step("--- loader_return_timer: mpss_stop ---\n");
 		hakios_mpss_stop();            /* and the modem */
 	}
 	/*
@@ -768,6 +836,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 
 		if (!PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu_number() != boot_cpu) {
 			cpu = (uint32_t)boot_cpu;
+			loader_log_step("--- loader_return_timer: cpu_xcall(boot_cpu) ---\n");
 			if (cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
 				for (;;) {
 					delay_for_interval(1000, NSEC_PER_MSEC);
@@ -819,14 +888,26 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
+		int boot_cpu = master_processor->cpu_id;
+
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
+		loader_log_flush_cache();
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
+		hakios_pcie_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();
 		hakios_mpss_stop();
+		if (cpu_number() != boot_cpu) {
+			loader_log_step("--- loader_stop_poll: cpu_xcall(boot_cpu) ---\n");
+			if (cpu_xcall(boot_cpu, loader_return_test, (void *)(uintptr_t)1) == KERN_SUCCESS) {
+				for (;;) {
+					delay_for_interval(1000, NSEC_PER_MSEC);
+				}
+			}
+		}
 		loader_return();
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
@@ -849,10 +930,20 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
  * it from a timer so that a healthy kernel can run for as long as it likes.
  */
 #define VIRT_WDT_PET            0x86000007u
+#define VIRT_WDT_SET_TIME       0x86000008u
 #define HV_WDT_PET_SECONDS      10
+#define HV_WDT_PET_MIN_SECONDS  3
+#define HV_WDT_MIN_MS           15000u
+#define HV_WDT_MAX_MS           120000u
+#define HV_WDT_HW_MAX_MS        65000u          /* hypervisor takes 16 bits of milliseconds (see watchdog.c) */
+#define LOADER_HARD_DEADLINE_GRACE_SECONDS 30u
 
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
+static uint32_t hv_wdt_pet_seconds = HV_WDT_PET_SECONDS;
+static uint64_t hv_wdt_hard_deadline;           /* 0 when loader_return_after == 0 (interactive boot) */
+static uint32_t loader_hard_reset;              /* opt-in boot-arg loader_hard_reset=1 (default 0; off for interactive boots) */
+static bool     hv_wdt_hard_deadline_hit;
 
 #define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
 
@@ -960,6 +1051,58 @@ hv_wdt_feed(void)
 	}
 }
 
+static void
+hv_wdt_set_time(uint32_t ms)
+{
+	if (ms > HV_WDT_HW_MAX_MS) {
+		ms = HV_WDT_HW_MAX_MS;
+	}
+	if (hv_wdt_enabled) {
+		register uint64_t x0 __asm__("x0") = VIRT_WDT_SET_TIME;
+		register uint64_t x1 __asm__("x1") = ms;
+		register uint64_t x2 __asm__("x2") = ms;
+		register uint64_t x3 __asm__("x3") = 0;
+
+		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+		if (x0 != 0) {
+			char line[96];
+
+			snprintf(line, sizeof(line), "hv_wdt: VIRT_WDT_SET_TIME(%u ms) failed: ret=0x%llx\n",
+			    ms, (unsigned long long)x0);
+			loader_log_line(line);
+		}
+		hv_wdt_feed();
+	}
+}
+
+static bool
+hv_wdt_hard_deadline_exceeded(void)
+{
+	uint64_t now = 0;
+
+	if (hv_wdt_hard_deadline == 0) {
+		return false;
+	}
+	clock_get_uptime(&now);
+	if (now < hv_wdt_hard_deadline) {
+		return false;
+	}
+	if (!os_atomic_xchg(&hv_wdt_hard_deadline_hit, true, relaxed)) {
+		loader_log_step("--- loader hard deadline exceeded; stopping heartbeat/WDT ---\n");
+#if defined(GENERIC_PSCI_SMP)
+		if (loader_hard_reset != 0) {
+			loader_log_step("--- loader_hard_reset: calling PSCI SYSTEM_RESET in 2s ---\n");
+			delay_for_interval(2000, NSEC_PER_MSEC);
+			psci_system_reset();
+		}
+#else
+		(void)loader_hard_reset;
+#endif
+	}
+	return true;
+}
+
 /*
  * For the boot processor while the system sleeps (psci_smp_sleep_boot_cpu()), when no thread call runs: the watchdog fed
  * and the heartbeat raised (FEED), as hv_wdt_pet() does, so that neither the hypervisor nor a watching loader takes a
@@ -970,7 +1113,7 @@ bool hakios_sleep_alive(bool feed);
 bool
 hakios_sleep_alive(bool feed)
 {
-	if (feed) {
+	if (feed && !hv_wdt_hard_deadline_exceeded()) {
 		hv_wdt_feed();
 		loader_live.heartbeat++;
 	}
@@ -981,9 +1124,17 @@ hakios_sleep_alive(bool feed)
 static void
 hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-	uint64_t deadline;
+	uint64_t next_deadline;
 
+	if (hv_wdt_hard_deadline_exceeded()) {
+		return;
+	}
 	hv_wdt_feed();
+	clock_interval_to_deadline(hv_wdt_pet_seconds, NSEC_PER_SEC, &next_deadline);
+	if (hv_wdt_hard_deadline != 0 && next_deadline > hv_wdt_hard_deadline) {
+		next_deadline = hv_wdt_hard_deadline;
+	}
+	thread_call_enter_delayed(hv_wdt_call, next_deadline);
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	} else {
@@ -995,16 +1146,40 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		hk_ib_report("first heartbeat");
 	}
 #endif
-
-	clock_interval_to_deadline(HV_WDT_PET_SECONDS, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(hv_wdt_call, deadline);
 }
 
 __startup_func
 static void
 hv_wdt_pet_init(void)
 {
+	uint32_t return_after = 0, wdt_ms = 0;
+
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
+	PE_parse_boot_argn("loader_hard_reset", &loader_hard_reset, sizeof(loader_hard_reset));
+	if (PE_parse_boot_argn("loader_return_after", &return_after, sizeof(return_after)) && return_after > 0) {
+		uint64_t grace_ns = ((uint64_t)return_after + LOADER_HARD_DEADLINE_GRACE_SECONDS) * NSEC_PER_SEC;
+
+		nanoseconds_to_deadline(grace_ns, &hv_wdt_hard_deadline);
+	}
+	if (PE_parse_boot_argn("hv_wdt_ms", &wdt_ms, sizeof(wdt_ms)) && wdt_ms != 0) {
+		uint32_t hw_ms, period;
+
+		if (wdt_ms < HV_WDT_MIN_MS) {
+			wdt_ms = HV_WDT_MIN_MS;
+		} else if (wdt_ms > HV_WDT_MAX_MS) {
+			wdt_ms = HV_WDT_MAX_MS;
+		}
+		/* Qualcomm Haven's VIRT_WDT_SET_TIME takes a 16-bit millisecond value (see arch/arm64/boot/src/watchdog.c). */
+		hw_ms = wdt_ms > HV_WDT_HW_MAX_MS ? HV_WDT_HW_MAX_MS : wdt_ms;
+		period = hw_ms / 3000u;
+		if (period < HV_WDT_PET_MIN_SECONDS) {
+			period = HV_WDT_PET_MIN_SECONDS;
+		} else if (period > HV_WDT_PET_SECONDS) {
+			period = HV_WDT_PET_SECONDS;
+		}
+		hv_wdt_pet_seconds = period;
+		hv_wdt_set_time(hw_ms);
+	}
 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
 	hv_wdt_pet(NULL, NULL);
 }

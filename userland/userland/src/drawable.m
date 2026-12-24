@@ -400,7 +400,7 @@ static const struct rwd_format rwd_formats[] = {
 	{  80, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm" },
 	{  81, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB" },
 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
-	{  94, 'BGRA', 4, 0, "MTLPixelFormatBGR10A2Unorm (kernel BGRA)" },
+	{  94, 'l10r', 4, 0, "MTLPixelFormatBGR10A2Unorm" },
 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
 	/* Integer views, FourCC 0: laid over ANY one-plane surface whose pixels are that many bytes.
 	 * VideoToolbox's transfer kernel (VTMTSComputeFunction1x1) reads and writes a surface's
@@ -626,7 +626,10 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		surface.pixelFormat = fourcc;
 	} else if (surface.pixelFormat == '&w3r' && fourcc == 'w30r') {
 		surface.pixelFormat = fourcc;
+	} else if (want->pixel_format == 94 && surface.pixelFormat == '&BGA') {
+		surface.pixelFormat = 'BGRA';
 	}
+	int fmt94_bgra = (want->pixel_format == 94 && surface.pixelFormat == 'BGRA');
 	if (fourcc == 0) {
 		/* an integer view: the surface's own format only has to have pixels of the same size */
 		static const struct { uint32_t fourcc; unsigned bytes; } sizes[] = {
@@ -647,7 +650,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 			    (char)surface.pixelFormat, have, want->pixel_format, bytes_per_pixel);
 			return NULL;
 		}
-	} else if (surface.pixelFormat != fourcc) {
+	} else if (surface.pixelFormat != fourcc && !fmt94_bgra) {
 		rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is "
 		    "'%c%c%c%c'", id, (char)(surface.pixelFormat >> 24),
 		    (char)(surface.pixelFormat >> 16), (char)(surface.pixelFormat >> 8),
@@ -682,7 +685,11 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	 * per user client -- and then there would be two owners of one surface and only one
 	 * release.
 	 */
-	texture = import(mesa_device, want, (int)id, surface.offset, surface.rowBytes, why,
+	struct rwd_texture_shape import_shape = *want;
+	if (fmt94_bgra) {
+		import_shape.usage |= 0x80000000u; /* RWA_USAGE_SURFACE_BGRA8 */
+	}
+	texture = import(mesa_device, &import_shape, (int)id, surface.offset, surface.rowBytes, why,
 	    why_size);
 	if (texture == NULL) {
 		return NULL;    /* the library wrote the sentence; it names the GPU's own reason */

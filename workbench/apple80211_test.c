@@ -21,6 +21,9 @@ static struct hakios_sta_state state = { .phase = HAKIOS_STA_IDLE };
 static struct hakios_sta_join asked_join;
 static struct hakios_sta_scan asked_scan;
 static unsigned joins, scans, leaves;
+static uint32_t board_features;
+
+bool hakios_board_has(uint32_t feature) { return (board_features & feature) != 0u; }
 
 bool hakios_sta_present(void) { return true; }
 static bool powered = true;
@@ -659,9 +662,11 @@ join_kinds_not_built(void)
 {
 	static const struct { uint16_t upper; const char *said; } refused[] = {
 		{ 0x1000, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1000)" },
+		{ 0x2000, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x2000)" },
 		{ 0x0400, "A JOIN OF WPA2 with a passphrase and SHA-256 (PSK-SHA256) IS REFUSED (authentication 0x400)" },
 		{ 0x1400, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1400)" },
 		{ 0x0004, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x4)" },
+		{ 0x0040, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x40)" },
 		{ 0x0800, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x800)" },
 	};
 	struct apple80211_assoc assoc;
@@ -680,13 +685,17 @@ join_kinds_not_built(void)
 	for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
 		assoc.auth_upper = refused[i].upper;
 		/* (802.1X brings no key of its own: as such a request came, it was taken for an open network) */
-		assoc.key_length = refused[i].upper == 0x0004 || refused[i].upper == 0x0800 ? 0 : 12;
+		assoc.key_length = refused[i].upper == 0x0004 || refused[i].upper == 0x0040 || refused[i].upper == 0x0800 ? 0 : 12;
 		CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL, "%#x refused", refused[i].upper);
 		CHECK(strstr(log_text, refused[i].said) != NULL, "and said: %s", refused[i].said);
 	}
 	CHECK(joins == 1, "none of them reached the station: %u joins", joins);
-	CHECK(strstr(log_text, "secretpass12") == NULL && !printed_has("secretpass12") && strstr(log_text, "home") == NULL,
-	    "neither the passphrase nor the name in the log");
+	CHECK(strstr(log_text, "secretpass12") == NULL && !printed_has("secretpass12"),
+	    "passphrase must never appear in the log");
+	CHECK(strstr(log_text, "apple80211: set_join ssid='home' auth_upper=0x8 key_cipher=10 key_len=12") != NULL,
+	    "set_join entry log missing: %s", log_text);
+	CHECK(strstr(log_text, "apple80211: EVENT_ASSOC_DONE result=1") != NULL,
+	    "EVENT_ASSOC_DONE log missing: %s", log_text);
 	CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == 1, "the join before stays as it went: %d",
 	    answered.req_val);
 
@@ -698,7 +707,7 @@ join_kinds_not_built(void)
 	assoc.auth_upper = 0x0400 | 0x8;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3, "PSK-SHA256 or WPA2: WPA2");
 	/* a kind whose number is not known is left to the station, as before */
-	assoc.auth_upper = 0x2000;
+	assoc.auth_upper = 0x0020;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4, "a kind not known");
 
 	/* a key of a kind the station does not take (WEP's 104 bits): refused, and said */
@@ -724,6 +733,144 @@ capabilities(void)
 	    bits[52 / 8], bits[75 / 8]);
 }
 
+/* driver and hardware name (43 and 44): WCN7861 (Peach) when the board has it, WCN6750 otherwise */
+static void
+driver_name(void)
+{
+	char name[256];
+
+	board_features = 0;
+	for (int32_t type = 43; type <= 44; type++) {
+		memset(name, FILL, sizeof(name));
+		CHECK(request(false, type, name, sizeof(name), NULL) == 0, "default type %d", type);
+		CHECK(strcmp(name, "hakios: ath11k for the WCN6750") == 0, "default name: %s", name);
+	}
+	board_features = HAKIOS_HAS_PCIE_WCN7861;
+	for (int32_t type = 43; type <= 44; type++) {
+		memset(name, FILL, sizeof(name));
+		CHECK(request(false, type, name, sizeof(name), NULL) == 0, "peach type %d", type);
+		CHECK(strcmp(name, "hakios: WCN7861 (Peach)") == 0, "peach name: %s", name);
+	}
+	board_features = 0;
+}
+
+/*
+ * iOS 27 (24B119) 656-byte APPLE80211_IOC_ASSOCIATE ABI:
+ *   - exact "not rats" WPA2-PSK PMK payload (offsets 0x08..0x4c)
+ *   - WPA2/WPA3 transition (0x1008) with passphrase (cipher 10)
+ *   - ad_pmk fallback at 0x1d8/0x1dc when key_len == 0
+ *   - 32-bit ad_auth_upper refusals (0x10000 AKM_24, 0x20000 AKM_25, 0x2000 FT_SAE, 0x0040 8021X)
+ *   - classic 592-byte ASSOCIATE remains 100% compatible alongside it
+ */
+static void
+join_ios27_abi(void)
+{
+	struct apple80211_assoc_v27 v27;
+	struct apple80211_assoc classic;
+	uint8_t pmk[32], pmk_fb[32];
+	static const uint8_t bssid[6] = { 0xde, 0xad, 0xbe, 0xef, 0x27, 0x01 };
+
+	for (unsigned i = 0; i < sizeof(pmk); i++) {
+		pmk[i] = (uint8_t)(0x30u + i);
+		pmk_fb[i] = (uint8_t)(0x80u + i);
+	}
+
+	/* 1. Exact "not rats" iOS 27 656-byte payload with 32-byte PMK (cipher 6) */
+	memset(&v27, 0, sizeof(v27));
+	v27.version = 1;
+	v27.ad_mode = 1;
+	v27.ad_auth_lower = 1;          /* 0x008: Open */
+	v27.ad_auth_upper = 0x8u;       /* 0x00c: WPA2_PSK */
+	v27.ad_ssid_len = 8;            /* 0x010 */
+	memcpy(v27.ad_ssid, "not rats", 8); /* 0x014 */
+	memcpy(v27.ad_bssid, bssid, 6); /* 0x034 */
+	v27.key_version = 1;            /* 0x03c */
+	v27.key_len = 32;               /* 0x040 */
+	v27.key_cipher_type = CIPHER_PMK; /* 0x044 (6) */
+	memcpy(v27.key, pmk, 32);       /* 0x04c */
+
+	CHECK(sizeof(v27) == 656, "v27 size must be 656: %zu", sizeof(v27));
+	CHECK(request(true, 20, &v27, sizeof(v27), NULL) == 0, "iOS 27 not rats PMK join");
+	CHECK(joins == 1 && asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.ssid_length == 8 &&
+	    memcmp(asked_join.ssid, "not rats", 8) == 0 && memcmp(asked_join.bssid, bssid, 6) == 0 &&
+	    asked_join.passphrase_length == 0 && memcmp(asked_join.pmk, pmk, 32) == 0,
+	    "iOS 27 not rats parsed fields mismatch (joins=%u sec=%d ssid_len=%u)", joins, asked_join.security,
+	    asked_join.ssid_length);
+	CHECK(strstr(log_text, "apple80211: set_join ssid='not rats' auth_upper=0x8 key_cipher=6 key_len=32 auth_lower=0x1 bssid=1 len=656") != NULL,
+	    "iOS 27 set_join log mismatch: %s", log_text);
+	CHECK(!printed_has("not rats"), "SSID must not appear in console printf");
+
+	/* 2. WPA2/WPA3 transition (0x1008) with passphrase (cipher 10) */
+	memset(&v27, 0, sizeof(v27));
+	v27.version = 1;
+	v27.ad_auth_lower = 1;
+	v27.ad_auth_upper = 0x1008u;    /* WPA3_SAE | WPA2_PSK */
+	v27.ad_ssid_len = 10;
+	memcpy(v27.ad_ssid, "mixed_wifi", 10);
+	v27.key_version = 1;
+	v27.key_len = 12;
+	v27.key_cipher_type = CIPHER_PASSPHRASE;
+	memcpy(v27.key, "secretpass27", 12);
+	CHECK(request(true, 20, &v27, sizeof(v27), NULL) == 0, "iOS 27 WPA2/WPA3 transition join");
+	CHECK(joins == 2 && asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.ssid_length == 10 &&
+	    memcmp(asked_join.ssid, "mixed_wifi", 10) == 0 && asked_join.passphrase_length == 12 &&
+	    memcmp(asked_join.passphrase, "secretpass27", 12) == 0, "iOS 27 transition passphrase mismatch");
+	CHECK(strstr(log_text, "secretpass27") == NULL && !printed_has("secretpass27"),
+	    "passphrase must NEVER be logged");
+
+	/* 3. ad_pmk fallback at 0x1d8/0x1dc when key_len == 0 and auth_upper has WPA2_PSK */
+	memset(&v27, 0, sizeof(v27));
+	v27.version = 1;
+	v27.ad_auth_lower = 1;
+	v27.ad_auth_upper = 0x8u;
+	v27.ad_ssid_len = 8;
+	memcpy(v27.ad_ssid, "pmk_slot", 8);
+	v27.key_len = 0;
+	v27.ad_pmk_len = 32;
+	memcpy(v27.ad_pmk, pmk_fb, 32);
+	CHECK(request(true, 20, &v27, sizeof(v27), NULL) == 0, "iOS 27 ad_pmk fallback join");
+	CHECK(joins == 3 && asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.passphrase_length == 0 &&
+	    memcmp(asked_join.pmk, pmk_fb, 32) == 0, "iOS 27 ad_pmk fallback mismatch");
+
+	/* 4. 32-bit ad_auth_upper refusals (AKM_24 0x10000, AKM_25 0x20000, FT_SAE 0x2000, 8021X 0x0040) */
+	static const struct { uint32_t upper; const char *expect; } bad32[] = {
+		{ 0x10000u, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x10000)" },
+		{ 0x20000u, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x20000)" },
+		{ 0x02000u, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x2000)" },
+		{ 0x00040u, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x40)" },
+	};
+	for (unsigned i = 0; i < sizeof(bad32) / sizeof(bad32[0]); i++) {
+		memset(&v27, 0, sizeof(v27));
+		v27.version = 1;
+		v27.ad_auth_lower = 1;
+		v27.ad_auth_upper = bad32[i].upper;
+		v27.ad_ssid_len = 8;
+		memcpy(v27.ad_ssid, "not rats", 8);
+		v27.key_len = 12;
+		v27.key_cipher_type = CIPHER_PASSPHRASE;
+		memcpy(v27.key, "neverlogged9", 12);
+		CHECK(request(true, 20, &v27, sizeof(v27), NULL) == EINVAL, "32-bit auth %#x must be refused", bad32[i].upper);
+		CHECK(strstr(log_text, bad32[i].expect) != NULL, "missing refusal log for %#x: %s", bad32[i].upper, log_text);
+	}
+	CHECK(joins == 3, "refused 32-bit auth joins must not reach station (joins=%u)", joins);
+	CHECK(strstr(log_text, "neverlogged9") == NULL, "refused passphrase must not be logged");
+
+	/* 5. Classic 592-byte ASSOCIATE remains 100% compatible alongside 656-byte */
+	memset(&classic, 0, sizeof(classic));
+	classic.version = 1;
+	classic.auth_lower = 1;
+	classic.auth_upper = 0x8u;
+	classic.ssid_length = 7;
+	memcpy(classic.ssid, "classic", 7);
+	classic.key_cipher = CIPHER_PASSPHRASE;
+	classic.key_length = 10;
+	memcpy(classic.key, "classicpwd", 10);
+	CHECK(request(true, 20, &classic, sizeof(classic), NULL) == 0, "classic 592-byte join");
+	CHECK(joins == 4 && asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.ssid_length == 7 &&
+	    memcmp(asked_join.ssid, "classic", 7) == 0 && asked_join.passphrase_length == 10 &&
+	    memcmp(asked_join.passphrase, "classicpwd", 10) == 0, "classic 592-byte join mismatch");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -734,6 +881,7 @@ main(int argc, char **argv)
 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
 		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
+		{ "driver_name", driver_name }, { "join_ios27_abi", join_ios27_abi },
 	};
 
 	if (argc < 2) {

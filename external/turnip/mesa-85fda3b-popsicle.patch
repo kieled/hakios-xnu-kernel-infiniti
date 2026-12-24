@@ -607,7 +607,7 @@ index 47a2fc6..1d33085 100644
  
  enum r3d_type {
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 60ad3a8..37d9184 100644
+index 60ad3a8..b2a6c8f 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -4039,6 +4039,72 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
@@ -699,6 +699,95 @@ index 60ad3a8..37d9184 100644
  }
  
  static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -5595,6 +5664,11 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+       cmd->state.dirty |= TU_CMD_DIRTY_FEEDBACK_LOOPS | TU_CMD_DIRTY_LRZ;
+    }
+ 
++   if (cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches &&
++       cmd->vk.dynamic_graphics_state.feedback_loops) {
++      cmd->state.dirty |= TU_CMD_DIRTY_FEEDBACK_LOOPS;
++   }
++
+    if (pipeline->program.writes_shading_rate !=
+           cmd->state.pipeline_writes_shading_rate ||
+        pipeline->program.reads_shading_rate !=
+@@ -8390,7 +8464,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    /* Early exit if there is nothing to emit, saves CPU cycles */
+    uint32_t dirty = cmd->state.dirty;
+-   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
++   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) &&
++       !BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE))
+       return VK_SUCCESS;
+ 
+    struct tu_tess_params *tess_params = &cmd->state.tess_params;
+@@ -8468,10 +8544,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+-      if (cmd->vk.dynamic_graphics_state.feedback_loops &&
+-          !cmd->state.rp.disable_gmem) {
++   if (cmd->vk.dynamic_graphics_state.feedback_loops &&
++       (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
++        (dirty & (TU_CMD_DIRTY_FEEDBACK_LOOPS | TU_CMD_DIRTY_DRAW_STATE)))) {
++      if (!cmd->state.rp.disable_gmem) {
+          perf_debug(
+             cmd->device,
+             "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
+@@ -8479,6 +8556,29 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+          cmd->state.rp.gmem_disable_reason =
+             "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
+       }
++      if (cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches)
++         cmd->state.rp.sysmem_single_prim_mode = true;
++   }
++
++   bool dirty_prim_mode = false;
++   if (cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches &&
++       (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
++        (dirty & TU_CMD_DIRTY_FEEDBACK_LOOPS))) {
++      enum a6xx_single_prim_mode prim_mode =
++         cmd->vk.dynamic_graphics_state.feedback_loops
++            ? FLUSH_PER_OVERLAP_AND_OVERWRITE
++            : ((cmd->state.raster_order_attachment_access ||
++                TU_DEBUG(RAST_ORDER))
++                  ? FLUSH_PER_OVERLAP
++                  : NO_FLUSH);
++      struct tu_cs prim_cs;
++      cmd->state.prim_order_gmem = tu_cs_draw_state(&cmd->sub_cs, &prim_cs, 2);
++      tu_cs_emit_regs(&prim_cs, GRAS_SC_CNTL(CHIP,
++         .single_prim_mode = prim_mode,
++         .ccusinglecachelinesize = 2,
++      ));
++      dirty_prim_mode = true;
+    }
+ 
+    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+@@ -8560,7 +8660,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+          ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
+          ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
+          (dirty_fs_params ? 1 : 0) +
+-         (dirty_lrz ? 1 : 0);
++         (dirty_lrz ? 1 : 0) +
++         (dirty_prim_mode ? 1 : 0);
+ 
+       if (draw_state_count > 0)
+          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
+@@ -8584,6 +8685,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       if (dirty_lrz) {
+          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
+       }
++      if (dirty_prim_mode) {
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, cmd->state.prim_order_gmem);
++      }
+    }
+ 
+    tu_cs_sanity_check(cs);
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 index 82efb07..1062f49 100644
 --- a/src/freedreno/vulkan/tu_device.cc

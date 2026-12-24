@@ -289,6 +289,21 @@ config MIC_WCD9395
 	  SM8850 LPASS SoundWire v2.0.2 master and WCD9395 codec driver over AudioReach GPR
 	  (board/mic_wcd9395.c, the board's "mic-wcd9395", mic=).
 
+config PCIE_WCN7861
+	bool "SM8850 PCIe RC0 and WCN7861 Wi-Fi radio bring-up"
+	default y
+	select QCOM_TLMM
+	select QCOM_GCC
+	select QCOM_RPMH
+	select QCOM_SMMU
+	help
+	  Qualcomm SM8850 PCIe Gen3x2 root complex (PARF + QMP PHY + DesignWare RC) and
+	  WCN7861 (17cb:110e) link bring-up, apps_smmu/MSI/MHI/BHIe AMSS firmware load,
+	  QMI WLFW handshake, CE/HTC/HTT/WMI control plane, SRNG datapath, WPA2-PSK, and
+	  802.11 station/en0 support (board/pcie.c, board/peach_mhi.c, board/peach_wlfw.c,
+	  board/peach_ce.c, board/peach_wmi.c, board/peach_dp.c, board/peach_wpa.c,
+	  board/peach_sta.c, the board's "pcie-wcn7861", pcie=1..6, wifi=1).
+
 config HAPTIC
 	bool "The vibration motor's driver chip"
 	default y

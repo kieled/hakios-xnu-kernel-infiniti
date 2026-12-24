@@ -29,6 +29,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <kern/locks.h>
 #include <kern/thread_call.h>
+#include <os/atomic_private.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -202,6 +203,22 @@ surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
 {
 	for (uintptr_t line = (uintptr_t) from & ~(uintptr_t) 63; line < (uintptr_t) from + bytes; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/*
+ * Clean CPU writes to Point of Coherency (DRAM) without invalidating CPU cache lines, so the GPU sees
+ * pixels written under an IOSurface write lock while the CPU keeps warm lines for subsequent reads.
+ */
+static void
+surfaceMemoryClean(const void * from, vm_size_t bytes)
+{
+	if (bytes == 0) {
+		return;
+	}
+	for (uintptr_t line = (uintptr_t) from & ~(uintptr_t) 63; line < (uintptr_t) from + bytes; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
@@ -1089,7 +1106,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				return NULL;
 			}
 			memcpy(s->snapshot->getBytesNoCopy(), s->kpixels, alloc);
-			s->snapshotSeed = s->shared()->seed;
+			s->snapshotSeed = os_atomic_load(&s->shared()->seed, acquire);
 		}
 	}
 
@@ -1138,8 +1155,15 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 
 	struct minisurf_shared * sh = s->shared();
 	sh->registryID = 0x100000000ULL + sid;
-	sh->seed = 1;
+	os_atomic_store(&sh->seed, 1u, release);
 	sh->valuesSeed = 1;
+	os_atomic_store(&s->drawn, 0u, release);
+	os_atomic_store(&s->drawnRing[0], 0u, release);
+	os_atomic_store(&s->drawnRing[1], 0u, release);
+	os_atomic_store(&s->cpuSynced, 0u, release);
+	os_atomic_store(&s->cpuSyncedRing[0], 0u, release);
+	os_atomic_store(&s->cpuSyncedRing[1], 0u, release);
+	os_atomic_store(&s->flushedSeed, wrapped == NULL ? 1u : 0u, release);
 	/*
 	 * The ten-bit FourCCs without alpha ('w30r': two bits of padding, not alpha) made BGRA above: whoever made the surface
 	 * still holds it to be what it asked for -- a CVPixelBuffer keeps its own FourCC, and VideoToolbox reads one of 'w30r'
@@ -1457,7 +1481,7 @@ bool
 MiniIOSurface::refreshSnapshot(void)
 {
 	IOLockLock(snapshotLock);
-	uint32_t seed = shared()->seed;
+	uint32_t seed = os_atomic_load(&shared()->seed, acquire);
 	bool changed = writers == 0 && seed != snapshotSeed;
 	if (changed) {
 		memcpy(snapshot->getBytesNoCopy(), kpixels, (size_t) info.allocSize);
@@ -1538,7 +1562,8 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn methodEventRemoveListener(IOExternalMethodArguments * args);
 	void forgetEventWaits(void);
 	static void eventTell(MiniSharedEvent * event, uint64_t value);
-	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking);
+	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking, bool cleaned = false,
+	    uint32_t cleanedSeed = 0);
 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
 
 public:
@@ -3124,7 +3149,8 @@ IOSurfaceRootUserClient::trapDecrementUseCount(void * p1, void * p2, void * p3, 
  * What matters is the seed, which tells readers that the pixels may have changed.
  */
 IOReturn
-IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking)
+IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking, bool cleaned,
+    uint32_t cleanedSeed)
 {
 	struct minisurf_client_ref * ref;
 	uint32_t seed = 0;
@@ -3146,12 +3172,18 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 					ref->writers--;
 				}
 			}
-			sh->seed++;
+			const uint32_t newSeed = os_atomic_load(&sh->seed, acquire) + 1;
+			os_atomic_store(&sh->seed, newSeed, release);
+			if (!locking && cleaned && newSeed == cleanedSeed + 1) {
+				os_atomic_store(&s->flushedSeed, newSeed, release);
+			}
 			if (s->snapshotLock != NULL) {
 				IOLockUnlock(s->snapshotLock);
 			}
+			seed = newSeed;
+		} else {
+			seed = os_atomic_load(&sh->seed, acquire);
 		}
-		seed = sh->seed;
 	}
 	IOLockUnlock(gSurfaceLock);
 	if (ref == NULL) {
@@ -3161,6 +3193,34 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 		copyout(&seed, seedOut, sizeof(seed));
 	}
 	return kIOReturnSuccess;
+}
+
+/*
+ * Clean and invalidate CPU dcache lines for a surface's pixels so subsequent CPU reads see GPU output.
+ * Call ONLY after MiniIOSurfaceDrawn() has already confirmed the GPU fence completed.
+ */
+void
+MiniIOSurfaceSyncForCPU(MiniIOSurface * s)
+{
+	if (s == NULL || s->kpixels == NULL || s->info.allocSize == 0) {
+		return;
+	}
+	const uint32_t d = os_atomic_load(&s->drawn, acquire);
+	const uint32_t r0 = os_atomic_load(&s->drawnRing[0], acquire);
+	const uint32_t r1 = os_atomic_load(&s->drawnRing[1], acquire);
+	if ((r0 == 0 && r1 == 0 && d == 0) ||
+	    (r0 == os_atomic_load(&s->cpuSyncedRing[0], acquire) &&
+	     r1 == os_atomic_load(&s->cpuSyncedRing[1], acquire) &&
+	     d == os_atomic_load(&s->cpuSynced, acquire))) {
+		return;
+	}
+	if (!MiniIOSurfaceDrawn(s, 0)) {
+		return;
+	}
+	surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
+	os_atomic_store(&s->cpuSyncedRing[0], r0, release);
+	os_atomic_store(&s->cpuSyncedRing[1], r1, release);
+	os_atomic_store(&s->cpuSynced, d, release);
 }
 
 /*
@@ -3174,9 +3234,14 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 static void
 surfaceSyncWithGPU(MiniIOSurface * s)
 {
-	const uint32_t fence = s->drawn;
+	const uint32_t d = os_atomic_load(&s->drawn, acquire);
+	const uint32_t r0 = os_atomic_load(&s->drawnRing[0], acquire);
+	const uint32_t r1 = os_atomic_load(&s->drawnRing[1], acquire);
 
-	if (fence == 0 || fence == s->cpuSynced) {
+	if ((r0 == 0 && r1 == 0 && d == 0) ||
+	    (r0 == os_atomic_load(&s->cpuSyncedRing[0], acquire) &&
+	     r1 == os_atomic_load(&s->cpuSyncedRing[1], acquire) &&
+	     d == os_atomic_load(&s->cpuSynced, acquire))) {
 		return;
 	}
 	OSIncrementAtomic64((volatile SInt64 *) &gSurfaceLockSyncs);
@@ -3195,7 +3260,9 @@ surfaceSyncWithGPU(MiniIOSurface * s)
 	if (s->kpixels != NULL) {
 		surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
 	}
-	s->cpuSynced = fence;
+	os_atomic_store(&s->cpuSyncedRing[0], r0, release);
+	os_atomic_store(&s->cpuSyncedRing[1], r1, release);
+	os_atomic_store(&s->cpuSynced, d, release);
 }
 
 IOReturn
@@ -3225,7 +3292,34 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 IOReturn
 IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, false);
+	const uint32_t sid = (uint32_t) (uintptr_t) p1, options = (uint32_t) (uintptr_t) p2;
+	const user_addr_t seedOut = (user_addr_t) (uintptr_t) p3;
+
+	if (!(options & kSurfaceLockReadOnly)) {
+		struct minisurf_client_ref * ref;
+		MiniIOSurface * s = NULL;
+		uint32_t beforeSeed = 0;
+		bool canClean = false;
+
+		IOLockLock(gSurfaceLock);
+		ref = findRef(sid, false);
+		if (ref != NULL && ref->surface != NULL) {
+			s = ref->surface;
+			s->retain();
+			beforeSeed = os_atomic_load(&s->shared()->seed, acquire);
+			canClean = s->kpixels != NULL && s->snapshot == NULL && s->info.allocSize != 0;
+		}
+		IOLockUnlock(gSurfaceLock);
+		if (canClean) {
+			surfaceMemoryClean(s->kpixels, (vm_size_t) s->info.allocSize);
+		}
+		IOReturn ret = lockCommon(sid, options, seedOut, false, canClean, beforeSeed);
+		if (s != NULL) {
+			s->release();
+		}
+		return ret;
+	}
+	return lockCommon(sid, options, seedOut, false);
 }
 
 /*

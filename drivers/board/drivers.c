@@ -183,6 +183,13 @@ hakios_drivers_init(void)
 	if (CONFIG_BT_WCN6750 && !hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN_UART)) {
 		hakios_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
 	}
+	if (hakios_board_has(HAKIOS_HAS_PCIE_WCN7861)) {
+		if (CONFIG_PCIE_WCN7861) {
+			hakios_pcie_init();  /* boot-arg pcie=N: SM8850 PCIe RC0 + WCN7861 bring-up */
+		} else {
+			hakios_say("pcie: this board's PCIe WCN7861 has no driver in this kernel (CONFIG_PCIE_WCN7861)\n");
+		}
+	}
 
 	/* storage that is not the phone's own */
 	if (CONFIG_VIRTIO_BLK) {

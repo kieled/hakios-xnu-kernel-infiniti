@@ -27,6 +27,8 @@
 #include <kern/thread_call.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <machine/machine_routines.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -44,6 +46,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void loader_log_line(const char * line);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -1921,7 +1924,7 @@ IOMobileFramebuffer::flipQuiesce(void)
 			}
 		}
 		if (!quiesced) {
-			IOLog("MiniIOMobileFramebuffer: flipQuiesce: firmware framebuffer did not latch within 100 ms\n");
+			loader_log_line("MiniIOMobileFramebuffer: flipQuiesce: firmware framebuffer did not latch within 100 ms\n");
 		}
 	}
 	fBase = fFlipVirt[0];
@@ -1989,7 +1992,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	 * The surface it came from and the low bits of its last GPU submission ride in the time's top bits -- a run is far
 	 * shorter than 2^40 ns -- for telling which buffer a frame that flickers was: tools/recording.py writes them to tags.txt
 	 */
-	frame->nanoseconds = (since_start & ((1ull << 40) - 1)) | (uint64_t) (s->sid & 0xffff) << 40 | (uint64_t) (s->drawn & 0xff) << 56;
+	frame->nanoseconds = (since_start & ((1ull << 40) - 1)) | (uint64_t) (s->sid & 0xffff) << 40 | (uint64_t) (os_atomic_load(&s->drawn, acquire) & 0xff) << 56;
 	to = (uint8_t *) (frame + 1);
 	/* (a frame of another surface than the first, smaller, or one whose rows are not in its memory: not recorded) */
 	if (header->width == 0 || header->height == 0 ||
@@ -2539,11 +2542,11 @@ IOMobileFramebuffer::copyBackBuffer(void)
 
 /* A layer whose rows would be read past its surface's memory (MiniIOSurface::holds()): said, a few times, and not drawn. */
 static void
-outside(MiniIOSurface * s, const char * what)
+outside(MiniIOSurface * s, const char * what, bool quiescing)
 {
 	static unsigned told;
 
-	if (told++ < 8) {
+	if (!quiescing && ml_get_interrupts_enabled() && told++ < 8) {
 		IOLog("MiniIOMobileFramebuffer: %s of surface %u (%ux%u, %u bytes a row, at %u of %u bytes) would be read past its "
 		    "memory: not drawn\n", what, s->sid, s->info.width, s->info.height, s->info.bytesPerRow, s->info.offset,
 		    s->info.allocSize);
@@ -2621,7 +2624,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 
 		if (!s->holds(luma->offset + (uint64_t) (sy + sh - 1) * luma->bytesPerRow, (uint64_t) (sx + sw)) ||
 		    !s->holds(chroma->offset + chroma_row * chroma->bytesPerRow, chroma_bytes)) {
-			outside(s, "a YCbCr layer");
+			outside(s, "a YCbCr layer", fFlipQuiescing);
 			return false;
 		}
 	}
@@ -2687,7 +2690,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	}
 	/* (the rows read are in the surface's memory: its last row's last pixel, four bytes a pixel, is) */
 	if (!s->holds((uint64_t) (sy + sh - 1) * s->info.bytesPerRow, (uint64_t) (sx + sw) * 4)) {
-		outside(s, "a layer");
+		outside(s, "a layer", fFlipQuiescing);
 		return;
 	}
 	/* the rectangle on the panel, and the part of it that is on the panel: none, nothing is drawn */
@@ -2708,25 +2711,29 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	}
 	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
 	if (filter && fBlendRowSize < (uint32_t) sw) {
-		if (fBlendRow != NULL) {
-			IODelete(fBlendRow, uint32_t, fBlendRowSize);
-		}
-		for (unsigned i = 0; i + 1 < fThreads; i++) {
-			if (fHelperBlend[i] != NULL) {
-				IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
-			}
-		}
-		fBlendRowSize = (uint32_t) sw;
-		fBlendRow = IONew(uint32_t, fBlendRowSize);
-		for (unsigned i = 0; i + 1 < fThreads; i++) {
-			fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);
-			if (fHelperBlend[i] == NULL && fBlendRow != NULL) {
+		if (fFlipQuiescing || !ml_get_interrupts_enabled()) {
+			filter = false;
+		} else {
+			if (fBlendRow != NULL) {
 				IODelete(fBlendRow, uint32_t, fBlendRowSize);
-				fBlendRow = NULL;
 			}
-		}
-		if (fBlendRow == NULL) {
-			fBlendRowSize = 0;
+			for (unsigned i = 0; i + 1 < fThreads; i++) {
+				if (fHelperBlend[i] != NULL) {
+					IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
+				}
+			}
+			fBlendRowSize = (uint32_t) sw;
+			fBlendRow = IONew(uint32_t, fBlendRowSize);
+			for (unsigned i = 0; i + 1 < fThreads; i++) {
+				fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);
+				if (fHelperBlend[i] == NULL && fBlendRow != NULL) {
+					IODelete(fBlendRow, uint32_t, fBlendRowSize);
+					fBlendRow = NULL;
+				}
+			}
+			if (fBlendRow == NULL) {
+				fBlendRowSize = 0;
+			}
 		}
 	}
 	filter = filter && fBlendRow != NULL;
@@ -2978,15 +2985,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
-		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
+		uint32_t curDrawn = os_atomic_load(&s->drawn, acquire);
+		if (slot < SHOWN_SLOTS && fShown[slot].drawn == curDrawn && curDrawn != 0) {
 			uint64_t waitedUs = 0;
 
-			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+			while ((curDrawn = os_atomic_load(&s->drawn, acquire)) == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
 				delay_for_interval(200, NSEC_PER_USEC);
 				waitedUs += 200;
 			}
 			fStatStale++;
-			if (s->drawn == fShown[slot].drawn) {
+			if (curDrawn == fShown[slot].drawn) {
 				fStatStaleShown++;
 			}
 		}
@@ -2994,7 +3002,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			slot = fShownNext++ % SHOWN_SLOTS;
 			fShown[slot].sid = s->sid;
 		}
-		fShown[slot].drawn = s->drawn;
+		fShown[slot].drawn = os_atomic_load(&s->drawn, acquire);
 	}
 	if (fFlipCount != 0 && fGraphics) {
 		pollFlipSettle();
@@ -3196,6 +3204,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+		(void) MiniIOSurfaceDrawn(s, SWAP_GPU_MS);
+		MiniIOSurfaceSyncForCPU(s);
 		if (drawYUV(s, src, dst)) {
 			fOver = true;
 		}
@@ -3283,6 +3293,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			(void) MiniIOSurfaceDrawn(s, SWAP_GPU_MS);
+			MiniIOSurfaceSyncForCPU(s);
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			/*
@@ -3372,7 +3384,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
-			    surfaces[0]->sid, surfaces[0]->drawn);
+			    surfaces[0]->sid, os_atomic_load(&surfaces[0]->drawn, acquire));
 		}
 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
 		/*

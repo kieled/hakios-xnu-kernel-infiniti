@@ -27,7 +27,7 @@
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, speaker-tfa9865,
 	// haptic-aw86927, haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c, camera-sm7325,
-	// wifi-wcn6750, mic-wcd938x, mic-wcd9395, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// wifi-wcn6750, mic-wcd938x, mic-wcd9395, pcie-wcn7861, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -366,5 +366,17 @@
 	// bt-wcn6750 {
 		// serial-engine = <0x0099c000>; // the UART's serial engine (qupv3_se7_4uart, qcom,qup_uart@99c000)
 		// wrapper = <0x009c0000>;       // that engine's QUP wrapper (qupv3_0, qcom,wrapper-core)
+	// };
+
+	// PCIe RC0 + WCN7861 wiring, for the feature "pcie-wcn7861" (drivers/board/pcie.c): the TLMM control
+	// and sideband GPIOs for the radio and root complex. pcie=1 inspects; pcie=2 brings up the link and
+	// identifies WCN7861 (17cb:110e).
+	// pcie {
+		// wlan-en = <16>;              // TLMM WLAN_EN pin (active high)
+		// sw-ctrl = <18>;              // TLMM SW_CTRL input pin (shared with BT)
+		// wlan-sw-ctrl = <19>;         // TLMM WLAN_SW_CTRL pin
+		// perst = <102>;               // TLMM PCIe PERST# pin (active low)
+		// clkreq = <103>;              // TLMM PCIe CLKREQ# pin (function 1)
+		// wake = <104>;                // TLMM PCIe WAKE# pin
 	// };
 };

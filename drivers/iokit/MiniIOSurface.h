@@ -144,8 +144,11 @@ public:
 	IOLock *                        snapshotLock;   /* serializes a new write lock with the snapshot copy */
 	uint32_t                        writers;
 	bool                            refreshSnapshot(void);
-	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
-	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
+	volatile uint32_t               drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	volatile uint32_t               drawnRing[2];   /* per-ring last GPU submission (ring 0 / ring 1) for 2-ring preemption */
+	volatile uint32_t               cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
+	volatile uint32_t               cpuSyncedRing[2];
+	volatile uint32_t               flushedSeed;    /* shared()->seed last cleaned from CPU dcache to DRAM */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the
@@ -234,6 +237,8 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/* Clean+invalidate CPU cache lines for a surface's pixels after MiniIOSurfaceDrawn() confirmed GPU completion. */
+void            MiniIOSurfaceSyncForCPU(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*

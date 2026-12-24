@@ -157,6 +157,7 @@ bool hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphra
  * in bsd/dev/board/adreno.c. One caller at a time.
  */
 bool hakios_gpu_ready(void);
+bool hakios_gpu_preempt_active(void);
 bool hakios_gpu_parameter(uint32_t which, uint64_t *value);
 uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);

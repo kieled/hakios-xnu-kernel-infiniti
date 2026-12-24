@@ -39,6 +39,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `speaker-tfa9865` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function` | `speaker_probe=N looks; sound=N with adsp=1` |
 | `gpu-gen8` | `adreno { }`; `clocks { }`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `hang-cycles`, `speed-fuse`, `highest-bank-bit`, `speeds-khz`, `speed-levels`, `default-speed`, `zap-memory`, `zap-size` | `gpu=1` |
 | `mic-wcd9395` | `pins { }`; `lpass { }`: `rx-macro`, `swr2`, `swr1`, `lpi-tlmm`, `wakeup-reg` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
+| `pcie-wcn7861` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`; `pcie { }` | `pcie { }`: `wlan-en`, `sw-ctrl`, `wlan-sw-ctrl`, `perst`, `clkreq`, `wake` | `pcie=1 looks; pcie=2 brings up link and identifies WCN7861` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

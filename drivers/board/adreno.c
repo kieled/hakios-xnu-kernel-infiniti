@@ -6030,6 +6030,12 @@ hakios_gpu_ready(void)
 	return gpu_kept;
 }
 
+bool
+hakios_gpu_preempt_active(void)
+{
+	return os_atomic_load(&gen8_preempt_on, acquire);
+}
+
 /*
  * The 3D core's clock now, as the SoC's frequency counter measures it, in MHz (28 ms, asleep); 0 when the GPU is
  * not up or its core has no power. For board/thermal.c's lines: the core's speed is the GMU's to set, and a GPU
@@ -6390,7 +6396,14 @@ struct g8_cp_smmu_info {
 enum { G8_PREEMPT_NONE, G8_PREEMPT_START, G8_PREEMPT_FINISH, G8_PREEMPT_TRIGGERED, G8_PREEMPT_FAULTED };
 
 static uint32_t gpu8_preempt_arg = 0;   /* boot-arg gpu8_preempt=1 (or 2 for SMMU info); default 0 (safe opt-in) */
-static uint32_t gpu8_preempt_ib = 1;    /* boot-arg gpu8_preempt_ib=1: mid-submission IB1LIST markers */
+/*
+ * boot-arg gpu8_preempt_ib=1: mid-submission IB1LIST markers (default 0).
+ * g8_preempt_trigger() uses G8_SWITCH_SKIP_SAVE_RESTORE (NON_PRIV_SAVE_ADDR /
+ * GMEM_SAVE_RESTORE_ADDR unprogrammed), so mid-IB1-list preemption risks
+ * clobbering live pipeline/blend/GMEM state; default 0 switches rings cleanly
+ * at end-of-submission CP_CONTEXT_SWITCH_YIELD (g8_ring_yield(1)).
+ */
+static uint32_t gpu8_preempt_ib = 0;
 static uint32_t gpu8_preempt_post = 1;  /* boot-arg gpu8_preempt_post=1: perfctr SRAM clear postamble */
 static struct gpu_block g8_core_record[G8_PREEMPT_RINGS], g8_core_smmu_info, g8_core_postamble;
 static uint32_t g8_postamble_words;

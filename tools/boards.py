@@ -115,6 +115,8 @@ SOC_SCHEMA = {
               'lpi': (int, False), 'lpi_slew': (int, False), 'swr_tx_pins': ([int], False), 'swr_tx_slew': ([int], False),
               'rx_macro': (int, False), 'swr2': (int, False), 'swr1': (int, False),
               'lpi_tlmm': (int, False), 'wakeup_reg': (int, False)},
+    'pcie': {'parf': (int, True), 'phy': (int, True), 'tcsr_clkref': (int, True), 'dbi': (int, True),
+             'atu': (int, True), 'cfg': (int, True), 'mem32': (int, True), 'mem32_size': (int, True)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True)},
@@ -192,6 +194,8 @@ BOARD_SCHEMA = {
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
+    'pcie': {'wlan_en': (int, True), 'sw_ctrl': (int, True), 'wlan_sw_ctrl': (int, True),
+             'perst': (int, True), 'clkreq': (int, True), 'wake': (int, True)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
@@ -218,6 +222,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'mic-wcd9395': ('pins', 'lpass'),
+                 'pcie-wcn7861': ('pins', 'clocks', 'rpmh', 'smmu', 'pcie'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9865': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
@@ -251,14 +256,15 @@ FEATURE_BOOTARGS = {
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
     'mic-wcd9395': 'mic=N with adsp=1',
+    'pcie-wcn7861': 'pcie=1 looks; pcie=2 brings up link and identifies WCN7861',
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
-PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
+PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'pcie')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'gpu-gen8': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'speaker-tfa9865': 'speaker', 'mic-wcd938x': 'mic', 'mic-wcd9395': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'speaker-tfa9865': 'speaker', 'mic-wcd938x': 'mic', 'mic-wcd9395': 'mic', 'pcie-wcn7861': 'pcie', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics': 'touch', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
@@ -779,6 +785,18 @@ def load_soc(path, problems):
             if key in display and isinstance(display[key], int) and not isinstance(display[key], bool) and \
                     not 0 <= display[key] <= 31:
                 problems.add(f'{shown(path)} [display]', f'{key} is a CTL_FLUSH bit index, 0 to 31')
+    pcie = data.get('pcie')
+    if isinstance(pcie, dict):
+        for key in ('parf', 'phy', 'dbi', 'atu', 'cfg', 'mem32', 'mem32_size'):
+            val = pcie.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and (val == 0 or val & 0xfff):
+                problems.add(f'{shown(path)} [pcie]', f'{key} is a nonzero page-aligned address or size')
+        tcsr = pcie.get('tcsr_clkref')
+        if isinstance(tcsr, int) and not isinstance(tcsr, bool) and (tcsr == 0 or tcsr & 3):
+            problems.add(f'{shown(path)} [pcie]', 'tcsr_clkref is a nonzero 4-byte aligned register address')
+        if all(isinstance(pcie.get(k), int) and not isinstance(pcie.get(k), bool) for k in ('mem32', 'mem32_size')) and \
+                pcie['mem32'] + pcie['mem32_size'] > 0x100000000:
+            problems.add(f'{shown(path)} [pcie]', 'mem32 + mem32_size overflows 32 bits')
     return data
 
 
@@ -1044,6 +1062,11 @@ def load(problems=None):
             problems.add(rel, 'feature "gpu-a660" needs a nonzero pdc in [adreno] of soc.dtsi')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
+        pcie = data.get('pcie')
+        if pcie is not None:
+            wires = [pcie[key] for key in ('wlan_en', 'sw_ctrl', 'wlan_sw_ctrl', 'perst', 'clkreq', 'wake')]
+            if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+                problems.add(f'{rel} [pcie]', 'wlan_en, sw_ctrl, wlan_sw_ctrl, perst, clkreq and wake are six different pins of the SoC, 0 to 255')
         radio = data.get('wifi')
         if radio is not None:
             if radio['radio_model'] not in (0, 1):
@@ -1496,6 +1519,25 @@ def table_text(socs, boards):
                 f'\t\t\t.floor_mhz = {{ {floors} }},',
                 '\t\t},',
             ]
+        pcie_soc, pcie_board = soc.get('pcie'), board.get('pcie')
+        if pcie_soc or pcie_board:
+            out.append('\t\t.pcie = {')
+            if pcie_soc:
+                out += [
+                    f'\t\t\t.parf = {pcie_soc["parf"]:#010x}, .phy = {pcie_soc["phy"]:#010x}, '
+                    f'.tcsr_clkref = {pcie_soc["tcsr_clkref"]:#010x},',
+                    f'\t\t\t.dbi = {pcie_soc["dbi"]:#010x}, .atu = {pcie_soc["atu"]:#010x}, '
+                    f'.cfg = {pcie_soc["cfg"]:#010x},',
+                    f'\t\t\t.mem32 = {pcie_soc["mem32"]:#010x}, .mem32_size = {pcie_soc["mem32_size"]:#010x},',
+                ]
+            if pcie_board:
+                out += [
+                    f'\t\t\t.wlan_en = {pcie_board["wlan_en"]}, .sw_ctrl = {pcie_board["sw_ctrl"]}, '
+                    f'.wlan_sw_ctrl = {pcie_board["wlan_sw_ctrl"]},',
+                    f'\t\t\t.perst = {pcie_board["perst"]}, .clkreq = {pcie_board["clkreq"]}, '
+                    f'.wake = {pcie_board["wake"]}, .wired = 1,',
+                ]
+            out.append('\t\t},')
         out.append('\t},')
     bits = dict(feature_bits())
     names = ', '.join(c_string(bits.get(bit, '?')) for bit in range(max(bits) + 1))

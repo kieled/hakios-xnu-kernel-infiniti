@@ -110,6 +110,7 @@ enum hakios_sta_event {
 /* ---- the station side ---- */
 void     hakios_sta_attach(const struct hakios_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
 void     hakios_sta_lost(int error);                                   /* the network joined is gone by itself */
+bool     hakios_sta_scan_should_abort(void);                           /* join/leave/power/detach queued during scan */
 
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     hakios_sta_present(void);

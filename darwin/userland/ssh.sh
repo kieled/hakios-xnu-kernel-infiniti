@@ -24,17 +24,39 @@ DROPBEAR_SHA256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
 DROPBEAR_URL=https://matt.ucc.asn.au/dropbear/releases/$DROPBEAR.tar.bz2
 MKSH=mksh-R59c
 MKSH_SHA256=77ae1665a337f1c48c61d6b961db3e52119b38e58884d1c89684af31f87bc506
-MKSH_URL=http://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz
+MKSH_URL=https://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz
 KEYS=${SSH_KEYS:-$(cd "$IOS_REPO/.." && pwd)/ssh}
 
 W=$XNUDEPS/build/ssh
 mkdir -p "$W" "$OBJ"
+NCPU=$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)
+sha256_check() { # sha256_check SHA256 FILE
+	if [ "$(uname -s)" = Darwin ] || ! command -v sha256sum > /dev/null 2>&1; then
+		echo "$1  $2" | shasum -a 256 -c -q -
+	else
+		echo "$1  $2" | sha256sum -c --quiet -
+	fi
+}
+file_size() { # file_size FILE
+	if [ "$(uname -s)" = Darwin ]; then
+		stat -f %z "$1"
+	else
+		stat -c %s "$1"
+	fi
+}
+sign_adhoc() { # sign_adhoc FILE
+	if [ -x "$LDID" ]; then
+		"$LDID" -Cadhoc -S "$1"
+	elif [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/codesign ]; then
+		/usr/bin/codesign -f -s - "$1" > /dev/null 2>&1
+	fi
+}
 fetch() { # fetch URL SHA256 FILE
 	if [ ! -f "$W/$3" ]; then
 		curl -sfL --max-time 300 -o "$W/$3.part" "$1" || { echo "ssh.sh: could not download $1" >&2; exit 1; }
 		mv "$W/$3.part" "$W/$3"
 	fi
-	echo "$2  $W/$3" | sha256sum -c --quiet - || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
+	sha256_check "$2" "$W/$3" || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
 }
 fetch "$DROPBEAR_URL" "$DROPBEAR_SHA256" "$DROPBEAR.tar.bz2"
 fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH.tgz"
@@ -67,16 +89,29 @@ EOF
 	# (the Makefile takes localoptions.h from the directory it builds in)
 	mkdir -p host phone
 	cp localoptions.h phone/
+	# (Darwin hosts have no setresgid(); host only builds dropbearconvert)
+	printf '#define DROPBEAR_SVR_DROP_PRIVS 0\n#define DROPBEAR_SVR_MULTIUSER 0\n' > host/localoptions.h
 	(cd host && ../configure --disable-zlib --disable-pam --disable-syslog > ../host.log 2>&1 &&
-		make -s PROGRAMS=dropbearconvert -j"$(nproc)" >> ../host.log 2>&1) || { tail -20 host.log >&2; exit 1; }
+		make -s PROGRAMS=dropbearconvert -j"$NCPU" >> ../host.log 2>&1) || { tail -20 host.log >&2; exit 1; }
 	# (libtomcrypt is an archive: llvm-ar in Darwin's format, with a symbol table ld64 reads -- GNU ar's it does not)
-	(cd phone && CC="$CROSS" CFLAGS=-O2 AR="llvm-ar --format=darwin" RANLIB="llvm-ranlib" ../configure --host=aarch64-apple-darwin --enable-bundled-libtom --disable-zlib \
+	if command -v llvm-ar > /dev/null 2>&1 && command -v llvm-ranlib > /dev/null 2>&1; then
+		CROSS_AR="llvm-ar --format=darwin"
+		CROSS_RANLIB="llvm-ranlib"
+	elif [ "$(uname -s)" = Darwin ]; then
+		CROSS_AR="ar"
+		CROSS_RANLIB="ranlib"
+	else
+		CROSS_AR="llvm-ar --format=darwin"
+		CROSS_RANLIB="llvm-ranlib"
+	fi
+	(cd phone && CC="$CROSS" CFLAGS=-O2 AR="$CROSS_AR" RANLIB="$CROSS_RANLIB" ../configure --host=aarch64-apple-darwin --enable-bundled-libtom --disable-zlib \
 		--disable-pam --disable-harden --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
 		--disable-loginfunc --disable-pututline --disable-pututxline > ../phone.log 2>&1 &&
-		make -s PROGRAMS="dropbear scp" -j"$(nproc)" >> ../phone.log 2>&1) || { tail -20 phone.log >&2; exit 1; }
+		make -s PROGRAMS="dropbear scp" -j"$NCPU" >> ../phone.log 2>&1) || { tail -20 phone.log >&2; exit 1; }
 )
 for p in dropbear scp; do
 	pac_strip "$W/dropbear/phone/$p" "$OBJ/$p"
+	sign_adhoc "$OBJ/$p"
 done
 
 # ---- mksh: /hakios/bin/sh -----------------------------------------------------------------------------
@@ -85,6 +120,7 @@ mkdir -p "$W/mksh"
 tar -xzf "$W/$MKSH.tgz" -C "$W/mksh" --strip-components=1
 (cd "$W/mksh" && CC="$CROSS" CFLAGS=-O2 TARGET_OS=Darwin sh Build.sh -r > build.log 2>&1) || { tail -20 "$W/mksh/build.log" >&2; exit 1; }
 pac_strip "$W/mksh/mksh" "$OBJ/sh"
+sign_adhoc "$OBJ/sh"
 
 # ---- the keys, when this machine has them ----------------------------------------------------------------
 rm -rf "$OBJ/ssh-keys"
@@ -97,5 +133,5 @@ else
 	echo "  ssh: no $KEYS/authorized_keys and ssh_host_ed25519_key: the server is built, and nobody can log in" >&2
 fi
 for p in dropbear scp sh; do
-	echo "  $p: $(file -b "$OBJ/$p" | cut -c1-50), $(stat -c %s "$OBJ/$p") bytes"
+	echo "  $p: $(file -b "$OBJ/$p" | cut -c1-50), $(file_size "$OBJ/$p") bytes"
 done

@@ -464,6 +464,17 @@ K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics; touchscreen=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
+F:	drivers/board/pcie.c
+F:	drivers/board/pcie_phy_sm8850.h
+F:	drivers/board/peach.h
+F:	drivers/board/peach_hw.h
+F:	drivers/board/peach_mhi.c
+F:	drivers/board/peach_wlfw.c
+F:	drivers/board/peach_ce.c
+F:	drivers/board/peach_wmi.c
+F:	drivers/board/peach_dp.c
+F:	drivers/board/peach_wpa.c
+F:	drivers/board/peach_sta.c
 F:	drivers/board/wlfw.c
 F:	drivers/board/lx.c
 F:	drivers/board/sta.c
@@ -478,10 +489,12 @@ F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
 T:	workbench/wifi_driver_test.c
+T:	workbench/pcie_test.c
+T:	workbench/peach_mhi_test.c
 T:	workbench/apple80211_test.c
 T:	workbench/station_test.c
 T:	workbench/lx_test.c
 T:	workbench/lx_base_test.c
 T:	workbench/lx_wpa_test.c
 D:	Documentation/drivers.md
-K:	wifi-wcn6750; wifi=
+K:	wifi-wcn6750, pcie-wcn7861; wifi=, pcie=
