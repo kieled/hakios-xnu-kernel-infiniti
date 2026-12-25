@@ -715,9 +715,9 @@ struct gpu_kept {
 	bool                            unmapFailed;
 };
 #define GPU_KEPT                96
-#define GPU_KEPT_BYTES          (96ull << 20)
-#define GPU_KEPT_GLOBAL_BYTES   (192ull << 20)
-#define GPU_KEPT_MILD_BYTES     (32ull << 20)   /* mild-pressure global kept floor (5%..gpu_trim_low%) */
+#define GPU_KEPT_BYTES          (48ull << 20)
+#define GPU_KEPT_GLOBAL_BYTES   (64ull << 20)
+#define GPU_KEPT_MILD_BYTES     (16ull << 20)   /* mild-pressure global kept floor (5%..gpu_trim_low% or compressor >=75%) */
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it */
 #define GPU_REAP_BUDGET         16              /* max retired BOs reaped per kDrmGemClose ioctl (1 batched TLB flush) */
@@ -736,16 +736,18 @@ static uint64_t gTotalKeptBytes;                        /* global kept bytes acr
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
 #define GPU_SPARE_FROM          (1ull << 20)
 #define GPU_SPARE_TO            (16ull << 20)
-#define GPU_SPARE_BYTES         (64ull << 20)
-#define GPU_SPARE_MILD_BYTES    (16ull << 20)   /* mild-pressure hot spare floor (5%..gpu_trim_low%) */
+#define GPU_SPARE_BYTES         (40ull << 20)
+#define GPU_SPARE_MILD_BYTES    (16ull << 20)   /* mild-pressure hot spare floor (5%..gpu_trim_low% or compressor >=75%) */
 #define GPU_SPARE_MIN_ASKED     2               /* require >= 2 hits before pre-allocating a size class */
 #define GPU_SPARE_SECONDS       45
 #define GPU_SPARE_RUN           256
 #define GPU_SPARE_PRIORITY      20
-#define GPU_TRIM_EVERY          5
+#define GPU_TRIM_EVERY          2
 #define GPU_TRIM_CRITICAL       5               /* critical Jetsam pressure (<5%): drain spares & kept to 0 MB and pause */
-#define GPU_TRIM_LOW            8               /* default soft-trim threshold (kern.hakios.gpu_trim_low) */
-#define GPU_SPARE_RESUME        12              /* default pause-resume hysteresis (kern.hakios.gpu_spare_resume) */
+#define GPU_TRIM_LOW            12              /* default soft-trim threshold (kern.hakios.gpu_trim_low) */
+#define GPU_SPARE_RESUME        16              /* default pause-resume hysteresis (kern.hakios.gpu_spare_resume) */
+#define GPU_COMPRESSOR_MILD     75u             /* compressor fill %: soft-trim pools to 16 MiB + drain MiniIOSurface kept */
+#define GPU_COMPRESSOR_CRITICAL 88u             /* compressor fill %: drain all GPU/IOSurface pools before 98% 0xc cliff */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
 
 static inline uint32_t
@@ -784,7 +786,43 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continua
 extern "C" void thread_deallocate(thread_t thread);
 
 extern "C" unsigned int memorystatus_level;     /* (bsd/kern/kern_memorystatus.c: the memory available, per cent) */
+extern "C" uint32_t c_segment_count, c_segments_limit, c_segment_pages_compressed_limit;
+extern "C" uint32_t vm_compressor_pages_compressed(void);
+extern "C" bool vm_compressor_low_on_space(void);
 extern "C" uint64_t hakios_gpu_trim_all(void);
+
+static inline uint32_t
+gpuCompressorFillPct(void)
+{
+	uint32_t pct = 0;
+
+	if (c_segments_limit != 0) {
+		uint32_t segPct = (uint32_t) (((uint64_t) c_segment_count * 100ull) / c_segments_limit);
+		if (segPct > pct) {
+			pct = segPct;
+		}
+	}
+	if (c_segment_pages_compressed_limit != 0) {
+		uint32_t pagePct = (uint32_t) (((uint64_t) vm_compressor_pages_compressed() * 100ull) /
+		    c_segment_pages_compressed_limit);
+		if (pagePct > pct) {
+			pct = pagePct;
+		}
+	}
+	return pct;
+}
+
+static inline bool
+gpuCompressorMild(void)
+{
+	return gpuCompressorFillPct() >= GPU_COMPRESSOR_MILD;
+}
+
+static inline bool
+gpuCompressorCritical(void)
+{
+	return vm_compressor_low_on_space() || gpuCompressorFillPct() >= GPU_COMPRESSOR_CRITICAL;
+}
 
 static IOBufferMemoryDescriptor *
 gpuMakeMemory(uint64_t size)
@@ -1004,14 +1042,17 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 		 */
 		const uint32_t trimLow = gpuTrimLowLevel();
 		const uint32_t spareResume = gpuSpareResumeLevel();
+		const bool compCrit = gpuCompressorCritical();
+		const bool compMild = compCrit || gpuCompressorMild();
 		uint64_t spareBudget = GPU_SPARE_BYTES;
 
-		if (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_CRITICAL) {
+		if (compCrit || (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_CRITICAL)) {
 			gSparePaused = true;
-		} else if (memorystatus_level == 0 || memorystatus_level >= spareResume) {
+			spareBudget = 0;
+		} else if (!compMild && (memorystatus_level == 0 || memorystatus_level >= spareResume)) {
 			gSparePaused = false;
 		}
-		if (memorystatus_level != 0 && memorystatus_level < trimLow) {
+		if (!compCrit && (compMild || (memorystatus_level != 0 && memorystatus_level < trimLow))) {
 			spareBudget = GPU_SPARE_MILD_BYTES;
 		}
 		struct gpu_spare_size * best = NULL;
@@ -1452,7 +1493,8 @@ spareTrimToLocked(uint64_t capBytes, bool pauseRefill, struct gpu_release_batch 
 	uint64_t projected = gSpareBytes;
 	const bool ready = hakios_gpu_ready();
 
-	if (pauseRefill && memorystatus_level != 0 && memorystatus_level < gpuSpareResumeLevel()) {
+	if (pauseRefill && (gpuCompressorCritical() ||
+	    (memorystatus_level != 0 && memorystatus_level < gpuSpareResumeLevel()))) {
 		gSparePaused = true;
 	}
 	if (capBytes == 0) {
@@ -1566,13 +1608,20 @@ gpuTrim(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unus
 	const uint32_t spareResume = gpuSpareResumeLevel();
 	uint64_t deadline;
 
-	if (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_CRITICAL) {
+	const bool compCrit = gpuCompressorCritical();
+	const bool compMild = compCrit || gpuCompressorMild();
+
+	if (compCrit || (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_CRITICAL)) {
 		(void) MiniIOSurfaceTrimKept();
 		(void) hakios_gpu_trim_all();
-	} else if (memorystatus_level != 0 && memorystatus_level < trimLow) {
-		/* Mild pressure (5%..gpu_trim_low%): trim down to 16 MiB spares + 32 MiB kept without pausing. */
+	} else if (compMild || (memorystatus_level != 0 && memorystatus_level < trimLow)) {
+		/*
+		 * Mild pressure (5%..gpu_trim_low% or VM compressor >=75%): drain idle MiniIOSurface kept
+		 * pool and trim GPU spares/kept down to 16 MiB each without pausing spare refill.
+		 */
 		struct gpu_release_batch batch = {};
 
+		(void) MiniIOSurfaceTrimKept();
 		if (gGPULock != NULL) {
 			IOLockLock(gGPULock);
 			gGPUTrimmed += spareTrimToLocked(GPU_SPARE_MILD_BYTES, false, &batch);
@@ -1598,7 +1647,7 @@ gpuTrim(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unus
 			gpuReleaseFlushUnlocked(&batch);
 		}
 	} else {
-		if (gGPULock != NULL && (memorystatus_level == 0 || memorystatus_level >= spareResume)) {
+		if (gGPULock != NULL && !compMild && (memorystatus_level == 0 || memorystatus_level >= spareResume)) {
 			IOLockLock(gGPULock);
 			if (gSparePaused) {
 				gSparePaused = false;
@@ -2176,10 +2225,11 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 	if (fClosed) {
 		return false;                   /* (the kept ones were given back as the client closed: none is kept after) */
 	}
-	if (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_CRITICAL) {
-		return false;                   /* do not hoard kept buffers under critical memory pressure (<5%) */
+	if (gpuCompressorCritical() || (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_CRITICAL)) {
+		return false;                   /* do not hoard kept buffers under critical memory/compressor pressure */
 	}
-	const uint64_t globalCap = (memorystatus_level != 0 && memorystatus_level < gpuTrimLowLevel()) ?
+	const uint64_t globalCap = (gpuCompressorMild() ||
+	    (memorystatus_level != 0 && memorystatus_level < gpuTrimLowLevel())) ?
 	    GPU_KEPT_MILD_BYTES : GPU_KEPT_GLOBAL_BYTES;
 	if (gTotalKeptBytes + size > globalCap) {
 		return false;                   /* global kept cap reached */

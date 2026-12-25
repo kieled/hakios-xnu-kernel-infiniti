@@ -6633,11 +6633,11 @@ uint32_t hakios_gpu_kept_seconds = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_kept_seconds, 0,
     "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
 
-uint32_t hakios_gpu_trim_low = 8;
+uint32_t hakios_gpu_trim_low = 12;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_trim_low, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_trim_low, 0,
     "memorystatus_level percentage below which GPU spare/kept caches soft-trim to mild floor (critical drain at <5%)");
 
-uint32_t hakios_gpu_spare_resume = 12;
+uint32_t hakios_gpu_spare_resume = 16;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_spare_resume, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_spare_resume, 0,
     "memorystatus_level percentage at or above which paused GPU spare refill resumes");
 

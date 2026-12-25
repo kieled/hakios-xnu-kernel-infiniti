@@ -11,6 +11,7 @@
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
+# WIFI_NETWORK_FILE=FILE: optional local file copied to fw/network (mode 0600, omitted when SHARE=1; never echoed).
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
 RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -311,6 +312,20 @@ if [ -n "$FW_SRC" ] && [ -d "$FW_SRC" ]; then
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
 fi
+# Optional local-only Wi-Fi credentials file (never hardcoded, never echoed; omitted when SHARE=1).
+if [ -n "${WIFI_NETWORK_FILE:-}" ]; then
+	if [ -n "${SHARE:-}" ]; then
+		rm -f "$T/fw/network"
+		echo "  SHARE=1: WIFI_NETWORK_FILE left out"
+	elif [ -r "$WIFI_NETWORK_FILE" ] && [ -s "$WIFI_NETWORK_FILE" ]; then
+		mkdir -p "$T/fw"
+		install -m 0600 "$WIFI_NETWORK_FILE" "$T/fw/network"
+		PLAIN=(--plain fw)
+		echo "  fw/network staged from WIFI_NETWORK_FILE (mode 0600)"
+	else
+		echo "root26-darwin.sh: WIFI_NETWORK_FILE is not a readable non-empty file; skipped" >&2
+	fi
+fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)
 mkdir -p "$T/lib/HakiosAudio.driver"
@@ -546,11 +561,14 @@ APPSTORED_PY
 	printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist\n' >> $T/etc/var.skel
 fi
 
-# Pre-seed Location Services master switch + Weather / WeatherWidget CoreLocation authorization so Weather
-# opens straight past the "Location Services" dead-end prompt on fresh RAM boots. On iOS 27, locationd runs
-# as root (uid 0, gid 0 — no _locationd user in /etc/passwd), reads /private/var/root/Library/Caches/locationd/
-# clients.plist, and mkimage26.py installs staged system apps under /Applications/*.app (NEVER inject
-# libhakios-mescal.dylib into locationd).
+# Pre-seed Location Services preferences and iOS 27 CLAuthorizationDatabase clients.plist so Weather.app
+# opens straight past the "Location Services" prompt on fresh RAM boots. On iOS 27, locationd runs as
+# root (uid 0, gid 0 — no _locationd user in /etc/passwd), reads /private/var/root/Library/Caches/locationd/
+# clients.plist via LocationAuthorizationFramework, and indexes clients by CLClientKeyPath ("i<bundleId>:").
+# MigrationVersionNumber >= 26.0 prevents _internalMigrationRegisterAllClients from purging pre-seeded
+# entries, and SupportedAuthorizationMask=7 (Never|WhenInUse|Always) + Authorization=4 (Always) pre-authorizes
+# Weather without spawning CoreLocationVanillaWhenInUseAuthPromptPlugin (NEVER inject libhakios-mescal.dylib
+# into locationd).
 mkdir -p "$T/var/mobile/Library/Preferences" "$T/var/root/Library/Preferences" "$T/var/root/Library/Caches/locationd"
 python3 - "$T/var/mobile/Library/Preferences/com.apple.locationd.plist" \
     "$T/var/root/Library/Preferences/com.apple.locationd.plist" \
@@ -560,22 +578,33 @@ for prefs_path in (sys.argv[1], sys.argv[2]):
     with open(prefs_path, 'wb') as f:
         plistlib.dump({'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
 clients = {
-    'com.apple.weather': {
-        'Authorized': True,
+    'MigrationVersionNumber': 26.0,
+    'icom.apple.weather:': {
         'Authorization': 4,
+        'AuthorizationUpgradeAvailable': False,
+        'Authorized': True,
         'BundleId': 'com.apple.weather',
         'BundlePath': '/Applications/Weather.app',
+        'CorrectiveCompensationEnabled': 0,
         'Executable': '/Applications/Weather.app/Weather',
-        'Registered': '/Applications/Weather.app/Weather',
+        'IncidentalUseMode': 0,
+        'Registered': True,
+        'SupportedAuthorizationMask': 7,
+        'SuppressShowingInSettings': False,
         'Whitelisted': False,
     },
-    'com.apple.weather.widget': {
-        'Authorized': True,
+    'icom.apple.weather.widget:': {
         'Authorization': 4,
+        'AuthorizationUpgradeAvailable': False,
+        'Authorized': True,
         'BundleId': 'com.apple.weather.widget',
         'BundlePath': '/Applications/Weather.app/PlugIns/WeatherWidget.appex',
         'Executable': '/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget',
-        'Registered': '/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget',
+        'CorrectiveCompensationEnabled': 0,
+        'IncidentalUseMode': 0,
+        'Registered': True,
+        'SupportedAuthorizationMask': 7,
+        'SuppressShowingInSettings': False,
         'Whitelisted': False,
     },
 }

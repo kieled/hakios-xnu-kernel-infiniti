@@ -38,6 +38,10 @@
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;
+extern "C" unsigned int memorystatus_level;
+extern "C" uint32_t c_segment_count, c_segments_limit, c_segment_pages_compressed_limit;
+extern "C" uint32_t vm_compressor_pages_compressed(void);
+extern "C" bool vm_compressor_low_on_space(void);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -194,9 +198,9 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
 #define SURFACE_KEPT_SMALL      16              /* slots [0..15]: < 4 MiB surfaces */
 #define SURFACE_KEPT_BIG        16              /* slots [16..31]: >= 4 MiB surfaces */
 #define SURFACE_KEPT            (SURFACE_KEPT_SMALL + SURFACE_KEPT_BIG)
-#define SURFACE_KEPT_SMALL_MAX  (32u << 20)     /* 32 MiB cap for small (<4 MiB) kept surfaces */
-#define SURFACE_KEPT_BIG_MAX    (64u << 20)     /* 64 MiB cap for big (>=4 MiB) kept surfaces */
-#define SURFACE_KEPT_MAX        (SURFACE_KEPT_SMALL_MAX + SURFACE_KEPT_BIG_MAX) /* 96 MiB hard total cap */
+#define SURFACE_KEPT_SMALL_MAX  (16u << 20)     /* 16 MiB cap for small (<4 MiB) kept surfaces */
+#define SURFACE_KEPT_BIG_MAX    (24u << 20)     /* 24 MiB cap for big (>=4 MiB) kept surfaces */
+#define SURFACE_KEPT_MAX        (SURFACE_KEPT_SMALL_MAX + SURFACE_KEPT_BIG_MAX) /* 40 MiB hard total cap */
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
 #define SURFACE_CLEAR_CHUNK     (1u << 20)      /* 1 MiB L2-friendly zero+writeback slices */
 
@@ -676,10 +680,17 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 	const uint64_t pMaxBytes = isBig ? SURFACE_KEPT_BIG_MAX : SURFACE_KEPT_SMALL_MAX;
 	const uint32_t maxSame = isBig ? 4u : 6u;
 
+	const bool underPressure =
+	    (memorystatus_level != 0 && memorystatus_level < 5u) ||
+	    vm_compressor_low_on_space() ||
+	    (c_segments_limit != 0 && (uint64_t) c_segment_count * 100ull >= (uint64_t) c_segments_limit * 88ull) ||
+	    (c_segment_pages_compressed_limit != 0 &&
+	     (uint64_t) vm_compressor_pages_compressed() * 100ull >= (uint64_t) c_segment_pages_compressed_limit * 88ull);
+
 	if (cap >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
 		OSIncrementAtomic(&gSurfacesNotKept[0]);
 	}
-	if (cap >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 &&
+	if (!underPressure && cap >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 &&
 	    cap <= pMaxBytes && gSurfaceKeptLock != NULL) {
 		int slot = -1;
 		int oldest = -1;

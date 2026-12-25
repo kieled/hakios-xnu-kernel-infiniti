@@ -2405,8 +2405,8 @@ space_unmap_batched_tlbi(void)
 	    "retry flush drained all retired L3 tables");
 
 	/* 6. Sysctl default checks for Sprint 3.4b pressure thresholds */
-	CHECK(hakios_gpu_trim_low == 8u && hakios_gpu_spare_resume == 12u,
-	    "GPU trim thresholds defaulted to 8/12 (got %u/%u)",
+	CHECK(hakios_gpu_trim_low == 12u && hakios_gpu_spare_resume == 16u,
+	    "GPU trim thresholds defaulted to 12/16 (got %u/%u)",
 	    hakios_gpu_trim_low, hakios_gpu_spare_resume);
 	gpu_kept = false;
 }
