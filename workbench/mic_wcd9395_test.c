@@ -570,12 +570,27 @@ wait_driver_done(void)
 	}
 }
 
+static struct hakios_board mic_board;
+
 static void
 setup_infiniti(const char *args)
 {
-	board = "infiniti";
+	board = "phone-keys";
 	boot_args = args;
 	hakios_board_init();
+	mic_board = *hakios_board();
+	mic_board.features |= HAKIOS_HAS_MIC_WCD9395;
+	mic_board.pins.tlmm = TLMM_BASE;
+	mic_board.lpass.va_macro = VA_BASE;
+	mic_board.lpass.tx_macro = TX_BASE;
+	mic_board.lpass.rx_macro = 0x06ac0000u;
+	mic_board.lpass.swr2 = SWR2_BASE;
+	mic_board.lpass.swr1 = 0x06ad0000u;
+	mic_board.lpass.lpi_tlmm = LPI_BASE;
+	mic_board.lpass.wakeup_reg = WAKEUP_ADDR;
+	mic_board.mic.wired = true;
+	mic_board.mic.codec_reset = 161u;
+	found = &mic_board;
 	hakios_mic_wcd9395_init();
 	CHECK(registered_mic_hooks, "hakios_mic_wcd9395_init must register ADSP mic hooks");
 	/* Default pre-existing register state */

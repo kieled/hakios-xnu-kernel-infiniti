@@ -20,8 +20,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    # (the whole job takes three minutes; one that hangs is over in twenty, not in the runner's six hours)
-    timeout-minutes: 20
+    # (the whole job takes around twenty minutes with all host + qemu-aarch64 suites; cap at thirty)
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:

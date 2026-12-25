@@ -502,7 +502,7 @@ verify_ring_regs(struct test_hw *hw, const struct peach_srng *r, bool host_produ
 	}
 }
 
-static void
+static void __attribute__((noinline))
 test_plan_and_program(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));
@@ -628,7 +628,7 @@ test_plan_and_program(void)
 
 /* ---- TEST 2: TX, WBM2SW0 completions, EAPOL M4 tracking, ring full, wraparound -------------------- */
 
-static void
+static void __attribute__((noinline))
 test_tx_and_completions(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));
@@ -825,15 +825,15 @@ test_tx_and_completions(void)
 
 /* ---- TEST 3: RX Ethernet II, LLC/SNAP decap, L3 pad, EAPOL, filtering, budget & refill ------------ */
 
-static void
+static void __attribute__((noinline))
 test_rx_and_filtering(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));
 	struct peach_dp *dp = (struct peach_dp *)calloc(1u, sizeof(*dp));
 	struct peach_ce_htc *ce = (struct peach_ce_htc *)calloc(1u, sizeof(*ce));
 	struct peach_htt_rx *rx = (struct peach_htt_rx *)calloc(1u, sizeof(*rx));
+	struct rx_capture *cap = (struct rx_capture *)calloc(1u, sizeof(*cap));
 	struct peach_io io;
-	struct rx_capture cap;
 	uint8_t eth[60];
 	uint8_t eapol[99];
 	uint8_t snap_arp[68];
@@ -842,12 +842,11 @@ test_rx_and_filtering(void)
 	uint32_t iova = 0u, inval_before, posted_before;
 	uint32_t i;
 
-	assert(hw && dp && ce && rx);
+	assert(hw && dp && ce && rx && cap);
 	hw_init(hw, &io);
 	setup_htt_rx(&io, ce, rx);
 	assert(peach_dp_plan(dp, &io, rx));
 	assert(peach_dp_program(dp));
-	memset(&cap, 0, sizeof(cap));
 
 	/* Firmware consumes 128 RX buffers so cookies 0..127 are owned by HW and can be recycled */
 	fw_consume_refill(rx, 128u);
@@ -905,9 +904,9 @@ test_rx_and_filtering(void)
 	hw_fill_rx_buf(rx, 0u, 0u, PEACH_RX_DECAP_ETHERNET, 0u, PEACH_RX_DESC_MSDU_DONE, true, true, eth, sizeof(eth));
 	assert(peach_htt_rx_buf_va(rx, 0u, &iova) != NULL);
 	hw_push_reo_rx(dp, iova, 0u, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 1u);
-	assert(cap.eth_count == 1u && cap.eapol_count == 0u);
-	assert(cap.last_eth_len == sizeof(eth) && memcmp(cap.last_eth, eth, sizeof(eth)) == 0);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 1u);
+	assert(cap->eth_count == 1u && cap->eapol_count == 0u);
+	assert(cap->last_eth_len == sizeof(eth) && memcmp(cap->last_eth, eth, sizeof(eth)) == 0);
 	/* 1 dma_inval before read + 1 dma_inval inside peach_htt_refill_post */
 	assert(hw->inval_count >= inval_before + 2u);
 	assert(rx->refill_posted == posted_before + 1u);
@@ -917,17 +916,17 @@ test_rx_and_filtering(void)
 	hw_fill_rx_buf(rx, 1u, 2u, PEACH_RX_DECAP_ETHERNET, 0u, PEACH_RX_DESC_MSDU_DONE, true, true, eth, sizeof(eth));
 	assert(peach_htt_rx_buf_va(rx, 1u, &iova) != NULL);
 	hw_push_reo_rx(dp, iova, 1u, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 1u);
-	assert(cap.eth_count == 2u);
-	assert(cap.last_eth_len == sizeof(eth) && memcmp(cap.last_eth, eth, sizeof(eth)) == 0);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 1u);
+	assert(cap->eth_count == 2u);
+	assert(cap->last_eth_len == sizeof(eth) && memcmp(cap->last_eth, eth, sizeof(eth)) == 0);
 
 	/* 3. EAPOL 0x888e demux (cookie 2) */
 	hw_fill_rx_buf(rx, 2u, 2u, PEACH_RX_DECAP_ETHERNET, 0u, PEACH_RX_DESC_MSDU_DONE, true, true, eapol, sizeof(eapol));
 	assert(peach_htt_rx_buf_va(rx, 2u, &iova) != NULL);
 	hw_push_reo_rx(dp, iova, 2u, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 1u);
-	assert(cap.eth_count == 2u && cap.eapol_count == 1u);
-	assert(cap.last_eapol_len == sizeof(eapol) && memcmp(cap.last_eapol, eapol, sizeof(eapol)) == 0);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 1u);
+	assert(cap->eth_count == 2u && cap->eapol_count == 1u);
+	assert(cap->last_eapol_len == sizeof(eapol) && memcmp(cap->last_eapol, eapol, sizeof(eapol)) == 0);
 	assert(dp->stats.rx_eapol == 1u && dp->stats.last_eapol_len == sizeof(eapol));
 
 	/* 4. 802.3 LLC/SNAP -> Ethernet II conversion for ARP (cookie 3) and EAPOL (cookie 4) */
@@ -939,16 +938,16 @@ test_rx_and_filtering(void)
 	assert(peach_htt_rx_buf_va(rx, 4u, &iova) != NULL);
 	hw_push_reo_rx(dp, iova, 4u, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
 
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 2u);
-	assert(cap.eth_count == 3u && cap.eapol_count == 2u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 2u);
+	assert(cap->eth_count == 3u && cap->eapol_count == 2u);
 	assert(dp->stats.rx_snap_converted == 2u);
-	assert(cap.last_eth_len == sizeof(snap_arp) - 8u);
-	assert(memcmp(cap.last_eth, snap_arp, 12u) == 0);
-	assert(cap.last_eth[12] == 0x08u && cap.last_eth[13] == 0x06u);
-	assert(memcmp(cap.last_eth + 14u, snap_arp + 22u, sizeof(snap_arp) - 22u) == 0);
-	assert(cap.last_eapol_len == sizeof(snap_eapol) - 8u);
-	assert(cap.last_eapol[12] == 0x88u && cap.last_eapol[13] == 0x8eu);
-	assert(memcmp(cap.last_eapol + 14u, snap_eapol + 22u, sizeof(snap_eapol) - 22u) == 0);
+	assert(cap->last_eth_len == sizeof(snap_arp) - 8u);
+	assert(memcmp(cap->last_eth, snap_arp, 12u) == 0);
+	assert(cap->last_eth[12] == 0x08u && cap->last_eth[13] == 0x06u);
+	assert(memcmp(cap->last_eth + 14u, snap_arp + 22u, sizeof(snap_arp) - 22u) == 0);
+	assert(cap->last_eapol_len == sizeof(snap_eapol) - 8u);
+	assert(cap->last_eapol[12] == 0x88u && cap->last_eapol[13] == 0x8eu);
+	assert(memcmp(cap->last_eapol + 14u, snap_eapol + 22u, sizeof(snap_eapol) - 22u) == 0);
 
 	/* 5. Filtering cases (cookies 5..12 + link desc + bad cookie) */
 	/* cookie 5: not done */
@@ -997,8 +996,8 @@ test_rx_and_filtering(void)
 	/* bad cookie */
 	hw_push_reo_rx(dp, 0xdeadbeefu, 9999u, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
 
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 10u);
-	assert(cap.eth_count == 3u && cap.eapol_count == 2u); /* none delivered */
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 10u);
+	assert(cap->eth_count == 3u && cap->eapol_count == 2u); /* none delivered */
 	assert(dp->stats.rx_not_done == 1u);
 	assert(dp->stats.rx_errors == 1u);
 	assert(dp->stats.rx_null_data == 1u);
@@ -1015,13 +1014,14 @@ test_rx_and_filtering(void)
 		assert(peach_htt_rx_buf_va(rx, i, &iova) != NULL);
 		hw_push_reo_rx(dp, iova, i, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
 	}
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == PEACH_DP_RX_BUDGET);
-	assert(cap.eth_count == 3u + 64u);
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 16u);
-	assert(cap.eth_count == 3u + 80u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == PEACH_DP_RX_BUDGET);
+	assert(cap->eth_count == 3u + 64u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 16u);
+	assert(cap->eth_count == 3u + 80u);
 	assert(dp->stats.rx_recycled == 13u + 80u);
 
 	hw_destroy(hw);
+	free(cap);
 	free(rx);
 	free(ce);
 	free(dp);
@@ -1031,26 +1031,25 @@ test_rx_and_filtering(void)
 
 /* ---- TEST 4: REO2SW0 exception link-desc walk & WBM2SW3 scattered cached release ring ------------- */
 
-static void
+static void __attribute__((noinline))
 test_exceptions_and_rel3(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));
 	struct peach_dp *dp = (struct peach_dp *)calloc(1u, sizeof(*dp));
 	struct peach_ce_htc *ce = (struct peach_ce_htc *)calloc(1u, sizeof(*ce));
 	struct peach_htt_rx *rx = (struct peach_htt_rx *)calloc(1u, sizeof(*rx));
+	struct rx_capture *cap = (struct rx_capture *)calloc(1u, sizeof(*cap));
 	struct peach_io io;
-	struct rx_capture cap;
 	uint8_t *link;
 	uint8_t bcast_arp[42];
 	uint32_t iova = 0u, posted_before;
 	uint32_t m;
 
-	assert(hw && dp && ce && rx);
+	assert(hw && dp && ce && rx && cap);
 	hw_init(hw, &io);
 	setup_htt_rx(&io, ce, rx);
 	assert(peach_dp_plan(dp, &io, rx));
 	assert(peach_dp_program(dp));
-	memset(&cap, 0, sizeof(cap));
 
 	fw_consume_refill(rx, 32u);
 
@@ -1083,7 +1082,7 @@ test_exceptions_and_rel3(void)
 	/* 3. Foreign link descriptor (out of range) */
 	hw_push_reo_exc(dp, 0x3fff0000u, 50000u, PEACH_DP_REO_BUF_TYPE_LINK_DESC);
 
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 3u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 3u);
 	assert(hw->watch_inval_hits == 1u);
 	assert(dp->stats.exc_entries == 3u);
 	assert(dp->stats.exc_links == 1u);
@@ -1116,7 +1115,7 @@ test_exceptions_and_rel3(void)
 	/* Entry 2: Foreign/bad cookie */
 	hw_push_rel3(dp, 0x11223344u, 9999u, PEACH_DP_REL_SRC_REO, 0u, 1u);
 
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 3u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 3u);
 	assert(hw->watch_inval_hits == 1u); /* dma_inval(rel3_entry, 32) confirmed! */
 	assert(dp->stats.rel_entries == 3u);
 	assert(dp->stats.rel_recycled == 2u);
@@ -1124,12 +1123,13 @@ test_exceptions_and_rel3(void)
 	assert(dp->stats.rel_other == 1u);
 	assert(dp->stats.rel_by_source[PEACH_DP_REL_SRC_RXDMA] == 1u);
 	assert(dp->stats.rel_by_source[PEACH_DP_REL_SRC_REO] == 2u);
-	assert(cap.eth_count == 1u && cap.last_eth_len == sizeof(bcast_arp));
-	assert(memcmp(cap.last_eth, bcast_arp, sizeof(bcast_arp)) == 0);
+	assert(cap->eth_count == 1u && cap->last_eth_len == sizeof(bcast_arp));
+	assert(memcmp(cap->last_eth, bcast_arp, sizeof(bcast_arp)) == 0);
 	assert(rx->refill_posted == posted_before + 2u);
 	assert(hw_rd32(hw, dp->rel3.r2 + 4u) == 3u * PEACH_DP_WBM_ENTRY_WORDS);
 
 	hw_destroy(hw);
+	free(cap);
 	free(rx);
 	free(ce);
 	free(dp);
@@ -1139,7 +1139,7 @@ test_exceptions_and_rel3(void)
 
 /* ---- TEST 5: Monotonic ReoPool, REO queue descriptors, and ADDBA / DELBA Block Ack ---------------- */
 
-static void
+static void __attribute__((noinline))
 test_reo_pool_and_ba(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));
@@ -1346,22 +1346,21 @@ test_reo_pool_and_ba(void)
 
 /* ---- TEST 6: peach_dp_stop() and !rx->ready guard ------------------------------------------------- */
 
-static void
+static void __attribute__((noinline))
 test_stop_and_rx_ready_guard(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));
 	struct peach_dp *dp = (struct peach_dp *)calloc(1u, sizeof(*dp));
 	struct peach_ce_htc *ce = (struct peach_ce_htc *)calloc(1u, sizeof(*ce));
 	struct peach_htt_rx *rx = (struct peach_htt_rx *)calloc(1u, sizeof(*rx));
+	struct rx_capture *cap = (struct rx_capture *)calloc(1u, sizeof(*cap));
 	struct peach_io io;
-	struct rx_capture cap;
 	uint8_t eth[60];
 	uint32_t iova = 0u, writes_before;
 
-	assert(hw && dp && ce && rx);
+	assert(hw && dp && ce && rx && cap);
 	hw_init(hw, &io);
 	setup_htt_rx(&io, ce, rx);
-	memset(&cap, 0, sizeof(cap));
 	memset(eth, 0x3cu, sizeof(eth));
 	eth[12] = 0x08u;
 	eth[13] = 0x00u;
@@ -1388,8 +1387,8 @@ test_stop_and_rx_ready_guard(void)
 	hw_push_reo_exc(dp, iova, 0u, 0u);
 	hw_push_rel3(dp, iova, 0u, PEACH_DP_REL_SRC_REO, 0u, PEACH_DP_REO_ERR_QUEUE_ADDR_ZERO);
 
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 3u);
-	assert(cap.eth_count == 0u && cap.eapol_count == 0u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 3u);
+	assert(cap->eth_count == 0u && cap->eapol_count == 0u);
 	assert(dp->stats.rx_bad_cookie == 1u);
 	assert(dp->stats.exc_buf_other == 1u);
 	assert(dp->stats.rel_other == 1u);
@@ -1398,8 +1397,8 @@ test_stop_and_rx_ready_guard(void)
 	/* Once rx->ready == true, valid cookie is delivered and recycled normally */
 	rx->ready = true;
 	hw_push_reo_rx(dp, iova, 0u, PEACH_DP_MSDU_FIRST | PEACH_DP_MSDU_LAST, 0u);
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 1u);
-	assert(cap.eth_count == 1u && dp->stats.rx_recycled == 1u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 1u);
+	assert(cap->eth_count == 1u && dp->stats.rx_recycled == 1u);
 
 	/* peach_dp_stop() clears PEACH_RING_MISC = 0 on all 6 DP SRNGs and clears programmed/tx_ready */
 	assert((hw_rd32(hw, dp->tcl.r0 + PEACH_RING_MISC) & PEACH_RING_MISC_ENABLE) != 0u);
@@ -1422,12 +1421,13 @@ test_stop_and_rx_ready_guard(void)
 
 	/* After stop: TX and poll are no-ops, and a second stop writes zero registers */
 	assert(!peach_dp_tx(dp, eth, sizeof(eth), false));
-	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, &cap) == 0u);
+	assert(peach_dp_poll(dp, ce, cb_on_eth, cb_on_eapol, cap) == 0u);
 	writes_before = dp->reg_writes;
 	peach_dp_stop(dp);
 	assert(dp->reg_writes == writes_before);
 
 	hw_destroy(hw);
+	free(cap);
 	free(rx);
 	free(ce);
 	free(dp);
@@ -1437,7 +1437,7 @@ test_stop_and_rx_ready_guard(void)
 
 /* ---- TEST 7: WBM2SW3 ColorOS pre-auth EAPOL-only paths & RX_DESC_ERRORS bypass -------------------- */
 
-static void
+static void __attribute__((noinline))
 test_wbm2sw3_preauth_eapol(void)
 {
 	struct test_hw *hw = (struct test_hw *)calloc(1u, sizeof(*hw));

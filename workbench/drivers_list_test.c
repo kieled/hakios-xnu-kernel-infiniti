@@ -235,8 +235,12 @@ board_with_synaptics_and_hv_haptic(void)
 static void
 board_infiniti(void)
 {
-	board = "infiniti";
+	board = "phone-cmd";
 	boot_args = "touchscreen=1 haptic=5 bt=2";
+	use_override_features = true;
+	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV |
+	    HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_BLUETOOTH_WCN_UART |
+	    HAKIOS_HAS_MIC_WCD9395 | HAKIOS_HAS_PCIE_WCN7861;
 	hakios_drivers_init();
 	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", false, true, true);
 	CHECK(!logged("touch:"), "nothing is said of infiniti touch: %s", log_text);

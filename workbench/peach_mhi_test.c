@@ -1218,7 +1218,7 @@ static void
 sim_process_host_qrtr(const uint8_t *p, uint32_t len)
 {
 	CHECK(len >= PEACH_QRTR_HDR_LEN && (len & 3u) == 0u, "QRTR TX 4-byte padded (%u)", len);
-	struct qrtr_header hdr;
+	struct qrtr_header hdr = {0};
 	uint32_t at = 0u;
 	CHECK(qrtr_frame(p, len, &hdr, &at) == QRTR_FRAME_OK, "host TX valid QRTR frame");
 	const uint8_t *payload = p + at;
