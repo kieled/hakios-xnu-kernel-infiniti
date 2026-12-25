@@ -60,7 +60,12 @@ $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -frame
 # hactivation: inside mobileactivationd, make MobileGestalt read as a development-fused part so the daemon
 # short-circuits activation state to "Activated" (ported from 16.5; unblocked the App Store there). The
 # never-set-up device is otherwise Unactivated, which a real browsing iPhone never is. (root26 INJECT_MORE)
-$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-mad.dylib -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-mad.dylib" "$RN/../components/apple-id/src/inject_mad.c"
+# Preserve an already-built libhakios-mad.dylib untouched unless REBUILD_MAD=1 so its verified binary hash stays invariant.
+if [ ! -f "$O/libhakios-mad.dylib" ] || [ "${REBUILD_MAD:-0}" = 1 ]; then
+	$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-mad.dylib -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-mad.dylib" "$RN/../components/apple-id/src/inject_mad.c"
+	pac_strip "$O/libhakios-mad.dylib"
+	"$LDID" -S "$O/libhakios-mad.dylib"
+fi
 # fairplayd.H2 declines to serve FairPlay on this SEP-less device and exits at once, so an AMS thread
 # blocks for ever on a FairPlay MIG RPC and the App Store bootstrap stalls behind it. Injected into
 # fairplayd.H2 (root26 STOREFRONT), this takes com.apple.fairplayd over and answers every routine with
@@ -112,8 +117,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-timebase.dylib -o "$O/libhakios-timebase.dylib" "$RN/../components/audio/inject_timebase.c"
 # Weather's saved state written in the order it is read (WeatherCore's AppConfiguration and five pieces of
 # Weather's forecasts), so it reads back at launch with the city's sky (24B119 only: darwin/userland/inject_weather.c
-# checks every word first and leaves another build alone)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-weather.dylib -o "$O/libhakios-weather.dylib" "$RN/userland/inject_weather.c"
+# checks every word first and leaves another build alone), plus Weather Settings URL redirect.
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-weather.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-weather.dylib" "$RN/userland/inject_weather.c"
 # gpsd's GNSS device, in place of the iPhone 11's libolaf on the baseband's PCIe (components/location/gnss_device.cpp: C++,
 # gnss::Device's 62-slot vtable; linked two-level to the two system libraries whose calls it interposes in gpsd)
 ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install_name /hakios/lib/libhakios-gnss.dylib \
@@ -178,12 +183,19 @@ pac_strip "$O/bluetool"
 "$LDID" -S "$O/bluetool"
 echo "  bluetool: $(file -b "$O/bluetool" | cut -c1-60)"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
+	base=$(basename "$f")
+	# Never re-strip/re-sign Turnip Vulkan ICD, Gallium AIR, or preserved libhakios-mad.dylib here.
+	case "$base" in
+		libhakios-mad.dylib|libvulkan_freedreno.dylib|libhakios-air.dylib)
+			echo "  $base: preserved untouched"
+			continue ;;
+	esac
 	# (libhakios-videodec.dylib runs as linked without pac_strip, matching ios-hyper inj26.sh; adhoc signed with ldid -Cadhoc -S)
-	if [ "$(basename "$f")" = libhakios-videodec.dylib ]; then
+	if [ "$base" = libhakios-videodec.dylib ]; then
 		"$LDID" -Cadhoc -S "$f"
 	else
 		pac_strip "$f"
 		"$LDID" -S "$f"
 	fi
-	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
+	echo "  $base: $(file -b "$f" | cut -c1-60)"
 done

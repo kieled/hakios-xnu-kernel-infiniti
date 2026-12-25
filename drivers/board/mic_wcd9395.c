@@ -47,6 +47,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
@@ -251,8 +252,14 @@ static const uint8_t swr2_lpi_pins[4] = { 0, 1, 2, 14 };
 #define VA_ADC_MUX0_CFG1                0x104u
 #define VA_TX0_PATH_CTL                 0x400u
 #define VA_TX0_PATH_CFG0                0x404u
-#define VA_TX0_VOL_CTL                  0x40cu
-#define VA_TX0_PATH_SEC2                0x418u
+#define VA_TX0_VOL_CTL                  0x40cu  /* signed 8-bit dB (0x00 = 0 dB, 1 dB/step) */
+#define VA_TX0_PATH_SEC2                0x418u  /* bit 0: HPF zero-gate off (1=open), bit 1: cut-freq chg */
+
+#define VA_HPF_4HZ                      0u
+#define VA_HPF_75HZ                     1u
+#define VA_HPF_150HZ                    2u
+#define VA_ADC_MODE_DEFAULT             0u      /* 4.8 MHz PDM (ADC_HIFI / ADC_NORMAL) */
+#define VA_ADC_MODE_LOW_PWR             1u      /* 2.4 MHz PDM (ADC_LP) */
 
 /* SoundWire v2.0.2 (swr2@0x07630000, EE1 = CPU1 @ +0x5000) registers. */
 #define SWRM_VERSION_V2_MIN             0x02000000u
@@ -331,17 +338,34 @@ static const uint8_t swr2_lpi_pins[4] = { 0, 1, 2, 14 };
 #define WCD9395_MICB1_TEST_CTL_1        0x306bu
 #define WCD9395_MICB1_TEST_CTL_2        0x306cu
 #define WCD9395_TX_3_4_TEST_BLK_EN2     0x308fu
+#define WCD9395_ANA_TX_INIT_30CE        0x30ceu /* wcd939x_init_reg: bit 4 (0x10), bit 1 (0x02) */
 #define WCD9395_TX_NEW_CH12_MUX         0x3127u /* [2:0] ADC1 MUX: 1=CH1_AMIC1 */
 #define WCD9395_TXFE_ICTRL_STG2MAIN_ULP 0x31dfu
 #define WCD9395_TXFE_ICTRL_STG2CASC_ULP 0x31e1u
 #define WCD9395_DIGITAL_CHIP_ID0        0x3401u
+#define WCD9395_DIGITAL_CHIP_ID1        0x3402u /* 0x01 = WCD939X 2.0 */
 #define WCD9395_DIGITAL_SWR_TX_CLK_RATE 0x3405u /* [3:0] bank0, [7:4] bank1; 0=9.6 MHz */
 #define WCD9395_DIGITAL_CDC_ANA_CLK_CTL 0x3408u /* bit 4 DIV2, bit 3 TX_CLK */
 #define WCD9395_DIGITAL_CDC_DIG_CLK_CTL 0x3409u /* [7:4] TXD0..3 */
-#define WCD9395_DIGITAL_CDC_TX_ANA_MODE_0_1 0x3410u /* [3:0] ADC1: 0x05=ADC_LP (2.4 MHz PDM), 0x03=NORMAL */
+#define WCD9395_DIGITAL_CDC_TX_ANA_MODE_0_1 0x3410u /* [3:0] ADC1: 0x01=HIFI, 0x03=NORMAL (4.8M), 0x05=LP (2.4M) */
 #define WCD9395_DIGITAL_CDC_ANA_TX_CLK_CTL  0x3417u /* bit 0 */
 #define WCD9395_DIGITAL_CDC_REQ_CTL     0x3457u
 #define WCD9395_DIGITAL_CDC_DMIC_CTL    0x345bu
+#define WCD9395_DIGITAL_INIT_3581       0x3581u /* wcd939x_init_reg: 0x05 when chip rev != 2.0 */
+
+#define WCD9395_ADC_MODE_HIFI           0x01u   /* 9.6 MHz PDM (TX-macro only; exceeds VA-macro 4.8 MHz DEC0) */
+#define WCD9395_ADC_MODE_NORMAL         0x03u   /* 4.8 MHz PDM (OSR=100), VA-macro + swr2 si=3/1 verified default */
+#define WCD9395_ADC_MODE_LP             0x05u   /* 2.4 MHz PDM (OSR=50), low-power hotword (swr2 si=7/3) */
+
+/* Analog settle, HPF drain, post-unmute discard, and click-free fade-in parameters. */
+#define MIC_MICBIAS_SETTLE_MS           15u     /* MICBIAS1 2.7 V RC + capsule charge settle */
+#define MIC_HPF1_RELEASE_MS             80u     /* release WCD9395 ANA_TX_CH2 HPF1_INIT while muted */
+#define MIC_HPF_SETTLE_MS               160u    /* switch 150 Hz -> steady voice HPF while still muted */
+#define MIC_UNMUTE_MS                   220u    /* unmute VA_TX0_PATH_CTL after HPF settles */
+#define MIC_POST_UNMUTE_DISCARD         2u      /* discard 2 DMA periods (~40 ms) straddling unmute */
+#define MIC_FADEIN_FRAMES               960u    /* 20 ms linear software fade-in @ 48 kHz */
+#define MIC_DIG_GAIN_DEFAULT            12u     /* +12 dB digital decimator gain in VA_TX0_VOL_CTL */
+#define MIC_DIG_GAIN_MAX                24u     /* clamp digital gain to +24 dB to avoid clipping */
 
 static inline void
 put_le16(uint8_t *p, uint16_t v)
@@ -1218,7 +1242,10 @@ stage_m22_enum_and_scp_id(void)
 /* ---- Stage M2.3: WCD9395 AMIC1 + swr2 DP + VA DEC0 + AudioReach GPR capture ----------------------- */
 
 static uint32_t mic_secs = 3u;
-static uint32_t mic_gain = 6u;          /* ADC1 gain: 6 = +9 dB (0..20, 1.5 dB/step) */
+static uint32_t mic_gain = 6u;          /* ADC1 analog PGA gain: 6 = +9.0 dB (0..20, 1.5 dB/step) */
+static uint32_t mic_dig_gain = MIC_DIG_GAIN_DEFAULT; /* VA DEC0 digital gain: 12 = +12 dB (0..24 dB) */
+static uint32_t mic_adc_mode = WCD9395_ADC_MODE_NORMAL; /* 0x03=ADC_NORMAL (4.8M, default), 0x05=ADC_LP (2.4M) */
+static uint32_t mic_hpf = VA_HPF_150HZ; /* steady-state VA HPF cutoff: 0=4 Hz, 1=75 Hz, 2=150 Hz (default) */
 static uint32_t mic_swr_port = 2u;      /* phone.dts: master_ch_type 0x2e (ADC1) -> swr2 Master Port 2 */
 static uint32_t mic_input = 1u;         /* VA_ADC_MUX0_CFG0: 1=SWR_MIC0 (SM8850 swr2 Master Port 2 ch0 = ADC1; 0=ZERO) */
 
@@ -1229,7 +1256,6 @@ static bool va_dec0_taken;
 static uint32_t saved_va_swr_mic[3];
 static uint32_t saved_va_mux0_cfg0, saved_va_mux0_cfg1;
 static uint32_t saved_va_tx0_ctl, saved_va_tx0_cfg0, saved_va_tx0_vol, saved_va_tx0_sec2;
-static uint32_t saved_va_hpf_cut;
 
 /* Write one byte to a SoundWire slave via SWR v2.0.2 CMD FIFO (0x5020 WR_CMD / 0x5050 STATUS). */
 static bool
@@ -1341,35 +1367,80 @@ wcd9395_codec_init(void)
 	    !codec_bits("TX_3_4_TEST_BLK_EN2", WCD9395_TX_3_4_TEST_BLK_EN2, 0x01u, 0x00u) ||
 	    !codec_bits("TXFE_ICTRL_STG2MAIN_ULP", WCD9395_TXFE_ICTRL_STG2MAIN_ULP, 0x1fu, 0x08u) ||
 	    !codec_bits("TXFE_ICTRL_STG2CASC_ULP", WCD9395_TXFE_ICTRL_STG2CASC_ULP, 0xffu, 0x14u) ||
+	    !codec_bits("ANA_TX_INIT_30CE (bit4)", WCD9395_ANA_TX_INIT_30CE, 0x10u, 0x10u) ||
+	    !codec_bits("ANA_TX_INIT_30CE (bit1)", WCD9395_ANA_TX_INIT_30CE, 0x02u, 0x02u) ||
 	    !codec_bits("DIGITAL_CDC_DMIC_CTL", WCD9395_DIGITAL_CDC_DMIC_CTL, 0x02u, 0x02u)) {
 		return false;
 	}
-	say("mic_wcd9395: WCD9395 TX analog/bias initialized (MICBIAS1=2700 mV, VOUT_CTL=0x22)\n");
+	/* Match wcd939x_init_reg (0xe09c..0xe0b4): write 0x3581 = 0x05 only on pre-2.0 silicon (0x3402 != 0x01). */
+	{
+		uint8_t chip_id1 = 0;
+
+		if (swr2_v2_read_reg(codec_dev, WCD9395_DIGITAL_CHIP_ID1, &chip_id1) && chip_id1 != 0x01u) {
+			if (!codec_put("DIGITAL_INIT_3581", WCD9395_DIGITAL_INIT_3581, 0x05u, true)) {
+				return false;
+			}
+		}
+	}
+	say("mic_wcd9395: WCD9395 TX analog/bias initialized (MICBIAS1=2700 mV, VOUT_CTL=0x22, 0x30ce=ok)\n");
 	return true;
+}
+
+static const char *
+wcd9395_adc_mode_name(uint32_t mode)
+{
+	switch (mode) {
+	case WCD9395_ADC_MODE_NORMAL:
+		return "ADC_NORMAL 4.8 MHz PDM";
+	case WCD9395_ADC_MODE_LP:
+		return "ADC_LP 2.4 MHz PDM";
+	case WCD9395_ADC_MODE_HIFI:
+		return "ADC_HIFI 9.6 MHz PDM";
+	default:
+		return "ADC_NORMAL 4.8 MHz PDM";
+	}
 }
 
 static bool
 wcd9395_amic1_on(void)
 {
-	/* Enable MICBIAS1 + TX clocks + AMIC1/ADC1 in ADC_LP (2.4 MHz PDM) matching ColorOS va-mic-dmic & swr2 si=7/3. */
+	/*
+	 * Enable MICBIAS1 (with 15 ms RC/capsule settle) + TX clocks + AMIC1/ADC1 in
+	 * wcd939x_enable_req() order: ANA_CLK -> MICBIAS1 -> settle -> gain -> REQ_CTL ->
+	 * HPF1_INIT (held until MIC_HPF1_RELEASE_MS) -> TX_ANA_MODE -> DIG_CLK.
+	 */
 	if (!codec_bits("TX_NEW_CH12_MUX (CH1_AMIC1)", WCD9395_TX_NEW_CH12_MUX, 0x07u, 0x01u) ||
-	    !codec_bits("DIGITAL_CDC_DIG_CLK_CTL", WCD9395_DIGITAL_CDC_DIG_CLK_CTL, 0xf0u, 0xf0u) ||
 	    !codec_bits("DIGITAL_CDC_ANA_CLK_CTL", WCD9395_DIGITAL_CDC_ANA_CLK_CTL, 0x18u, 0x18u) ||
 	    !codec_bits("DIGITAL_CDC_ANA_TX_CLK_CTL", WCD9395_DIGITAL_CDC_ANA_TX_CLK_CTL, 0x01u, 0x01u) ||
+	    !codec_bits("MICB1_TEST_CTL_2", WCD9395_MICB1_TEST_CTL_2, 0x07u, 0x01u) ||
 	    !codec_bits("ANA_MICB1 (enable)", WCD9395_ANA_MICB1, 0xc0u, 0x40u)) {
 		return false;
 	}
 	wcd_amic_on = true;
-	sleep_ms(1);
+	sleep_ms(MIC_MICBIAS_SETTLE_MS);
 
 	if (!codec_bits("ANA_TX_CH1 (ADC1 gain)", WCD9395_ANA_TX_CH1, 0x1fu, (uint8_t)mic_gain) ||
 	    !codec_bits("DIGITAL_CDC_REQ_CTL", WCD9395_DIGITAL_CDC_REQ_CTL, 0x03u, 0x02u) ||
-	    !codec_bits("ANA_TX_CH2 (HPF1_INIT set)", WCD9395_ANA_TX_CH2, 0x40u, 0x40u) ||
-	    !codec_bits("DIGITAL_CDC_TX_ANA_MODE_0_1 (ADC1 LP)", WCD9395_DIGITAL_CDC_TX_ANA_MODE_0_1, 0x0fu, 0x05u)) {
+	    !codec_bits("ANA_TX_CH2 (HPF1_INIT hold)", WCD9395_ANA_TX_CH2, 0x40u, 0x40u) ||
+	    !codec_bits("DIGITAL_CDC_TX_ANA_MODE_0_1", WCD9395_DIGITAL_CDC_TX_ANA_MODE_0_1, 0x0fu,
+	    (uint8_t)mic_adc_mode) ||
+	    !codec_bits("DIGITAL_CDC_DIG_CLK_CTL", WCD9395_DIGITAL_CDC_DIG_CLK_CTL, 0xf0u, 0xf0u)) {
 		return false;
 	}
-	say("mic_wcd9395: WCD9395 MICBIAS1 + AMIC1 + ADC1 enabled (gain=%u, +%u.%u dB, ADC_LP 2.4 MHz PDM)\n",
-	    mic_gain, (mic_gain * 15u) / 10u, (mic_gain * 15u) % 10u);
+	say("mic_wcd9395: WCD9395 MICBIAS1 (%u ms settle) + AMIC1 + ADC1 enabled "
+	    "(gain=%u, +%u.%u dB, mode=0x%02x %s, HPF1_INIT held)\n",
+	    MIC_MICBIAS_SETTLE_MS, mic_gain, (mic_gain * 15u) / 10u, (mic_gain * 15u) % 10u,
+	    mic_adc_mode, wcd9395_adc_mode_name(mic_adc_mode));
+	return true;
+}
+
+static bool
+wcd9395_hpf1_release(void)
+{
+	if (!codec_bits("ANA_TX_CH2 (HPF1_INIT clr)", WCD9395_ANA_TX_CH2, 0x40u, 0x00u)) {
+		return false;
+	}
+	say("mic_wcd9395: WCD9395 ANA_TX_CH2 HPF1_INIT released (%u ms)\n", MIC_HPF1_RELEASE_MS);
 	return true;
 }
 
@@ -1421,6 +1492,10 @@ swr2_datapath_on(void)
 	uint8_t clk_mask = (next_bank == 0u) ? 0x0fu : 0xf0u;
 	uint8_t act_mask = (next_bank == 0u) ? 0xf0u : 0x0fu;
 	uint32_t port = mic_swr_port;
+	bool is_lp = (mic_adc_mode == WCD9395_ADC_MODE_LP);
+	/* 4.8 Mbits/s (OSR=100, ADC_NORMAL): master_si=3, slave_si=1 (div2=1); 2.4 Mbits/s (ADC_LP): master_si=7, slave_si=3. */
+	uint32_t master_si = is_lp ? 7u : 3u;
+	uint8_t slave_si = is_lp ? 3u : 1u;
 
 	/* Program inactive bank WCD9395 TX SWR clock rate = 9.6 MHz (0x0). */
 	if (!codec_bits("DIGITAL_SWR_TX_CLK_RATE (inactive)", WCD9395_DIGITAL_SWR_TX_CLK_RATE, clk_mask, 0x00u)) {
@@ -1431,7 +1506,7 @@ swr2_datapath_on(void)
 	if (!block_wr_checked(&blk_swr2, "MCP_FRAME_CTRL (active 50x16)", SWRM_MCP_FRAME_CTRL_BANK(next_bank),
 	    frame_active, 0x000000ffu) ||
 	    !block_wr_checked(&blk_swr2, "DP_PORT_CTRL", SWRM_DP_PORT_CTRL_BANK(port, next_bank),
-	    (0x01u << 24) | 7u, 0xffffffffu) ||
+	    (0x01u << 24) | master_si, 0xffffffffu) ||
 	    !block_wr_checked(&blk_swr2, "DP_PORT_CTRL_2 (lane 1)", SWRM_DP_PORT_CTRL_2_BANK(port, next_bank),
 	    1u, 0xffffffffu) ||
 	    !block_wr_checked(&blk_swr2, "DP_PORT_HCTRL", SWRM_DP_PORT_HCTRL_BANK(port, next_bank),
@@ -1441,9 +1516,9 @@ swr2_datapath_on(void)
 		return false;
 	}
 
-	/* Program WCD9395 TX Slave DP1 (port 0) on inactive bank: div2=1, slave si=3 (== master si=7), lane 1, ch0. */
+	/* Program WCD9395 TX Slave DP1 (port 0) on inactive bank: div2=1, slave_si matching master_si, lane 1, ch0. */
 	if (!codec_put("SCP_HOST_CLK_DIV2_CTL", SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(next_bank), 0x01u, true) ||
-	    !codec_put("DP1_SAMPLE_CONTROL_1", SWRS_DP_SAMPLE_CONTROL_1_BANK(0u, next_bank), 3u, true) ||
+	    !codec_put("DP1_SAMPLE_CONTROL_1", SWRS_DP_SAMPLE_CONTROL_1_BANK(0u, next_bank), slave_si, true) ||
 	    !codec_put("DP1_SAMPLE_CONTROL_2", SWRS_DP_SAMPLE_CONTROL_2_BANK(0u, next_bank), 0u, true) ||
 	    !codec_put("DP1_OFFSET_CONTROL_1", SWRS_DP_OFFSET_CONTROL_1_BANK(0u, next_bank), 0u, true) ||
 	    !codec_put("DP1_OFFSET_CONTROL_2", SWRS_DP_OFFSET_CONTROL_2_BANK(0u, next_bank), 0u, true) ||
@@ -1457,13 +1532,13 @@ swr2_datapath_on(void)
 	}
 	swr_dp_on = true;
 
-	/* Match wcd939x_codec_enable_adc: update remaining clock rate nibble and clear HPF1_INIT. */
-	if (!codec_bits("DIGITAL_SWR_TX_CLK_RATE (other)", WCD9395_DIGITAL_SWR_TX_CLK_RATE, act_mask, 0x00u) ||
-	    !codec_bits("ANA_TX_CH2 (HPF1_INIT clr)", WCD9395_ANA_TX_CH2, 0x40u, 0x00u)) {
+	/* Update remaining clock rate nibble; keep HPF1_INIT held until analog settle completes. */
+	if (!codec_bits("DIGITAL_SWR_TX_CLK_RATE (other)", WCD9395_DIGITAL_SWR_TX_CLK_RATE, act_mask, 0x00u)) {
 		return false;
 	}
-	say("mic_wcd9395: swr2 DP active on bank %u (master port %u <- WCD9395 dev %u DP1 ch0, 50x16 @ 9.6 MHz)\n",
-	    next_bank, port, codec_dev);
+	say("mic_wcd9395: swr2 DP active on bank %u (master port %u si=%u <- WCD9395 dev %u DP1 ch0 si=%u, "
+	    "%s PDM, 50x16 @ 9.6 MHz)\n",
+	    next_bank, port, master_si, codec_dev, slave_si, is_lp ? "2.4 MHz" : "4.8 MHz");
 	return true;
 }
 
@@ -1494,9 +1569,27 @@ swr2_datapath_off(void)
 
 /* ---- VA-macro DEC0 (0x07660000) ------------------------------------------------------------------- */
 
+static const char *
+va_hpf_name(uint32_t hpf)
+{
+	switch (hpf) {
+	case VA_HPF_4HZ:
+		return "4 Hz";
+	case VA_HPF_75HZ:
+		return "75 Hz";
+	case VA_HPF_150HZ:
+		return "150 Hz";
+	default:
+		return "75 Hz";
+	}
+}
+
 static bool
 va_dec0_on(void)
 {
+	uint32_t adc_cfg = (mic_adc_mode == WCD9395_ADC_MODE_LP) ? VA_ADC_MODE_LOW_PWR : VA_ADC_MODE_DEFAULT;
+	uint8_t vol_reg = (uint8_t)mic_dig_gain; /* signed 8-bit dB: 0x00=0 dB, +1 dB/step */
+
 	if (!block_map(&blk_va)) {
 		return false;
 	}
@@ -1509,27 +1602,55 @@ va_dec0_on(void)
 	saved_va_tx0_cfg0 = rd(blk_va.base + VA_TX0_PATH_CFG0);
 	saved_va_tx0_vol = rd(blk_va.base + VA_TX0_VOL_CTL);
 	saved_va_tx0_sec2 = rd(blk_va.base + VA_TX0_PATH_SEC2);
-	saved_va_hpf_cut = (saved_va_tx0_cfg0 >> 5) & 3u;
 	va_dec0_taken = true;
 
-	/* Route swr2 Master Port 2 ch0 (SWR_MIC0, mux=1) into VA DEC0 @ 48 kHz in ADC_LOW_PWR (2.4 MHz PDM). */
+	/*
+	 * Route swr2 Master Port 2 ch0 (SWR_MIC0, mux=1) into VA DEC0 @ 48 kHz.
+	 * Keep VA_TX0_PATH_CTL MUTED (bit 4 = 1) with fast 150 Hz HPF ([6:5] = 2) and immediately
+	 * open VA_TX0_PATH_SEC2 zero-gate (0x02 pulse -> 0x01 open) so the 150 Hz HPF actively drains
+	 * analog/DC bias transients while muted (fixing the 300 ms zero-gate-closed startup pop bug).
+	 */
 	if (!block_rmw(&blk_va, "VA_SWR_MIC_CTL0", VA_SWR_MIC_CTL0, 0xeeu, 0xccu) ||
 	    !block_rmw(&blk_va, "VA_SWR_MIC_CTL1", VA_SWR_MIC_CTL1, 0xeeu, 0xccu) ||
 	    !block_rmw(&blk_va, "VA_SWR_MIC_CTL2", VA_SWR_MIC_CTL2, 0xeeu, 0xccu) ||
 	    !block_rmw(&blk_va, "VA_ADC_MUX0_CFG0", VA_ADC_MUX0_CFG0, 0x0fu, mic_input) ||
 	    !block_rmw(&blk_va, "VA_ADC_MUX0_CFG1 (SWR)", VA_ADC_MUX0_CFG1, 0x03u, 0x01u) ||
-	    !block_rmw(&blk_va, "VA_TX0_PATH_CFG0 (ADC_LOW_PWR)", VA_TX0_PATH_CFG0, 0xe6u, (2u << 5) | (1u << 1)) ||
+	    !block_rmw(&blk_va, "VA_TX0_PATH_CFG0", VA_TX0_PATH_CFG0, 0xe6u,
+	    (VA_HPF_150HZ << 5) | (adc_cfg << 1)) ||
 	    !block_rmw(&blk_va, "VA_TX0_PATH_CTL (48k muted+clk)", VA_TX0_PATH_CTL, 0x3fu, 0x34u) ||
-	    !block_wr_checked(&blk_va, "VA_TX0_VOL_CTL (0 dB)", VA_TX0_VOL_CTL, 0x00u, 0xffu) ||
 	    !block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (hpf pulse)", VA_TX0_PATH_SEC2, 0x03u, 0x02u)) {
 		return false;
 	}
 	sleep_ms(6);
-	if (!block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (hpf hold)", VA_TX0_PATH_SEC2, 0x02u, 0x00u)) {
+	if (!block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (gate open)", VA_TX0_PATH_SEC2, 0x03u, 0x01u) ||
+	    !block_wr_checked(&blk_va, "VA_TX0_VOL_CTL", VA_TX0_VOL_CTL, vol_reg, 0xffu)) {
 		return false;
 	}
-	say("mic_wcd9395: va-macro DEC0 enabled (SWR_MIC%u mux=%u, ADC_LOW_PWR -> 48 kHz, initially muted, HPF settling)\n",
-	    mic_input > 0 ? mic_input - 1u : 0u, mic_input);
+	say("mic_wcd9395: va-macro DEC0 enabled (SWR_MIC%u mux=%u, %s -> 48 kHz, muted, "
+	    "150 Hz HPF gate OPEN, dig_gain=+%u dB [0x%02x])\n",
+	    mic_input > 0 ? mic_input - 1u : 0u, mic_input,
+	    adc_cfg == VA_ADC_MODE_LOW_PWR ? "ADC_LOW_PWR" : "ADC_DEFAULT",
+	    mic_dig_gain, vol_reg);
+	return true;
+}
+
+static bool
+va_dec0_settled(void)
+{
+	/* Switch to voice-band steady HPF (default 75 Hz) while STILL MUTED so no switch pop leaks. */
+	if (mic_hpf != VA_HPF_150HZ) {
+		if (!block_rmw(&blk_va, "VA_TX0_PATH_CFG0 (voice hpf)", VA_TX0_PATH_CFG0,
+		    0x60u, mic_hpf << 5) ||
+		    !block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (cut pulse)", VA_TX0_PATH_SEC2, 0x03u, 0x02u)) {
+			return false;
+		}
+		spin_us(21);
+		if (!block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (gate open)", VA_TX0_PATH_SEC2, 0x03u, 0x01u)) {
+			return false;
+		}
+	}
+	say("mic_wcd9395: va-macro DEC0 HPF settled -> %s (%u ms, still muted)\n",
+	    va_hpf_name(mic_hpf), MIC_HPF_SETTLE_MS);
 	return true;
 }
 
@@ -1539,22 +1660,7 @@ va_dec0_unmute(void)
 	if (!block_rmw(&blk_va, "VA_TX0_PATH_CTL (unmute)", VA_TX0_PATH_CTL, 0x10u, 0x00u)) {
 		return false;
 	}
-	say("mic_wcd9395: va-macro DEC0 unmuted (200 ms)\n");
-	return true;
-}
-
-static bool
-va_dec0_settled(void)
-{
-	if (!block_rmw(&blk_va, "VA_TX0_PATH_CFG0 (hpf restore)", VA_TX0_PATH_CFG0, 0x60u, saved_va_hpf_cut << 5) ||
-	    !block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (cut pulse)", VA_TX0_PATH_SEC2, 0x03u, 0x02u)) {
-		return false;
-	}
-	spin_us(21);
-	if (!block_rmw(&blk_va, "VA_TX0_PATH_SEC2 (gate off)", VA_TX0_PATH_SEC2, 0x03u, 0x01u)) {
-		return false;
-	}
-	say("mic_wcd9395: va-macro DEC0 HPF settled (300 ms)\n");
+	say("mic_wcd9395: va-macro DEC0 unmuted (%u ms)\n", MIC_UNMUTE_MS);
 	return true;
 }
 
@@ -2126,6 +2232,7 @@ static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	__atomic_store_n(&darwin_wants, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&darwin_wants);
 	return 0;
 }
 
@@ -2214,10 +2321,13 @@ mic_capture_loop(bool for_darwin)
 	uint64_t total_frames = 0, total_nonzero = 0, total_sq = 0;
 	int64_t total_sum = 0;
 	uint32_t total_peak = 0, seconds = 0;
-	unsigned next = 0;
-	bool unmuted = false, settled = false, heard_nothing = false, t1_snapped = false;
+	unsigned next = 0, discarded_periods = 0, post_unmute_discard = 0;
+	uint32_t fade_pos = 0;
+	bool hpf1_released = false, settled = false, unmuted = false, emitting = false;
+	bool heard_nothing = false, t1_snapped = false;
 	int16_t t1_snap[12] = { 0 };
-	uint64_t began = mach_absolute_time(), now_ns = 0, elapsed_ms = 0, heard_ms = 0;
+	uint64_t began = mach_absolute_time(), emit_began = 0;
+	uint64_t now_ns = 0, emit_ns = 0, elapsed_ms = 0, emit_elapsed_ms = 0, heard_ms = 0;
 
 	if (!gpr_sg_cmd("AudioReach capture graph started", APM_CMD_GRAPH_START)) {
 		return false;
@@ -2239,15 +2349,27 @@ mic_capture_loop(bool for_darwin)
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now_ns);
 		elapsed_ms = now_ns / NSEC_PER_MSEC;
-
-		if (!unmuted && elapsed_ms >= 200u) {
-			unmuted = va_dec0_unmute();
+		if (emitting) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - emit_began, &emit_ns);
+			emit_elapsed_ms = emit_ns / NSEC_PER_MSEC;
 		}
-		if (!settled && elapsed_ms >= 300u) {
+
+		/* Ordered settle while muted: release analog HPF1_INIT -> switch to voice HPF -> unmute. */
+		if (!hpf1_released && elapsed_ms >= MIC_HPF1_RELEASE_MS) {
+			hpf1_released = wcd9395_hpf1_release();
+		}
+		if (!settled && hpf1_released && elapsed_ms >= MIC_HPF_SETTLE_MS) {
 			settled = va_dec0_settled();
 		}
+		if (!unmuted && settled && elapsed_ms >= MIC_UNMUTE_MS) {
+			unmuted = va_dec0_unmute();
+			if (unmuted) {
+				post_unmute_discard = MIC_POST_UNMUTE_DISCARD;
+			}
+		}
 		if ((for_darwin ? __atomic_load_n(&darwin_wants, __ATOMIC_ACQUIRE) == 0u
-		    : elapsed_ms >= (uint64_t)mic_secs * 1000ull) ||
+		    : ((emitting && emit_elapsed_ms >= (uint64_t)mic_secs * 1000ull) ||
+		    elapsed_ms >= (uint64_t)mic_secs * 1000ull + 2000ull)) ||
 		    mic_stopping || mic_broken) {
 			break;
 		}
@@ -2269,60 +2391,87 @@ mic_capture_loop(bool for_darwin)
 		{
 			int16_t *samples = (int16_t *)(mic_mem + (uintptr_t)MIC_PERIOD_STRIDE * next);
 			uint32_t got = mic_read_sizes[next] / 2u;
+			bool discard = false;
 
 			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + MIC_PERIOD_BYTES);
 			if (got > MIC_PERIOD_FRAMES) {
 				got = MIC_PERIOD_FRAMES;
 			}
-			if (got == 0u) {
-				sec_empty++;
-			} else {
+			if (got > 0u) {
 				heard_ms = elapsed_ms;
 			}
-			for (uint32_t i = 0; i < got; i++) {
-				int32_t v = samples[i];
-				uint32_t a = (uint32_t)(v < 0 ? -v : v);
 
-				if (v != 0) {
-					sec_nonzero++;
-					total_nonzero++;
-				}
-				sec_sum += v;
-				total_sum += v;
-				sec_sq += (uint64_t)((int64_t)v * v);
-				total_sq += (uint64_t)((int64_t)v * v);
-				if (a > sec_peak) {
-					sec_peak = a;
-				}
-				if (a > total_peak) {
-					total_peak = a;
-				}
+			/* Discard all muted settle periods and 2 post-unmute boundary periods before emitting. */
+			if (!unmuted) {
+				discard = true;
+			} else if (post_unmute_discard > 0u) {
+				post_unmute_discard--;
+				discard = true;
 			}
-			sec_frames += got;
-			total_frames += got;
-			if (!for_darwin && !t1_snapped && seconds == 0u && sec_frames >= MIC_RATE) {
-				for (uint32_t i = 0; i < 12u; i++) {
-					t1_snap[i] = (i < got) ? samples[i] : 0;
+			if (discard) {
+				discarded_periods++;
+			} else {
+				if (!emitting) {
+					emit_began = mach_absolute_time();
+					emitting = true;
+					say("mic_wcd9395: settle complete after %llu ms (%u periods discarded); "
+					    "applying %u-sample fade-in\n",
+					    elapsed_ms, discarded_periods, MIC_FADEIN_FRAMES);
 				}
-				t1_snapped = true;
-			}
-			if (for_darwin) {
-				ring_put(samples, got);
-			}
-			if (hakios_audio_recording_mic() && got > 0u) {
-				int16_t stereo[2 * 240];
-
-				for (uint32_t i = 0; i < got; i += 240u) {
-					uint32_t n = (got - i < 240u) ? (got - i) : 240u;
-
-					for (uint32_t j = 0; j < n; j++) {
-						stereo[2u * j] = stereo[2u * j + 1u] = samples[i + j];
+				if (fade_pos < MIC_FADEIN_FRAMES && got > 0u) {
+					for (uint32_t i = 0; i < got && fade_pos < MIC_FADEIN_FRAMES; i++, fade_pos++) {
+						samples[i] = (int16_t)(((int32_t)samples[i] *
+						    (int32_t)(fade_pos + 1u)) / (int32_t)MIC_FADEIN_FRAMES);
 					}
-					hakios_audio_record_fed(stereo, n);
 				}
+				if (got == 0u) {
+					sec_empty++;
+				}
+				for (uint32_t i = 0; i < got; i++) {
+					int32_t v = samples[i];
+					uint32_t a = (uint32_t)(v < 0 ? -v : v);
+
+					if (v != 0) {
+						sec_nonzero++;
+						total_nonzero++;
+					}
+					sec_sum += v;
+					total_sum += v;
+					sec_sq += (uint64_t)((int64_t)v * v);
+					total_sq += (uint64_t)((int64_t)v * v);
+					if (a > sec_peak) {
+						sec_peak = a;
+					}
+					if (a > total_peak) {
+						total_peak = a;
+					}
+				}
+				sec_frames += got;
+				total_frames += got;
+				if (!for_darwin && !t1_snapped && seconds == 0u && sec_frames >= MIC_RATE) {
+					for (uint32_t i = 0; i < 12u; i++) {
+						t1_snap[i] = (i < got) ? samples[i] : 0;
+					}
+					t1_snapped = true;
+				}
+				if (for_darwin) {
+					ring_put(samples, got);
+				}
+				if (hakios_audio_recording_mic() && got > 0u) {
+					int16_t stereo[2 * 240];
+
+					for (uint32_t i = 0; i < got; i += 240u) {
+						uint32_t n = (got - i < 240u) ? (got - i) : 240u;
+
+						for (uint32_t j = 0; j < n; j++) {
+							stereo[2u * j] = stereo[2u * j + 1u] = samples[i + j];
+						}
+						hakios_audio_record_fed(stereo, n);
+					}
+				}
+				sec_periods++;
 			}
 		}
-		sec_periods++;
 		if (!gpr_capture_read(next)) {
 			say("mic_wcd9395: RD_SHMEM requeue failed for period %u: STOPPED\n", next);
 			mic_broken = true;
@@ -2363,11 +2512,11 @@ mic_capture_loop(bool for_darwin)
 		int pk_db = level_dbfs10(total_peak);
 
 		say("mic_wcd9395: summary: %llu frames (%llu nonzero), dc %lld, rms %u (%d.%d dBFS), "
-		    "peak %u (%d.%d dBFS), reads %u, errors %u\n",
+		    "peak %u (%d.%d dBFS), reads %u, errors %u, discarded %u periods\n",
 		    total_frames, total_nonzero, total_sum / (int64_t)total_frames,
 		    rms, rms_db / 10, rms_db < 0 ? -rms_db % 10 : rms_db % 10,
 		    total_peak, pk_db / 10, pk_db < 0 ? -pk_db % 10 : pk_db % 10,
-		    mic_reads_done, mic_read_errors);
+		    mic_reads_done, mic_read_errors, discarded_periods);
 	}
 	return !heard_nothing && !mic_broken && (for_darwin || total_frames > 0u);
 }
@@ -2480,7 +2629,12 @@ run_darwin_mic(void)
 		bool failed;
 
 		if (__atomic_load_n(&darwin_wants, __ATOMIC_ACQUIRE) == 0u) {
-			sleep_ms(20);
+			assert_wait_timeout((event_t)&darwin_wants, THREAD_UNINT, 200, NSEC_PER_MSEC);
+			if (mic_stopping || __atomic_load_n(&darwin_wants, __ATOMIC_ACQUIRE) != 0u) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 			continue;
 		}
 		lck_mtx_lock(&mic_wcd_lock);
@@ -2589,14 +2743,33 @@ hakios_mic_wcd9395_dsp_up(void)
 	}
 	mic_secs = 3u;
 	mic_gain = 6u;
+	mic_dig_gain = MIC_DIG_GAIN_DEFAULT;
+	mic_adc_mode = WCD9395_ADC_MODE_NORMAL;
+	mic_hpf = VA_HPF_150HZ;
 	mic_swr_port = 2u;
 	mic_input = 1u;
 	if (PE_parse_boot_argn("mic_secs", &v, sizeof(v))) {
 		mic_secs = v < 1u ? 1u : v > 600u ? 600u : v;
 	}
+	/* mic_gain=N: WCD9395 ADC1 analog PGA gain (0..20, 1.5 dB/step; default 6 = +9.0 dB). */
 	if (PE_parse_boot_argn("mic_gain", &v, sizeof(v))) {
 		mic_gain = v > 20u ? 20u : v;
 	}
+	/* mic_dig_gain=N: VA-macro DEC0 digital gain in VA_TX0_VOL_CTL (0..24 dB, 1 dB/step; default 12 = +12 dB). */
+	if (PE_parse_boot_argn("mic_dig_gain", &v, sizeof(v))) {
+		mic_dig_gain = v > MIC_DIG_GAIN_MAX ? MIC_DIG_GAIN_MAX : v;
+	}
+	/* mic_adc_mode=N: WCD9395 ADC1 mode in 0x3410[3:0] (3=ADC_NORMAL 4.8 MHz default, 5=ADC_LP 2.4 MHz). */
+	if (PE_parse_boot_argn("mic_adc_mode", &v, sizeof(v))) {
+		if (v == WCD9395_ADC_MODE_NORMAL || v == WCD9395_ADC_MODE_LP) {
+			mic_adc_mode = v;
+		}
+	}
+	/* mic_hpf=N: VA-macro DEC0 steady HPF cutoff in VA_TX0_PATH_CFG0[6:5] (0=4 Hz, 1=75 Hz, 2=150 Hz default). */
+	if (PE_parse_boot_argn("mic_hpf", &v, sizeof(v))) {
+		mic_hpf = v > VA_HPF_150HZ ? VA_HPF_150HZ : v;
+	}
+	/* mic_swr_port=N: swr2 Master DP port for ADC1 (1..5; default 2 from phone.dts ch_type 0x2e). */
 	if (PE_parse_boot_argn("mic_swr_port", &v, sizeof(v))) {
 		mic_swr_port = v < 1u ? 1u : v > 5u ? 5u : v;
 	}
@@ -2620,6 +2793,7 @@ void
 hakios_mic_wcd9395_dsp_down(void)
 {
 	mic_stopping = true;
+	thread_wakeup((event_t)&darwin_wants);
 	for (unsigned waited = 0; waited < 5000u && mic_running; waited += 10u) {
 		sleep_ms(10);
 	}

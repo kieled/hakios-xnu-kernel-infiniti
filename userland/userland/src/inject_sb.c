@@ -1470,6 +1470,93 @@ is_clock_target_class(const char *cls)
 	    strcmp(cls, "SBClockApplicationIconImageView") == 0);
 }
 
+/*
+ * QuartzCore on a 120 Hz display clamps CADisplayLink preferredFrameRateRange {1,1,1} to its
+ * 10 Hz floor (120 / 12 = 10 fps), so throttling the range alone still fires SBUIPreciseClockTimer
+ * 10 times a second and forces backboardd + GPU to composite the idle Home Screen at 10.2 fps.
+ * Gate the display-link target's ObjC callback itself to at most 1 Hz (monotonic 950 ms window)
+ * so the Clock icon's second hand ticks cleanly once per second instead of 10x/s.
+ */
+#define CLOCK_HOOK_MAX 4
+static struct {
+	Class cls;
+	SEL sel;
+	void (*orig)(id self, SEL sel, id link);
+	uint64_t last_ns;
+	uint64_t gated;
+} clock_hooks[CLOCK_HOOK_MAX];
+static unsigned clock_hook_count;
+static mach_timebase_info_data_t clock_tb;
+
+static void
+clock_link_tick_gated(id self, SEL selector, id link)
+{
+	void (*orig)(id, SEL, id) = NULL;
+	unsigned slot = CLOCK_HOOK_MAX;
+	Class cls = object_getClass(self);
+
+	for (unsigned i = 0; i < clock_hook_count; i++) {
+		if (clock_hooks[i].sel == selector && (clock_hooks[i].cls == cls || class_getSuperclass(cls) == clock_hooks[i].cls)) {
+			orig = clock_hooks[i].orig;
+			slot = i;
+			break;
+		}
+	}
+	if (orig == NULL) {
+		return;
+	}
+	if (clock_1hz) {
+		uint64_t now_ns;
+
+		if (clock_tb.denom == 0) {
+			mach_timebase_info(&clock_tb);
+		}
+		now_ns = mach_absolute_time() * clock_tb.numer / (clock_tb.denom ? clock_tb.denom : 1u);
+		if (clock_hooks[slot].last_ns != 0 && now_ns >= clock_hooks[slot].last_ns &&
+		    now_ns - clock_hooks[slot].last_ns < 950000000ULL) {
+			clock_hooks[slot].gated++;
+			return;
+		}
+		clock_hooks[slot].last_ns = now_ns;
+	}
+	orig(self, selector, link);
+}
+
+static void
+install_clock_tick_gate(id target, SEL action)
+{
+	Class cls = target != NULL ? object_getClass(target) : NULL;
+	Method m;
+	char sig[48] = "?";
+
+	if (cls == NULL || action == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < clock_hook_count; i++) {
+		if (clock_hooks[i].cls == cls && clock_hooks[i].sel == action) {
+			return;
+		}
+	}
+	if (clock_hook_count >= CLOCK_HOOK_MAX) {
+		return;
+	}
+	m = class_getInstanceMethod(cls, action);
+	if (m == NULL || !types_of(m, sig, sizeof(sig)) || strcmp(sig, "v@:@") != 0) {
+		say("hakios: clock_1hz: -[%s %s] types %s != v@:@; callback left ungated\n",
+		    class_getName(cls), sel_getName(action), sig);
+		return;
+	}
+	clock_hooks[clock_hook_count].cls = cls;
+	clock_hooks[clock_hook_count].sel = action;
+	clock_hooks[clock_hook_count].orig = (void (*)(id, SEL, id))method_getImplementation(m);
+	clock_hooks[clock_hook_count].last_ns = 0;
+	clock_hooks[clock_hook_count].gated = 0;
+	clock_hook_count++;
+	method_setImplementation(m, (IMP)clock_link_tick_gated);
+	say("hakios: clock_1hz: gated -[%s %s] callback to <= 1 Hz (clock_1hz=0: as it was)\n",
+	    class_getName(cls), sel_getName(action));
+}
+
 static void
 mark_display_link(id link, id target, SEL action, const void *caller_address)
 {
@@ -1480,6 +1567,7 @@ mark_display_link(id link, id target, SEL action, const void *caller_address)
 	}
 	if (clock_1hz && link != NULL && target != NULL && is_clock_target_class(object_getClassName(target))) {
 		objc_setAssociatedObject(link, &dl_clock, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+		install_clock_tick_gate(target, action);
 	}
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p made for -[%s %s] by %s\n", (void *)link, target ? object_getClassName(target) : "nil",

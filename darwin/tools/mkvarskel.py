@@ -35,6 +35,7 @@ EXTRA = [   # path, mode, uid, gid
     ('/private/var/mobile/Library/Logs', 0o755, 501, 501),
     ('/private/var/mobile/Library/Stickers', 0o755, 501, 501),         # stickersd (avoids cold-boot CoreData storm)
     ('/private/var/root/Library/Caches', 0o700, 0, 0),
+    ('/private/var/root/Library/Caches/locationd', 0o755, 0, 0),       # locationd (root 0:0 on iOS 27; no _locationd uid)
     ('/private/var/root/Library/Preferences', 0o700, 0, 0),
     ('/private/var/root/Library/Logs', 0o700, 0, 0),
 ]

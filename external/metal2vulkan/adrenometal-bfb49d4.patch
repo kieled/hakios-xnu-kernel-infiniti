@@ -240,7 +240,7 @@ index b0e4293..bbb5a26 100644
  }
  static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
   if(!d)return false;
-+ {const MTLTextureSwizzleChannels w=d.swizzle;const bool odd=!(w.red==MTLTextureSwizzleRed&&w.green==MTLTextureSwizzleGreen&&w.blue==MTLTextureSwizzleBlue&&w.alpha==MTLTextureSwizzleAlpha);if(odd||d.pixelFormat==MTLPixelFormatRG8Unorm){static std::atomic<unsigned> swz;if(swz.fetch_add(1)<200)fprintf(stderr,"metal2vulkan: %s yuvlog swz texture fmt %lu %lux%lu swizzle %u%u%u%u usage %lx\n",getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned)w.red,(unsigned)w.green,(unsigned)w.blue,(unsigned)w.alpha,(unsigned long)d.usage);}}
++ {static const bool on=access("/private/var/ngpu/debug/yuvlog",F_OK)==0;if(on){const MTLTextureSwizzleChannels w=d.swizzle;const bool odd=!(w.red==MTLTextureSwizzleRed&&w.green==MTLTextureSwizzleGreen&&w.blue==MTLTextureSwizzleBlue&&w.alpha==MTLTextureSwizzleAlpha);if(odd||d.pixelFormat==MTLPixelFormatRG8Unorm){static std::atomic<unsigned> swz;if(swz.fetch_add(1)<200)fprintf(stderr,"metal2vulkan: %s yuvlog swz texture fmt %lu %lux%lu swizzle %u%u%u%u usage %lx\n",getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned)w.red,(unsigned)w.green,(unsigned)w.blue,(unsigned)w.alpha,(unsigned long)d.usage);}}}
   *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
         textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle),(uint64_t)d.allowGPUOptimizedContents};
   if(singleSample() && out->samples>1) {
@@ -271,7 +271,7 @@ index b0e4293..bbb5a26 100644
   return (id<MTLTexture>)v;
  }
  - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
-+ {static std::atomic<unsigned> swzv;if(swzv.fetch_add(1)<100)fprintf(stderr,"metal2vulkan: %s yuvlog swz view fmt %lu swizzle %u%u%u%u\n",getprogname(),(unsigned long)format,(unsigned)swizzle.red,(unsigned)swizzle.green,(unsigned)swizzle.blue,(unsigned)swizzle.alpha);}
++ {static const bool on=access("/private/var/ngpu/debug/yuvlog",F_OK)==0;static std::atomic<unsigned> swzv;if(on&&swzv.fetch_add(1)<100)fprintf(stderr,"metal2vulkan: %s yuvlog swz view fmt %lu swizzle %u%u%u%u\n",getprogname(),(unsigned long)format,(unsigned)swizzle.red,(unsigned)swizzle.green,(unsigned)swizzle.blue,(unsigned)swizzle.alpha);}
   const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
   if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
   NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
@@ -362,7 +362,7 @@ index b0e4293..bbb5a26 100644
  }
  // A texture over a two-plane surface: the bridge converts two-plane YCbCr planes on GPU from the surface's own layout.
 +static void probeYCbCr(id<MTLDevice> dev,id<MTLTexture> t,IOSurfaceRef s) {
-+ static std::atomic<unsigned> n;if(n.fetch_add(1)>=8)return;
++ static const bool on=access("/private/var/ngpu/debug/yuvlog",F_OK)==0;static std::atomic<unsigned> n;if(!on||n.fetch_add(1)>=8)return;
 + static id<MTLCommandQueue> q;static id<MTLComputePipelineState> ps;static std::mutex plock;static bool tried;
 + {std::lock_guard<std::mutex> hold(plock);
 +  if(!q)q=[dev newCommandQueue];
@@ -398,7 +398,7 @@ index b0e4293..bbb5a26 100644
   uint64_t chromaOffset=chroma>=base?chroma-base:0,chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
   size_t computed[4];   // myron: a 'b3a8' surface without plane rows
   if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
-+ {static std::atomic<unsigned> yuvlog3;if(yuvlog3.fetch_add(1)<60){const uint8_t *cb=(const uint8_t *)chroma;const size_t h=IOSurfaceGetHeightOfPlane(surface,1),w=IOSurfaceGetWidthOfPlane(surface,1);const uint8_t *mid=cb?cb+(h/2)*chromaRow+(w/2)*2:nullptr;fprintf(stderr,"metal2vulkan: %s yuvlog planes surface %u fmt %lu plane %lu: luma at %lu row %lu, chroma at %llu row %llu (%zux%zu), alloc %zu, chroma mid %02x %02x %02x %02x, luma row0 %02x %02x\n",getprogname(),IOSurfaceGetID(surface),(unsigned long)d.pixelFormat,(unsigned long)plane,(unsigned long)offset,(unsigned long)row,(unsigned long long)chromaOffset,(unsigned long long)chromaRow,w,h,IOSurfaceGetAllocSize(surface),mid?mid[0]:0,mid?mid[1]:0,mid?mid[2]:0,mid?mid[3]:0,base?((const uint8_t *)base)[offset]:0,base?((const uint8_t *)base)[offset+1]:0);}}
++ {static const bool on=access("/private/var/ngpu/debug/yuvlog",F_OK)==0;static std::atomic<unsigned> yuvlog3;if(on&&yuvlog3.fetch_add(1)<60){const uint8_t *cb=(const uint8_t *)chroma;const size_t h=IOSurfaceGetHeightOfPlane(surface,1),w=IOSurfaceGetWidthOfPlane(surface,1);const uint8_t *mid=cb?cb+(h/2)*chromaRow+(w/2)*2:nullptr;fprintf(stderr,"metal2vulkan: %s yuvlog planes surface %u fmt %lu plane %lu: luma at %lu row %lu, chroma at %llu row %llu (%zux%zu), alloc %zu, chroma mid %02x %02x %02x %02x, luma row0 %02x %02x\n",getprogname(),IOSurfaceGetID(surface),(unsigned long)d.pixelFormat,(unsigned long)plane,(unsigned long)offset,(unsigned long)row,(unsigned long long)chromaOffset,(unsigned long long)chromaRow,w,h,IOSurfaceGetAllocSize(surface),mid?mid[0]:0,mid?mid[1]:0,mid?mid[2]:0,mid?mid[3]:0,base?((const uint8_t *)base)[offset]:0,base?((const uint8_t *)base)[offset+1]:0);}}
   // Pass buffer.importedSurface (retained by the buffer's release callback), never the caller's temporary surface handle.
   const void *seedContext=(const void *)buffer.importedSurface;
   NmbTexture *handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
@@ -1681,7 +1681,7 @@ index b0e4293..bbb5a26 100644
  }
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
   NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
-+ if(d.width>=400 && d.height>=400){static std::atomic<unsigned> yuvlog2;if(yuvlog2.fetch_add(1)<200)fprintf(stderr,"metal2vulkan: %s yuvlog texture fmt %lu %lux%lu usage %lx storage %lu\n",getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(unsigned long)d.storageMode);}
++ if(gYuvLog && d.width>=400 && d.height>=400){static std::atomic<unsigned> yuvlog2;if(yuvlog2.fetch_add(1)<200)fprintf(stderr,"metal2vulkan: %s yuvlog texture fmt %lu %lux%lu usage %lx storage %lu\n",getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(unsigned long)d.storageMode);}
   NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
   if(gLogTextures && textureLogTurn())
    GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
@@ -1700,7 +1700,7 @@ index b0e4293..bbb5a26 100644
 +  const uint32_t f=IOSurfaceGetPixelFormat(surface);
 +  NSString *k=[NSString stringWithFormat:@"%08x/%lu/%lu/%zux%zu/%lu",f,(unsigned long)d.pixelFormat,(unsigned long)d.usage,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),(unsigned long)plane];
 +  if(![seen containsObject:k] && seen.count<300){[seen addObject:k];fprintf(stderr,"metal2vulkan: %s yuvlog surf any %c%c%c%c fmt %lu usage %lx %zux%zu plane %lu/%zu id %u\n",getprogname(),(char)(f>>24),(char)(f>>16),(char)(f>>8),(char)f,(unsigned long)d.pixelFormat,(unsigned long)d.usage,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),(unsigned long)plane,planes,IOSurfaceGetID(surface));}}
-+ if(planes>=2){static std::atomic<unsigned> yuvlog;if(yuvlog.fetch_add(1)<300){const uint32_t f=IOSurfaceGetPixelFormat(surface);fprintf(stderr,"metal2vulkan: %s yuvlog surface %u %c%c%c%c %zux%zu plane %lu/%zu desc fmt %lu %lux%lu usage %lx\n",getprogname(),IOSurfaceGetID(surface),(char)(f>>24),(char)(f>>16),(char)(f>>8),(char)f,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),(unsigned long)plane,planes,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage);}}
++ if(gYuvLog && planes>=2){static std::atomic<unsigned> yuvlog;if(yuvlog.fetch_add(1)<300){const uint32_t f=IOSurfaceGetPixelFormat(surface);fprintf(stderr,"metal2vulkan: %s yuvlog surface %u %c%c%c%c %zux%zu plane %lu/%zu desc fmt %lu %lux%lu usage %lx\n",getprogname(),IOSurfaceGetID(surface),(char)(f>>24),(char)(f>>16),(char)(f>>8),(char)f,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),(unsigned long)plane,planes,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage);}}
   const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
 + if(rotation>=1 && rotation<=3 && planes<=1 && plane==0){id<MTLTexture> turned=turnedTexture((id<MTLDevice>)self,d,surface,(unsigned)rotation);if(turned)return turned;}
   if(planes)gSurfacePlanar++;
@@ -1712,7 +1712,7 @@ index b0e4293..bbb5a26 100644
   }
 - [texture countUse];return (id<MTLTexture>)texture;
 + [texture countUse];
-+ if(planes>=2 && d.pixelFormat==500)probeYCbCr((id<MTLDevice>)self,(id<MTLTexture>)texture,surface);
++ if(gYuvLog && planes>=2 && d.pixelFormat==500)probeYCbCr((id<MTLDevice>)self,(id<MTLTexture>)texture,surface);
 + return (id<MTLTexture>)texture;
  }
  - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {

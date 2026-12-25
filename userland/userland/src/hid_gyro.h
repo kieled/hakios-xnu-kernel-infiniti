@@ -47,6 +47,7 @@
 
 #define HID_USAGE_GYRO                  0x09
 #define HID_EVENT_GYRO                  20      /* kIOHIDEventTypeGyro */
+#define GYRO_DEADBAND_MRAD              8       /* stationary gyro noise floor (8 mrad/s ~= 0.46 deg/s) */
 
 typedef IOHIDEventRef (*gyro_event_fn)(CFAllocatorRef allocator, uint64_t time, double x, double y, double z, uint32_t options);
 
@@ -112,11 +113,13 @@ gyro_thread(void *client)
 {
 	static mach_timebase_info_data_t base;
 	struct motion_feed feed = { 0 };
+	struct motion_deadband deadband = { 0 };
 	struct gyro_sample sample;
 	struct service *kept = NULL;
 	IOHIDServiceClientRef service;
 	long long said = -2;            /* the "ReportInterval" last said in the log */
-	unsigned sent = 0;
+	unsigned sent = 0, suppressed = 0;
+	int deadband_mrad = motion_deadband_bootarg("gyro_deadband", GYRO_DEADBAND_MRAD);
 	bool failed = false;
 	int waited = 0;
 
@@ -166,10 +169,12 @@ gyro_thread(void *client)
 		}
 		if (motion_interval(asked) != 0 && gyro_kernel_sample(&sample) &&
 		    motion_feed_take(&feed, sample.number, sample.time * base.numer / base.denom / 1000, asked)) {
-			if (gyro_send(service, &sample)) {
+			if (!motion_deadband_changed(&deadband, sample.mrad, deadband_mrad)) {
+				suppressed++;
+			} else if (gyro_send(service, &sample)) {
 				if (sent++ == 0) {
-					say("hakios: gyro: the first rates sent: %d %d %d milli-rad/s\n", sample.mrad[0], sample.mrad[1],
-					    sample.mrad[2]);
+					say("hakios: gyro: the first rates sent: %d %d %d milli-rad/s (deadband %d mrad/s)\n",
+					    sample.mrad[0], sample.mrad[1], sample.mrad[2], deadband_mrad);
 				}
 			} else if (!failed) {
 				say("hakios: gyro: no event could be made for a sample's rates\n");
@@ -178,7 +183,8 @@ gyro_thread(void *client)
 		}
 		usleep(MOTION_LOOK_MS * 1000);
 	}
-	say("hakios: gyro: the kernel no longer gives the gyroscope's rates (%u sent): the service falls silent\n", sent);
+	say("hakios: gyro: the kernel no longer gives the gyroscope's rates (%u sent, %u suppressed): the service falls silent\n",
+	    sent, suppressed);
 	return NULL;
 }
 

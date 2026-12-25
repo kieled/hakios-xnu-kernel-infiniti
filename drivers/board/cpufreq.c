@@ -16,6 +16,7 @@
  * whose hardware is not in charge of its clock (the block's enable bit clear) is left alone, as Linux leaves it.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -78,12 +79,28 @@ psci_smp_deep_idle_status(void)
 {
 	return 0;
 }
+
+uint64_t psci_smp_cluster_idle_total(void);
+__attribute__((weak)) uint64_t
+psci_smp_cluster_idle_total(void)
+{
+	return 0;
+}
+
+int64_t psci_smp_cluster_idle_status(void);
+__attribute__((weak)) int64_t
+psci_smp_cluster_idle_status(void)
+{
+	return 0;
+}
 #else
 extern bool hakios_ddr_set_active(bool active);
 extern bool hakios_ddr_set_tier(uint8_t tier);
 extern uint64_t hakios_tb_emulated_total(void);
 extern uint64_t psci_smp_deep_idle_total(void);
 extern int64_t psci_smp_deep_idle_status(void);
+extern uint64_t psci_smp_cluster_idle_total(void);
+extern int64_t psci_smp_cluster_idle_status(void);
 #endif
 
 /* (the loader's log as well: this runs early, and the kernel's own log of a run keeps only its end) */
@@ -490,7 +507,9 @@ llcc_quiesce(void)
  * a burst of compiles gets all seven, a gesture the four. The scheduler's own failsafe gives every core back to a
  * real-time thread that would otherwise wait.
  */
-#define PARK_MS                 8               /* how often the big cores' load is looked at */
+#define PARK_MS                 8               /* how often the big cores' load is looked at while active */
+#define PARK_IDLE_MS            32              /* relaxed cadence when calm at floor and DDR idle (~31 Hz vs 115 Hz) */
+#define PARK_IDLE_CALM_LOOKS    16              /* consecutive calm 8 ms looks (~128 ms) before relaxing to PARK_IDLE_MS */
 #define PARK_BUSY               85              /* % busy of the least busy big core: every big core is taken */
 #define PARK_CALM               60              /* % busy of the least busy big core under which the small ones go again */
 #define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
@@ -735,11 +754,17 @@ gov_start_scmi(void)
 	}
 }
 
+static int park_wake;
+static uint32_t park_sleeping_idle;
+
 /* Active touch input hint (input.c): sets touch_moving for GOV_HINT_MS (200 ms). Any context but an interrupt's; cheap. */
 void
 hakios_cpufreq_hint(void)
 {
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
+	if (os_atomic_load(&park_sleeping_idle, relaxed) != 0) {
+		thread_wakeup((event_t)&park_wake);
+	}
 }
 
 /* High-rate display swap hint (MiniIOMobileFramebuffer.cpp): sets frame_moving for GOV_FRAME_HINT_MS (64 ms). */
@@ -751,6 +776,9 @@ hakios_cpufreq_frame_hint(uint32_t gap_ms)
 		return;
 	}
 	os_atomic_store(&gov_frame_hint_at, mach_absolute_time(), relaxed);
+	if (os_atomic_load(&park_sleeping_idle, relaxed) != 0) {
+		thread_wakeup((event_t)&park_wake);
+	}
 }
 
 /* True if a touch hint arrived within window_ms (used by display swap gating). */
@@ -997,7 +1025,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
-	uint32_t big = 0, all = 0, calm = 0;
+	uint32_t big = 0, all = 0, calm = 0, idle_calm = 0;
 	bool parked;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
@@ -1023,8 +1051,17 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	for (;;) {
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
+		uint32_t any_busy = 0;
+		bool at_floor = true;
 
-		delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		if (idle_calm >= PARK_IDLE_CALM_LOOKS) {
+			os_atomic_store(&park_sleeping_idle, 1u, relaxed);
+			assert_wait_timeout((event_t)&park_wake, THREAD_UNINT, PARK_IDLE_MS, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+			os_atomic_store(&park_sleeping_idle, 0u, relaxed);
+		} else {
+			delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		}
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
@@ -1035,6 +1072,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			any_busy = MAX(any_busy, busy_of[i]);
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
@@ -1043,6 +1081,29 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		park_stat.looks++;
 		if (gov_on) {
 			gov_look(busy_of);
+			for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+				if (gov[d].base == 0 && !gov[d].scmi) {
+					continue;
+				}
+				uint32_t floor_lvl = gov[d].scmi ? gov[d].scmi_min : 0u;
+				if (gov[d].row > floor_lvl) {
+					at_floor = false;
+				}
+			}
+		}
+		{
+			const uint64_t touch_hint = os_atomic_load(&gov_hint_at, relaxed);
+			const uint64_t frame_hint = os_atomic_load(&gov_frame_hint_at, relaxed);
+			const bool moving = (touch_hint != 0 && now >= touch_hint && (now - touch_hint) < gov_hint_span) ||
+			    (frame_hint != 0 && now >= frame_hint && (now - frame_hint) < gov_frame_hint_span);
+
+			if (!moving && any_busy < 10u && at_floor && ddr_tier == DDR_TIER_IDLE && (!parking || parked)) {
+				if (idle_calm < PARK_IDLE_CALM_LOOKS) {
+					idle_calm++;
+				}
+			} else {
+				idle_calm = 0;
+			}
 		}
 		if (!parking) {
 			/* (no parking: the governor alone) */
@@ -1085,22 +1146,34 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				memset(gov[d].looks_at, 0, sizeof(gov[d].looks_at));
 			}
 			/* (and how often programs read the timer themselves: each one a trap to the EL0 vector's 24 MHz answer, locore.s) */
-			static uint64_t tb_said, deep_said;
-			static bool deep_err_said;
-			uint64_t tb_now = hakios_tb_emulated_total(), deep_now = psci_smp_deep_idle_total(), tb_ns;
-			int64_t deep_err = psci_smp_deep_idle_status();
-			char deep_buf[32];
+			static uint64_t tb_said, deep_said, cl_said;
+			static bool deep_err_said, cl_err_said;
+			uint64_t tb_now = hakios_tb_emulated_total(), deep_now = psci_smp_deep_idle_total(),
+			    cl_now = psci_smp_cluster_idle_total(), tb_ns;
+			int64_t deep_err = psci_smp_deep_idle_status(), cl_err = psci_smp_cluster_idle_status();
+			char deep_buf[64];
 
 			if (deep_err != 0 && !deep_err_said) {
 				deep_err_said = true;
 				tell("psci: deep idle disabled at runtime after PSCI_CPU_SUSPEND returned %lld\n", (long long)deep_err);
+			}
+			if (cl_err != 0 && !cl_err_said) {
+				cl_err_said = true;
+				tell("psci: cluster deep idle disabled at runtime after PSCI_CPU_SUSPEND returned %lld\n", (long long)cl_err);
 			}
 			absolutetime_to_nanoseconds(now - said, &tb_ns);
 			if (deep_err != 0) {
 				snprintf(deep_buf, sizeof(deep_buf), "deep OFF(%lld)", (long long)deep_err);
 			} else {
 				uint64_t deep_rate = tb_ns >= 1000000 ? (deep_now - deep_said) * 1000ull / (tb_ns / 1000000ull) : 0ull;
-				snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s", deep_rate);
+				if (cl_err != 0) {
+					snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s cl OFF(%lld)", deep_rate, (long long)cl_err);
+				} else if (cl_now > 0) {
+					uint64_t cl_rate = tb_ns >= 1000000 ? (cl_now - cl_said) * 1000ull / (tb_ns / 1000000ull) : 0ull;
+					snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s cl %llu/s", deep_rate, cl_rate);
+				} else {
+					snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s", deep_rate);
+				}
 			}
 			static const char * const ddr_tier_names[3] = { "lo", "mid", "hi" };
 			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s; "
@@ -1110,6 +1183,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			    ddr_tier <= DDR_TIER_HIGH ? ddr_tier_names[ddr_tier] : "hi", ddr_to_active, ddr_to_idle, ddr_lo_looks);
 			tb_said = tb_now;
 			deep_said = deep_now;
+			cl_said = cl_now;
 			gov_hinted = 0;
 			ddr_to_active = 0;
 			ddr_to_idle = 0;

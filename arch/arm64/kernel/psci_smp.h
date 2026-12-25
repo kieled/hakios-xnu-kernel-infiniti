@@ -30,6 +30,8 @@ extern uint64_t         psci_smp_deep_idles[];
 extern int64_t          psci_smp_deep_status;
 extern uint64_t         psci_smp_deep_idle_total(void);
 extern int64_t          psci_smp_deep_idle_status(void);
+extern uint64_t         psci_smp_cluster_idle_total(void);
+extern int64_t          psci_smp_cluster_idle_status(void);
 
 /* The system's sleep, on the boot processor (GenericARMCPU::quiesceCPU()); and a wake asked for, in mach_absolute_time() */
 extern void             psci_smp_cpu_sleep(void) __dead2;

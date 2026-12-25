@@ -170,11 +170,13 @@ hakios_ddr_set_active(bool active)
 	return hakios_ddr_set_tier(active ? 2u : 0u);
 }
 
-static uint64_t fake_tb_total, fake_deep_total;
-static int64_t fake_deep_status;
+static uint64_t fake_tb_total, fake_deep_total, fake_cluster_total;
+static int64_t fake_deep_status, fake_cluster_status;
 uint64_t hakios_tb_emulated_total(void) { return fake_tb_total; }
 uint64_t psci_smp_deep_idle_total(void) { return fake_deep_total; }
 int64_t psci_smp_deep_idle_status(void) { return fake_deep_status; }
+uint64_t psci_smp_cluster_idle_total(void) { return fake_cluster_total; }
+int64_t psci_smp_cluster_idle_status(void) { return fake_cluster_status; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1

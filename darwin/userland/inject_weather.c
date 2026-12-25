@@ -72,12 +72,16 @@
  * Every word is checked against the build's before any is written; on another build nothing is touched.
  * A state saved before the fix still fails once (it was written in the old order); the next is read.
  */
+#include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <notify.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <ptrauth.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -650,6 +654,206 @@ patch_preprocessed(const struct mach_header_64 *mh, uint64_t slide)
 
 }
 
+/*
+ * Weather "Go to Settings" URL redirect:
+ * On Darwin 27.2 (24B119), Weather's Location Services prompt opens Apple's private scheme
+ * `settings-navigation://com.apple.Settings.PrivacyAndSecurity/LOCATION/com.apple.weather`
+ * (or `app-settings:`), which silently no-ops through LSApplicationWorkspace here.
+ * Intercept those URL opens inside Weather and route them via SpringBoardServices'
+ * SBSOpenSensitiveURLAndUnlock("prefs:root=Privacy&path=LOCATION", true) (Weather already holds
+ * com.apple.springboard.opensensitiveurl), with fallbacks to `app-prefs:root=Privacy&path=LOCATION`
+ * and SpringBoard's /private/var/tmp/hakios-open + com.hakios.open launcher.
+ */
+static _Thread_local int hk_weather_in_open;
+
+static bool
+weather_url_is_settings(const char *u)
+{
+	return u != NULL && (strncmp(u, "settings-navigation:", 20) == 0 ||
+	    strncmp(u, "app-settings:", 13) == 0);
+}
+
+static const char *
+weather_url_cstr(id url, char *buf, size_t cap)
+{
+	if (url == nil || cap == 0) {
+		return NULL;
+	}
+	id abs = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString"));
+	if (abs == nil) {
+		return NULL;
+	}
+	const char *s = ((const char *(*)(id, SEL))objc_msgSend)(abs, sel_registerName("UTF8String"));
+	if (s == NULL) {
+		return NULL;
+	}
+	snprintf(buf, cap, "%s", s);
+	return buf;
+}
+
+static bool
+weather_open_sbs_url(const char *target)
+{
+	static int (*sbs_open)(CFURLRef, Boolean);
+	static bool sbs_loaded;
+
+	if (!sbs_loaded) {
+		void *sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+		if (sbs != NULL) {
+			sbs_open = (int (*)(CFURLRef, Boolean))dlsym(sbs, "SBSOpenSensitiveURLAndUnlock");
+		}
+		sbs_loaded = true;
+	}
+	if (sbs_open == NULL) {
+		return false;
+	}
+	CFURLRef cfurl = CFURLCreateWithBytes(NULL, (const UInt8 *)target, (CFIndex)strlen(target),
+	    kCFStringEncodingUTF8, NULL);
+	if (cfurl == NULL) {
+		return false;
+	}
+	int ok = sbs_open(cfurl, true);
+	CFRelease(cfurl);
+	return ok != 0;
+}
+
+static bool
+weather_redirect_settings_url(const char *orig_url)
+{
+	const char *primary = "prefs:root=Privacy&path=LOCATION";
+	const char *secondary = "app-prefs:root=Privacy&path=LOCATION";
+
+	if (weather_open_sbs_url(primary)) {
+		say("hakios: weather: redirected '%s' -> '%s' via SBSOpenSensitiveURLAndUnlock (ok)\n",
+		    orig_url, primary);
+		return true;
+	}
+	if (weather_open_sbs_url(secondary)) {
+		say("hakios: weather: redirected '%s' -> '%s' via SBSOpenSensitiveURLAndUnlock (ok)\n",
+		    orig_url, secondary);
+		return true;
+	}
+	/* Fallback: SpringBoard's inject_sb.c FBSSystemService launcher */
+	int fd = open("/private/var/tmp/hakios-open", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (fd >= 0) {
+		static const char prefs_bid[] = "com.apple.Preferences\n";
+		(void)write(fd, prefs_bid, sizeof(prefs_bid) - 1);
+		close(fd);
+		notify_post("com.hakios.open");
+		say("hakios: weather: redirected '%s' -> com.apple.Preferences via com.hakios.open fallback\n",
+		    orig_url);
+		return true;
+	}
+	say("hakios: weather: redirect FAILED for '%s'\n", orig_url);
+	return false;
+}
+
+static void (*orig_uiapp_open_url)(id, SEL, id, id, void (^)(BOOL));
+static void
+hook_uiapp_open_url(id self, SEL _cmd, id url, id options, void (^completion)(BOOL))
+{
+	char ubuf[512];
+	const char *u = weather_url_cstr(url, ubuf, sizeof(ubuf));
+
+	if (!hk_weather_in_open && weather_url_is_settings(u)) {
+		hk_weather_in_open = 1;
+		bool ok = weather_redirect_settings_url(u);
+		hk_weather_in_open = 0;
+		if (completion != NULL) {
+			completion(ok ? YES : NO);
+		}
+		return;
+	}
+	if (orig_uiapp_open_url != NULL) {
+		orig_uiapp_open_url(self, _cmd, url, options, completion);
+	}
+}
+
+static void (*orig_uiscene_open_url)(id, SEL, id, id, void (^)(BOOL));
+static void
+hook_uiscene_open_url(id self, SEL _cmd, id url, id options, void (^completion)(BOOL))
+{
+	char ubuf[512];
+	const char *u = weather_url_cstr(url, ubuf, sizeof(ubuf));
+
+	if (!hk_weather_in_open && weather_url_is_settings(u)) {
+		hk_weather_in_open = 1;
+		bool ok = weather_redirect_settings_url(u);
+		hk_weather_in_open = 0;
+		if (completion != NULL) {
+			completion(ok ? YES : NO);
+		}
+		return;
+	}
+	if (orig_uiscene_open_url != NULL) {
+		orig_uiscene_open_url(self, _cmd, url, options, completion);
+	}
+}
+
+static BOOL (*orig_ls_open_sensitive)(id, SEL, id, id, id *);
+static BOOL
+hook_ls_open_sensitive(id self, SEL _cmd, id url, id options, id *error)
+{
+	char ubuf[512];
+	const char *u = weather_url_cstr(url, ubuf, sizeof(ubuf));
+
+	if (!hk_weather_in_open && weather_url_is_settings(u)) {
+		hk_weather_in_open = 1;
+		bool ok = weather_redirect_settings_url(u);
+		hk_weather_in_open = 0;
+		if (ok && error != NULL) {
+			*error = nil;
+		}
+		return ok ? YES : NO;
+	}
+	return orig_ls_open_sensitive != NULL ? orig_ls_open_sensitive(self, _cmd, url, options, error) : NO;
+}
+
+static int settings_hooks_installed;
+
+static void
+install_settings_url_hooks(void)
+{
+	unsigned hooks = 0;
+
+	if (settings_hooks_installed) {
+		return;
+	}
+	Class uiapp = objc_getClass("UIApplication");
+	if (uiapp != Nil) {
+		Method m = class_getInstanceMethod(uiapp, sel_registerName("openURL:options:completionHandler:"));
+		if (m != NULL && orig_uiapp_open_url == NULL) {
+			orig_uiapp_open_url = (void (*)(id, SEL, id, id, void (^)(BOOL)))method_getImplementation(m);
+			method_setImplementation(m, (IMP)hook_uiapp_open_url);
+			hooks++;
+		}
+	}
+	Class uiscene = objc_getClass("UIScene");
+	if (uiscene != Nil) {
+		Method m = class_getInstanceMethod(uiscene, sel_registerName("openURL:options:completionHandler:"));
+		if (m != NULL && orig_uiscene_open_url == NULL) {
+			orig_uiscene_open_url = (void (*)(id, SEL, id, id, void (^)(BOOL)))method_getImplementation(m);
+			method_setImplementation(m, (IMP)hook_uiscene_open_url);
+			hooks++;
+		}
+	}
+	Class lsw = objc_getClass("LSApplicationWorkspace");
+	if (lsw != Nil) {
+		Method m = class_getInstanceMethod(lsw, sel_registerName("openSensitiveURL:withOptions:error:"));
+		if (m != NULL && orig_ls_open_sensitive == NULL) {
+			orig_ls_open_sensitive = (BOOL (*)(id, SEL, id, id, id *))method_getImplementation(m);
+			method_setImplementation(m, (IMP)hook_ls_open_sensitive);
+			hooks++;
+		}
+	}
+	if (hooks > 0) {
+		say("hakios: weather: Settings URL redirect hooks armed (+%u methods)\n", hooks);
+	}
+	if (orig_uiapp_open_url != NULL && orig_uiscene_open_url != NULL && orig_ls_open_sensitive != NULL) {
+		settings_hooks_installed = 1;
+	}
+}
+
 static void
 added(const struct mach_header *mh, intptr_t slide)
 {
@@ -667,7 +871,11 @@ added(const struct mach_header *mh, intptr_t slide)
 
 		if (name != NULL && strcmp(name, "/Weather") == 0 && strstr(info.dli_fname, "/Weather.app/") != NULL) {
 			patch_preprocessed((const struct mach_header_64 *)mh, (uint64_t)slide);
+			install_settings_url_hooks();
 		}
+	}
+	if (weather_done && !settings_hooks_installed) {
+		install_settings_url_hooks();
 	}
 }
 

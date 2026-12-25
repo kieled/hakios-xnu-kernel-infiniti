@@ -546,6 +546,45 @@ APPSTORED_PY
 	printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist\n' >> $T/etc/var.skel
 fi
 
+# Pre-seed Location Services master switch + Weather / WeatherWidget CoreLocation authorization so Weather
+# opens straight past the "Location Services" dead-end prompt on fresh RAM boots. On iOS 27, locationd runs
+# as root (uid 0, gid 0 — no _locationd user in /etc/passwd), reads /private/var/root/Library/Caches/locationd/
+# clients.plist, and mkimage26.py installs staged system apps under /Applications/*.app (NEVER inject
+# libhakios-mescal.dylib into locationd).
+mkdir -p "$T/var/mobile/Library/Preferences" "$T/var/root/Library/Preferences" "$T/var/root/Library/Caches/locationd"
+python3 - "$T/var/mobile/Library/Preferences/com.apple.locationd.plist" \
+    "$T/var/root/Library/Preferences/com.apple.locationd.plist" \
+    "$T/var/root/Library/Caches/locationd/clients.plist" <<'PY'
+import plistlib, sys
+for prefs_path in (sys.argv[1], sys.argv[2]):
+    with open(prefs_path, 'wb') as f:
+        plistlib.dump({'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+clients = {
+    'com.apple.weather': {
+        'Authorized': True,
+        'Authorization': 4,
+        'BundleId': 'com.apple.weather',
+        'BundlePath': '/Applications/Weather.app',
+        'Executable': '/Applications/Weather.app/Weather',
+        'Registered': '/Applications/Weather.app/Weather',
+        'Whitelisted': False,
+    },
+    'com.apple.weather.widget': {
+        'Authorized': True,
+        'Authorization': 4,
+        'BundleId': 'com.apple.weather.widget',
+        'BundlePath': '/Applications/Weather.app/PlugIns/WeatherWidget.appex',
+        'Executable': '/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget',
+        'Registered': '/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget',
+        'Whitelisted': False,
+    },
+}
+with open(sys.argv[3], 'wb') as f:
+    plistlib.dump(clients, f, fmt=plistlib.FMT_BINARY)
+PY
+printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.locationd.plist\t/var/mobile/Library/Preferences/com.apple.locationd.plist\n' >> "$T/etc/var.skel"
+printf 'f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.locationd.plist\t/var/root/Library/Preferences/com.apple.locationd.plist\n' >> "$T/etc/var.skel"
+printf 'd\t755\t0\t0\t/private/var/root/Library/Caches/locationd\nf\t644\t0\t0\t/private/var/root/Library/Caches/locationd/clients.plist\t/var/root/Library/Caches/locationd/clients.plist\n' >> "$T/etc/var.skel"
 # The persona manifest. usermanagerd reads /private/var/keybags/persona.kb as it starts and aborts without
 # it ("Daemon failed to load persona manifest."), and every daemon that asks it for the user's personas
 # waits (runningboardd, so backboardd and SpringBoard). On an iPhone the file is left by the restore; this
@@ -607,8 +646,9 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
 # 19.2 MHz CoreAudio / CoreHaptics / AVFAudio timebase fix (Apple hardcodes 24 MHz constants in __TEXT,__const/__literal8;
-# src: components/audio/inject_timebase.c).
-echo "/hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard backboardd" >> $T/etc/inject.conf
+# src: components/audio/inject_timebase.c). Includes mediaplaybackd, AudioConverterService, and com.apple.WebKit.GPU so
+# media playback audio deadlines stay aligned with audiomxd under 19.2 MHz CNTVCT (prevents 1st-video 21 s stall).
+echo "/hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard backboardd mediaplaybackd AudioConverterService com.apple.WebKit.GPU" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf

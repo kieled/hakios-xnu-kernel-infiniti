@@ -188,10 +188,15 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  * this ran beside it), or a moment later by a thread of this file's if no frames are going
  * out, or by whoever asks for the memory if that comes first.
  */
-#define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
+#define SURFACE_KEEP_FROM       (256u << 10)    /* bytes: pool NV12 video frames (376 KiB) and WebKit tiles too */
+#define SURFACE_BIG_FROM        (4u << 20)      /* partition boundary: keep small video/tiles separate from big frames */
 #define SURFACE_PAGEABLE_FROM   (256u << 10)    /* bytes: keep large pixel buffers out of KMA_DATA_SHARED */
-#define SURFACE_KEPT            8
-#define SURFACE_KEPT_MAX        (112u << 20)    /* cap kept pool byte budget so 120 Hz + camera coexist cleanly */
+#define SURFACE_KEPT_SMALL      16              /* slots [0..15]: < 4 MiB surfaces */
+#define SURFACE_KEPT_BIG        16              /* slots [16..31]: >= 4 MiB surfaces */
+#define SURFACE_KEPT            (SURFACE_KEPT_SMALL + SURFACE_KEPT_BIG)
+#define SURFACE_KEPT_SMALL_MAX  (32u << 20)     /* 32 MiB cap for small (<4 MiB) kept surfaces */
+#define SURFACE_KEPT_BIG_MAX    (64u << 20)     /* 64 MiB cap for big (>=4 MiB) kept surfaces */
+#define SURFACE_KEPT_MAX        (SURFACE_KEPT_SMALL_MAX + SURFACE_KEPT_BIG_MAX) /* 96 MiB hard total cap */
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
 #define SURFACE_CLEAR_CHUNK     (1u << 20)      /* 1 MiB L2-friendly zero+writeback slices */
 
@@ -494,6 +499,12 @@ surfaceKeptDrainAll(void)
 	return freed;
 }
 
+extern "C" uint64_t
+MiniIOSurfaceTrimKept(void)
+{
+	return surfaceKeptDrainAll();
+}
+
 /* Memory for a surface: the state page and `bytes` after it, all zeroes. */
 /*
  * The display's size, whose frames of the window server's are made in one piece below 4 GB (MiniIOSurfaceSetScanout), for the
@@ -586,10 +597,13 @@ surfaceMemory(vm_size_t bytes, bool * outPageable)
 	bool wantPageable = minisurf_use_pageable(gSurfacePageable, bytes);
 
 	if (bytes >= SURFACE_KEEP_FROM && gSurfaceKeptLock != NULL) {
+		const unsigned pStart = bytes < SURFACE_BIG_FROM ? 0u : SURFACE_KEPT_SMALL;
+		const unsigned pEnd = bytes < SURFACE_BIG_FROM ? SURFACE_KEPT_SMALL : SURFACE_KEPT;
+
 		IOLockLock(gSurfaceKeptLock);
 		for (int pass = 0; pass < 2 && memory == NULL; pass++) {
 			/* one that is clear already, if there is one */
-			for (unsigned i = 0; i < SURFACE_KEPT && memory == NULL; i++) {
+			for (unsigned i = pStart; i < pEnd && memory == NULL; i++) {
 				if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy &&
 				    gSurfaceKept[i].pageable == wantPageable && (pass == 1 || gSurfaceKept[i].clear) &&
 				    gSurfaceKept[i].memory->getCapacity() == bytes) {
@@ -655,11 +669,18 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 	bool evictedPageable[SURFACE_KEPT];
 	uint32_t evCount = 0;
 
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
+	const vm_size_t cap = memory->getCapacity();
+	const bool isBig = cap >= SURFACE_BIG_FROM;
+	const unsigned pStart = isBig ? SURFACE_KEPT_SMALL : 0u;
+	const unsigned pEnd = isBig ? SURFACE_KEPT : SURFACE_KEPT_SMALL;
+	const uint64_t pMaxBytes = isBig ? SURFACE_KEPT_BIG_MAX : SURFACE_KEPT_SMALL_MAX;
+	const uint32_t maxSame = isBig ? 4u : 6u;
+
+	if (cap >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
 		OSIncrementAtomic(&gSurfacesNotKept[0]);
 	}
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 &&
-	    memory->getCapacity() <= SURFACE_KEPT_MAX && gSurfaceKeptLock != NULL) {
+	if (cap >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 &&
+	    cap <= pMaxBytes && gSurfaceKeptLock != NULL) {
 		int slot = -1;
 		int oldest = -1;
 		uint64_t total = 0;
@@ -667,7 +688,7 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 		int oldestSame = -1;
 
 		IOLockLock(gSurfaceKeptLock);
-		for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		for (unsigned i = pStart; i < pEnd; i++) {
 			if (gSurfaceKept[i].memory == NULL) {
 				if (slot < 0) {
 					slot = (int) i;
@@ -675,11 +696,11 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 				continue;
 			}
 			total += gSurfaceKept[i].memory->getCapacity();
-			if (gSurfaceKept[i].memory->getCapacity() == memory->getCapacity()) {
+			if (gSurfaceKept[i].memory->getCapacity() == cap) {
 				sameCount++;
 			}
 			if (!gSurfaceKept[i].busy) {
-				if (gSurfaceKept[i].memory->getCapacity() == memory->getCapacity() &&
+				if (gSurfaceKept[i].memory->getCapacity() == cap &&
 				    (oldestSame < 0 || gSurfaceKept[i].since < gSurfaceKept[oldestSame].since)) {
 					oldestSame = (int) i;
 				}
@@ -689,9 +710,9 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 			}
 		}
 		int pick = -1;
-		if (slot >= 0 && total + memory->getCapacity() <= SURFACE_KEPT_MAX && sameCount < 4u) {
+		if (slot >= 0 && total + cap <= pMaxBytes && sameCount < maxSame) {
 			pick = slot;
-		} else if (oldestSame >= 0 && (sameCount >= 3u || total + memory->getCapacity() > SURFACE_KEPT_MAX)) {
+		} else if (oldestSame >= 0 && (sameCount >= maxSame - 1u || total + cap > pMaxBytes)) {
 			pick = oldestSame;
 		} else if (oldest >= 0) {
 			pick = oldest;
@@ -712,7 +733,7 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 		for (;;) {
 			uint64_t tot = 0;
 			int victim = -1;
-			for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+			for (unsigned i = pStart; i < pEnd; i++) {
 				if (gSurfaceKept[i].memory == NULL) {
 					continue;
 				}
@@ -722,7 +743,7 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 					victim = (int) i;
 				}
 			}
-			if (tot <= SURFACE_KEPT_MAX || victim < 0 || evCount >= SURFACE_KEPT) {
+			if (tot <= pMaxBytes || victim < 0 || evCount >= SURFACE_KEPT) {
 				break;
 			}
 			evicted[evCount] = gSurfaceKept[victim].memory;

@@ -53,12 +53,70 @@
 #define MOTION_KERNEL_MS        100     /* how often the kernel reads the chip (drivers/board/imu.c, POLL_MS) */
 #define MOTION_LOOK_MS          50      /* how often its latest sample is looked at: twice as often */
 #define MOTION_NOT_CONFIGURED   0xffffffffLL    /* a "ReportInterval" of this or more (or below 0): nobody has said */
+#define MOTION_DEADBAND_MG      15      /* stationary accelerometer noise floor (15 mg ~= 0.86 deg tilt) */
 
 struct motion_feed {
 	uint32_t seen;                  /* the number of the last sample looked at (0: none yet) */
 	bool sent;                      /* one has been sent ... */
 	uint64_t sent_us;               /* ... read at this time, in microseconds */
 };
+
+/*
+ * Stationary deadband filter: suppresses micro-jitter below THRESHOLD (L-inf norm across x/y/z)
+ * while stationary so UIMotionEffectBody does not redraw the Home Screen continuously on a desk,
+ * while passing the first sample and any real tilt/rotation immediately.
+ */
+struct motion_deadband {
+	bool has_last;
+	int last[3];
+};
+
+static inline bool
+motion_deadband_changed(struct motion_deadband *db, const int v[3], int threshold)
+{
+	if (threshold <= 0 || !db->has_last) {
+		db->has_last = true;
+		db->last[0] = v[0];
+		db->last[1] = v[1];
+		db->last[2] = v[2];
+		return true;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		long diff = (long)v[i] - (long)db->last[i];
+
+		if (diff < 0) {
+			diff = -diff;
+		}
+		if (diff >= threshold) {
+			db->last[0] = v[0];
+			db->last[1] = v[1];
+			db->last[2] = v[2];
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline int
+motion_deadband_bootarg(const char *key, int default_val)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	size_t klen = strlen(key);
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return default_val;
+	}
+	args[size < sizeof(args) ? size : sizeof(args) - 1] = '\0';
+	for (const char *at = strstr(args, key); at != NULL; at = strstr(at + 1, key)) {
+		if ((at == args || at[-1] == ' ') && at[klen] == '=') {
+			int val = (int)strtol(at + klen + 1, NULL, 10);
+
+			return val >= 0 ? val : default_val;
+		}
+	}
+	return default_val;
+}
 
 /*
  * What a "ReportInterval" (microseconds; -1: never set) asks of the feed: -1 every sample the kernel reads, 0 none,
@@ -165,11 +223,13 @@ motion_thread(void *client)
 {
 	static mach_timebase_info_data_t base;
 	struct motion_feed feed = { 0 };
+	struct motion_deadband deadband = { 0 };
 	struct motion_sample sample;
 	struct service *kept = NULL;
 	IOHIDServiceClientRef service;
 	long long said = -2;            /* the "ReportInterval" last said in the log */
-	unsigned sent = 0;
+	unsigned sent = 0, suppressed = 0;
+	int deadband_mg = motion_deadband_bootarg("motion_deadband", MOTION_DEADBAND_MG);
 	bool failed = false;
 	int waited = 0;
 
@@ -212,10 +272,12 @@ motion_thread(void *client)
 		}
 		if (motion_interval(asked) != 0 && motion_kernel_sample(&sample) &&
 		    motion_feed_take(&feed, sample.number, sample.time * base.numer / base.denom / 1000, asked)) {
-			if (motion_send(service, &sample)) {
+			if (!motion_deadband_changed(&deadband, sample.mg, deadband_mg)) {
+				suppressed++;
+			} else if (motion_send(service, &sample)) {
 				if (sent++ == 0) {
-					say("hakios: motion: the first sample sent: %d %d %d milli-g\n", sample.mg[0], sample.mg[1],
-					    sample.mg[2]);
+					say("hakios: motion: the first sample sent: %d %d %d milli-g (deadband %d mg)\n",
+					    sample.mg[0], sample.mg[1], sample.mg[2], deadband_mg);
 				}
 			} else if (!failed) {
 				say("hakios: motion: no event could be made for a sample\n");
@@ -224,7 +286,8 @@ motion_thread(void *client)
 		}
 		usleep(MOTION_LOOK_MS * 1000);
 	}
-	say("hakios: motion: the kernel no longer gives the samples (%u sent): the service falls silent\n", sent);
+	say("hakios: motion: the kernel no longer gives the samples (%u sent, %u suppressed): the service falls silent\n",
+	    sent, suppressed);
 	return NULL;
 }
 

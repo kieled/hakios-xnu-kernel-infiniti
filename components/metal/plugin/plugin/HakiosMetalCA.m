@@ -2293,8 +2293,10 @@ hm_m2v_missing(const char *class, const char *selector)
 /* (2026-12-12) Weather: on the boot line's metal_procs=Weather since 12-08 (its animated backgrounds); built in here at the
  * owner's word ("it should be built into the image"), the boot line drops it. */
 /* (2026-12-25) WidgetRenderer_Default: Home Screen / Lock Screen widget renderer; enabled by default so widgets
- * render on Metal GPU (metal_not=WidgetRenderer_Default takes it out again). */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,WidgetRenderer_Default," HM_POSTERS
+ * render on Metal GPU (metal_not=WidgetRenderer_Default takes it out again).
+ * ScreenshotServicesService, MarkupPrivateExtension (ios-hyper 1d7ffdf2): screenshot preview and Markup in
+ * Photos/Files abort in PencilKit (PKMetalResourceHandler nil paint_kernel) without a Metal device. */
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,WidgetRenderer_Default,ScreenshotServicesService,MarkupPrivateExtension," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
@@ -3356,24 +3358,80 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1") && !hm_native_wanted(getprogname())) {
-		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...).
-		 * Without tu_debug= (and unless tu_gmem=0 is passed), prefer GMEM in backboardd via Turnip's built-in
-		 * TU_AUTOTUNE_ALGO=prefer_gmem + TU_AUTOTUNE_FLAGS=tune_small: respects all correctness/binning_useful
-		 * guards while lifting backboardd GMEM from ~14% to ~98% without changing MESA_BUILD_ID / m2v-seed. */
+		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG (sysmem, gmem, forcebin, ...).
+		 * Runtime A/B override: /private/var/tmp/tu_autotune (e.g. "prefer_gmem tune_small", "default",
+		 * "bandwidth", "prefer_sysmem", or "debug:sysmem") takes precedence per process spawn so A/B
+		 * testing works in <2 s without touching libvulkan_freedreno.dylib or rebooting.
+		 * Without an override or tu_debug= (and unless tu_gmem=0 is passed), prefer GMEM via Turnip's
+		 * built-in TU_AUTOTUNE_ALGO=prefer_gmem + TU_AUTOTUNE_FLAGS=tune_small across backboardd and
+		 * metal_m2v=1 clients such as com.apple.WebKit.GPU (tu_gmem_apps=0 restricts to backboardd). */
 		{
-			char args[1024] = "", value[64] = "";
+			char args[1024] = "", value[64] = "", ovbuf[128] = "";
 			size_t size = sizeof(args) - 1;
 			const char *at;
+			const char *pname = getprogname() ? getprogname() : "?";
+			bool overridden = false;
+			int ovfd = open("/private/var/tmp/tu_autotune", O_RDONLY);
 
-			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "tu_debug=")) != NULL) {
-				strlcpy(value, at + 9, sizeof(value));
-				value[strcspn(value, " ")] = 0;
-				setenv("TU_DEBUG", value, 1);
-				hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
-			} else if (hm_window_server() && strstr(args, "tu_gmem=0") == NULL) {
-				setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
-				setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
-				hm_print("metal2vulkan: backboardd TU_AUTOTUNE_ALGO=prefer_gmem TU_AUTOTUNE_FLAGS=tune_small (tu_gmem=0 to disable)\n");
+			if (ovfd >= 0) {
+				ssize_t n = read(ovfd, ovbuf, sizeof(ovbuf) - 1);
+				close(ovfd);
+				if (n > 0) {
+					ovbuf[n] = 0;
+					ovbuf[strcspn(ovbuf, "\r\n")] = 0;
+					char *p = ovbuf;
+					while (*p == ' ' || *p == '\t') {
+						p++;
+					}
+					if (*p != 0) {
+						overridden = true;
+						if (strcmp(p, "default") == 0) {
+							unsetenv("TU_AUTOTUNE_ALGO");
+							unsetenv("TU_AUTOTUNE_FLAGS");
+							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune=default (autotune unset)\n", pname);
+						} else if (strncmp(p, "debug:", 6) == 0 && p[6] != 0) {
+							setenv("TU_DEBUG", p + 6, 1);
+							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune TU_DEBUG=%s\n", pname, p + 6);
+						} else {
+							char *sp = p + strcspn(p, " \t");
+							char *flags = NULL;
+							if (*sp != 0) {
+								*sp++ = 0;
+								while (*sp == ' ' || *sp == '\t') {
+									sp++;
+								}
+								if (*sp != 0) {
+									flags = sp;
+								}
+							}
+							setenv("TU_AUTOTUNE_ALGO", p, 1);
+							if (flags != NULL) {
+								setenv("TU_AUTOTUNE_FLAGS", flags, 1);
+							} else {
+								unsetenv("TU_AUTOTUNE_FLAGS");
+							}
+							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune TU_AUTOTUNE_ALGO=%s%s%s\n",
+							    pname, p, flags ? " TU_AUTOTUNE_FLAGS=" : "", flags ? flags : "");
+						}
+					}
+				}
+			}
+			if (!overridden) {
+				if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+					args[0] = 0;
+				}
+				if ((at = strstr(args, "tu_debug=")) != NULL) {
+					strlcpy(value, at + 9, sizeof(value));
+					value[strcspn(value, " ")] = 0;
+					setenv("TU_DEBUG", value, 1);
+					hm_print("metal2vulkan: %s TU_DEBUG=%s\n", pname, value);
+				} else if (strstr(args, "tu_gmem=0") == NULL &&
+				    (hm_window_server() || strstr(args, "tu_gmem_apps=0") == NULL)) {
+					setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+					setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
+					hm_print("metal2vulkan: %s TU_AUTOTUNE_ALGO=prefer_gmem TU_AUTOTUNE_FLAGS=tune_small (tu_gmem=0 to disable)\n",
+					    pname);
+				}
 			}
 		}
 		/*

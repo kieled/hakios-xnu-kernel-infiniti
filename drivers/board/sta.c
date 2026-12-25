@@ -66,9 +66,12 @@ static bool join_by_darwin;                     /* the join under way, or the la
  * wifid draws the status bar's bars from the signal it is told of last, and was told it once, at the join -- and the
  * radio's firmware keeps the joined access point's beacons to itself, so the signal of the join was the only one there was.
  */
-#define QUALITY_MS      2000
+#define QUALITY_MS              2000
+#define QUALITY_STEADY_MS       8000    /* relaxed cadence once 3 consecutive polls report steady quality */
+#define QUALITY_STEADY_POLLS    3u
 static bool sta_joined;                         /* a network is joined, as far as this thread knows */
 static uint64_t quality_at;                     /* when it is asked next (0: not) */
+static unsigned quality_steady;                 /* consecutive unchanged quality polls since join or last change */
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
@@ -149,7 +152,6 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			bool changed;
 
 			ops = sta_ops;
-			clock_interval_to_deadline(QUALITY_MS, NSEC_PER_MSEC, &quality_at);
 			sta_calls = true;
 			lck_mtx_unlock(&sta_lock);
 			/*
@@ -160,6 +162,13 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			changed = ops->quality();
 			hakios_apple80211_event(HAKIOS_STA_QUALITY, changed);
 			lck_mtx_lock(&sta_lock);
+			if (changed) {
+				quality_steady = 0;
+			} else if (quality_steady < QUALITY_STEADY_POLLS) {
+				quality_steady++;
+			}
+			clock_interval_to_deadline(quality_steady >= QUALITY_STEADY_POLLS ? QUALITY_STEADY_MS : QUALITY_MS,
+			    NSEC_PER_MSEC, &quality_at);
 			sta_calls = false;
 			lck_mtx_unlock(&sta_lock);
 			thread_wakeup((event_t)&sta_calls);
@@ -234,6 +243,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			error = ops->join(&join);
 			bzero(&join, sizeof(join));
 			sta_joined = error == 0;
+			quality_steady = 0;
 			if (error == 0) {
 				clock_interval_to_deadline(QUALITY_MS, NSEC_PER_MSEC, &quality_at);
 			}

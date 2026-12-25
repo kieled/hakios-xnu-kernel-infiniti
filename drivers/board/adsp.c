@@ -80,6 +80,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -3050,6 +3051,11 @@ apr_input(const uint8_t *data, uint32_t length)
 	__atomic_store_n(&apr_answer.there, true, __ATOMIC_RELEASE);
 }
 
+/* Forward declarations for adaptive idle wakeup of link_thread(). */
+static uint32_t link_wake;
+static uint32_t link_sync_waiters;
+static void link_nudge(void);
+
 /*
  * A command to one of the DSP's services (and its answer waited for, with ms): true when it was
  * sent and, if waited for, answered; the answer is in apr_answer and, if asked for, in *answer.
@@ -3102,6 +3108,8 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 		printf("adsp: apr: > opcode %#x to service %u: NOT SENT (%d)\n", opcode, service, error);
 	} else {
 		apr_out++;
+		__atomic_add_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
+		link_nudge();
 		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
 			if (__atomic_load_n(&apr_answer.there, __ATOMIC_ACQUIRE) && apr_answer.token == token) {
 				answered = true;
@@ -3115,6 +3123,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 			}
 			sleep_ms(1);
 		}
+		__atomic_sub_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
 	}
 	__atomic_store_n(&apr_waited_for, 0, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&apr_lock);
@@ -3416,6 +3425,8 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 		printf("adsp: gpr: > opcode %#x to port %#x: NOT SENT (%d)\n", opcode, dest_port, error);
 	} else {
 		gpr_out++;
+		__atomic_add_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
+		link_nudge();
 		for (uint32_t waited = 0; waited < wait_ms; waited++) {
 			uint32_t cur_opening = 0;
 			bool abort_wait;
@@ -3445,6 +3456,7 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 			}
 			sleep_ms(1);
 		}
+		__atomic_sub_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
 	}
 	lck_mtx_lock(&gpr_wait_lock);
 	gpr_wait.active = false;
@@ -3604,12 +3616,15 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
 		return false;
 	}
+	__atomic_add_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
+	link_nudge();
 	for (unsigned ms = 0; ms < 1000; ms++) {
 		if (os_atomic_load(&battmgr.answers, acquire) != before) {
 			if (battmgr.opcode != opcode || battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
 				before = battmgr.answers;       /* (somebody else's answer: wait on) */
 				continue;
 			}
+			__atomic_sub_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
 			if (battmgr.result != 0) {
 				return false;
 			}
@@ -3618,6 +3633,7 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 		}
 		sleep_ms(1);
 	}
+	__atomic_sub_fetch(&link_sync_waiters, 1, __ATOMIC_RELEASE);
 	return false;
 }
 
@@ -3787,6 +3803,14 @@ battmgr_stop(void)
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
 static volatile bool link_wanted, link_runs;
+static uint32_t link_wake;
+static uint32_t link_sync_waiters;
+
+static void
+link_nudge(void)
+{
+	thread_wakeup((event_t)&link_wake);
+}
 
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
@@ -3794,14 +3818,34 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	unsigned idle_rounds = 0;
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
-		doorbells();
+		bool active = false;
+
+		if (idle_rounds >= 16u && __atomic_load_n(&link_sync_waiters, __ATOMIC_ACQUIRE) == 0u &&
+		    (audio_up || gpr_up)) {
+			assert_wait_timeout((event_t)&link_wake, THREAD_UNINT, 8, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			sleep_us(1000);
+		}
+		if (!link_wanted) {
+			break;
+		}
+		{
+			uint32_t db_before = doorbell.glink + doorbell.smp2p;
+
+			doorbells();
+			if (doorbell.glink + doorbell.smp2p != db_before) {
+				active = true;
+			}
+		}
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			active = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -3838,6 +3882,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			active = true;
 			if (from == CHANNEL_QRTR) {
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
@@ -3856,6 +3901,11 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		if (active || __atomic_load_n(&link_sync_waiters, __ATOMIC_ACQUIRE) != 0u || (!audio_up && !gpr_up)) {
+			idle_rounds = 0;
+		} else if (idle_rounds < 16u) {
+			idle_rounds++;
+		}
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -3876,6 +3926,7 @@ link_stop(void)
 	lck_mtx_unlock(&gpr_wait_lock);
 	if (link_runs) {
 		link_wanted = false;
+		link_nudge();
 		for (unsigned ms = 0; ms < 5000 && link_runs; ms++) {
 			sleep_ms(1);
 		}

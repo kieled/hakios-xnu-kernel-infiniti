@@ -3079,11 +3079,11 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 			}
 		}
 
-		/* 6. Wait for TX / command wakeup (2 ms tick while joined, 10 ms while idle) */
+		/* 6. Wait for TX / command wakeup (2 ms active while joined + SN4 active, 10 ms when idle) */
 		if (work == 0u) {
 			uint64_t deadline;
 
-			clock_interval_to_deadline(st->joined ? 2u : 10u, NSEC_PER_MSEC, &deadline);
+			clock_interval_to_deadline((st->joined && st->sn4_active) ? 2u : 10u, NSEC_PER_MSEC, &deadline);
 			lck_mtx_lock(&peach_sta_lock);
 			if (!st->stop_req && !st->mhi_dead && !st->cmd_pending &&
 			    (!st->tx_open || st->tx_in == st->tx_out) &&

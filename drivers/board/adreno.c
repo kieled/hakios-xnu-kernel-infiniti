@@ -6553,17 +6553,33 @@ hakios_gpu_mapped(void)
 	space_commit(&core_space);
 }
 
-bool
-hakios_gpu_unmap(uint64_t address, uint64_t size)
-{
-	uint32_t context = smmu_context(&core_space);
+static bool gpu_unmap_pending;
 
+void
+hakios_gpu_unmap_defer(uint64_t address, uint64_t size)
+{
+	if (size == 0) {
+		return;
+	}
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
 		space_map(&core_space, address + offset, 0, 0);
 	}
+	gpu_unmap_pending = true;
+}
+
+bool
+hakios_gpu_unmap_flush(void)
+{
+	uint32_t context;
+
+	if (!gpu_unmap_pending && core_space.retire_head < 0) {
+		return true;
+	}
+	context = smmu_context(&core_space);
 	space_commit(&core_space);
 	if (!gpu_kept) {
 		space_reclaim_retired(&core_space);
+		gpu_unmap_pending = false;
 		return true;            /* (the GPU given back: its SMMU context is off, and its registers not to be touched) */
 	}
 	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
@@ -6573,12 +6589,20 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		spin_us(10);
 	}
 	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
-		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and they "
-		    "stay its own\n", address, address + size);
+		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten unmapped batch: the 3D core may yet reach them, and they "
+		    "stay its own\n");
 		return false;
 	}
 	space_reclaim_retired(&core_space);
+	gpu_unmap_pending = false;
 	return true;
+}
+
+bool
+hakios_gpu_unmap(uint64_t address, uint64_t size)
+{
+	hakios_gpu_unmap_defer(address, size);
+	return hakios_gpu_unmap_flush();
 }
 
 /* Memory that the 3D core and a program see without this processor's cache in between: out of that cache. */
@@ -6608,6 +6632,14 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &h
 uint32_t hakios_gpu_kept_seconds = 30;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_kept_seconds, 0,
     "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
+
+uint32_t hakios_gpu_trim_low = 8;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_trim_low, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_trim_low, 0,
+    "memorystatus_level percentage below which GPU spare/kept caches soft-trim to mild floor (critical drain at <5%)");
+
+uint32_t hakios_gpu_spare_resume = 12;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_spare_resume, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_spare_resume, 0,
+    "memorystatus_level percentage at or above which paused GPU spare refill resumes");
 
 extern int hakios_gpu_memory_report(char *out, size_t room);
 

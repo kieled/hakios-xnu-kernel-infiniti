@@ -987,8 +987,10 @@ synaptics_done(void)
 #define SYNAPTICS_LIFT_US               250000
 #define SYNAPTICS_TROUBLE_FORGOTTEN_US  (60 * 1000000ull)
 #define SYNAPTICS_ACTIVE_PERIOD_US      4152u           /* ~240.8 Hz (2x 120.42 Hz panel) fixed-deadline cadence during/after touch */
-#define SYNAPTICS_IDLE_PERIOD_US        20000u          /* 50 Hz idle GPIO158 polling after 1 s without touch */
+#define SYNAPTICS_IDLE_PERIOD_US        20000u          /* 50 Hz warm-idle GPIO158 polling (1..5 s without touch) */
+#define SYNAPTICS_DEEP_IDLE_PERIOD_US   50000u          /* 20 Hz deep-idle GPIO158 polling (>= 5 s without touch) */
 #define SYNAPTICS_RECENT_TOUCH_US       1000000ull      /* stay at 240.8 Hz for 1000 ms after last touch activity */
+#define SYNAPTICS_DEEP_IDLE_US          5000000ull      /* drop to 20 Hz after 5 s without touch activity */
 #define SYNAPTICS_MAX_DRAIN_PER_TICK    4u              /* bounded multi-report drain while PIN_INT remains low */
 #define SYNAPTICS_ACTIVE_SAFETY_US      500000ull       /* infrequent safety SPI poll while finger down w/o IRQ */
 #define SYNAPTICS_IDLE_SAFETY_US        2000000ull      /* infrequent safety SPI poll when idle (0.5 Hz) */
@@ -1139,12 +1141,13 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	synaptics_done();
-	printf("synaptics: touchscreen ready, %ux%u, %u contacts; polling 240.8 Hz active / 50 Hz idle\n",
+	printf("synaptics: touchscreen ready, %ux%u, %u contacts; polling 240.8 Hz active / 50 Hz warm-idle / 20 Hz deep-idle\n",
 	    panel_x, panel_y, SYNAPTICS_CONTACTS);
 
-	uint64_t active_period_abs, idle_period_abs;
+	uint64_t active_period_abs, idle_period_abs, deep_idle_period_abs;
 	nanoseconds_to_absolutetime((uint64_t)SYNAPTICS_ACTIVE_PERIOD_US * NSEC_PER_USEC, &active_period_abs);
 	nanoseconds_to_absolutetime((uint64_t)SYNAPTICS_IDLE_PERIOD_US * NSEC_PER_USEC, &idle_period_abs);
+	nanoseconds_to_absolutetime((uint64_t)SYNAPTICS_DEEP_IDLE_PERIOD_US * NSEC_PER_USEC, &deep_idle_period_abs);
 
 	uint64_t start_us = now_us();
 	trouble.last_good_us = start_us;
@@ -1173,6 +1176,7 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 			    gpio_get(PIN_INT) ? "high" : "low");
 		}
 		bool want_fast = touched_or_active || (now - last_touch_us < SYNAPTICS_RECENT_TOUCH_US);
+		bool deep_idle = !want_fast && (now - last_touch_us >= SYNAPTICS_DEEP_IDLE_US);
 		synaptics_done();
 
 		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
@@ -1190,7 +1194,7 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 			clock_delay_until(next_deadline);
 		} else {
 			fast_mode = false;
-			next_deadline = mach_absolute_time() + idle_period_abs;
+			next_deadline = mach_absolute_time() + (deep_idle ? deep_idle_period_abs : idle_period_abs);
 			clock_delay_until(next_deadline);
 		}
 	}

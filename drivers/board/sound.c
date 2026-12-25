@@ -75,6 +75,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
@@ -996,6 +997,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 		}
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(1u << (token & 31), &returned);
+		thread_wakeup((event_t)&returned);
 		return true;
 	}
 	if (opcode == APR_BASIC_RSP_RESULT && (token & WRITE_TOKEN)) {
@@ -1003,6 +1005,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 		OSIncrementAtomic((volatile SInt32 *)&write_errors);
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(1u << (token & 31), &returned);
+		thread_wakeup((event_t)&returned);
 		return true;
 	}
 	if (opcode == ASM_SESSION_EVENT_RX_UNDERFLOW) {
@@ -1618,6 +1621,7 @@ gpr_events(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t toke
 		OSBitAndAtomic(~bit, &outstanding_periods);
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(bit, &returned);
+		thread_wakeup((event_t)&returned);
 		return true;
 	}
 	if (opcode == GPR_BASIC_RSP_RESULT && length >= 8u && payload[0] == AR_DATA_CMD_WR_SHMEM_BUFFER_V2) {
@@ -1628,6 +1632,7 @@ gpr_events(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t toke
 		OSIncrementAtomic((volatile SInt32 *)&write_errors);
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(bit, &returned);
+		thread_wakeup((event_t)&returned);
 		return true;
 	}
 	return false;
@@ -1858,7 +1863,12 @@ play(uint32_t ms, bool amplifiers)
 				tone_over = true;
 			}
 		}
-		sleep_ms(2);
+		assert_wait_timeout((event_t)&returned, THREAD_UNINT, 20, NSEC_PER_MSEC);
+		if (stopping || returned != 0) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	ended = now_us();
 	if (amplifiers) {
@@ -1927,6 +1937,7 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	darwin_frames += taken;
 	if (sound) {
 		last_sound_us = now_us();
+		thread_wakeup((event_t)&last_sound_us);
 	}
 	return taken;
 }
@@ -2056,7 +2067,16 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
-		sleep_ms(2);
+		if (unsent != 0) {
+			sleep_ms(2);
+		} else {
+			assert_wait_timeout((event_t)&returned, THREAD_UNINT, 50, NSEC_PER_MSEC);
+			if (stopping || returned != 0) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
 	}
 	say("sound: the feeder stops: %u periods written (%u could not be sent), %u given back (%u with an error), %u underflows; "
 	    "from Darwin %llu frames came, %llu went to the DSP, %llu were dropped (the amplifiers given up on), %llu of silence "
@@ -2230,7 +2250,16 @@ watch(void)
 				}
 			}
 		}
-		sleep_ms(5);
+		{
+			uint32_t wait_ms = (on || given_up) ? 20u : 100u;
+
+			assert_wait_timeout((event_t)&last_sound_us, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			if (stopping || (!on && !given_up && !muted && last_sound_us > sounded)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
 	}
 	guard_off(true);
 	say("sound: the watcher stops; the amplifiers were started %u times, Darwin set the volume %u times%s\n", starts, changes,
@@ -2248,6 +2277,8 @@ take_down(void)
 	bool workers_stuck = false;
 
 	stopping = true;
+	thread_wakeup((event_t)&returned);
+	thread_wakeup((event_t)&last_sound_us);
 	hakios_adsp_audio_cancel(true);
 	if (level >= 4) {
 		hakios_audio_set_sink("nothing", NULL);

@@ -2290,6 +2290,127 @@ space_tables_reclaim_tlbi_order(void)
 	gpu_kept = false;
 }
 
+/*
+ * Batched SMMU unmap (hakios_gpu_unmap_defer + hakios_gpu_unmap_flush):
+ * - empty batch issues 0 TLBIASID / 0 TLBSYNC MMIO writes;
+ * - single BO issues 1 TLBIASID + 1 TLBSYNC and reclaims its L3 table;
+ * - N BOs (16 distinct 2 MiB L3 regions) issue 0 TLBI writes during defer and EXACTLY 1 TLBIASID + 1 TLBSYNC on flush;
+ * - TLBSYNC timeout retains retired L3 tables until a subsequent flush succeeds.
+ */
+static unsigned
+count_writes_exact(vm_offset_t addr, unsigned from)
+{
+	unsigned n = 0;
+
+	for (unsigned i = from; i < write_count && i < WRITES; i++) {
+		if (writes[i].address == addr) {
+			n++;
+		}
+	}
+	return n;
+}
+
+static void
+space_unmap_batched_tlbi(void)
+{
+	uint32_t context;
+	vm_offset_t tlbi_addr, tlbsync_addr;
+	unsigned mark;
+
+	phone_gen8();
+	smmu_page = 0x1000u;
+	smmu_pages = 16u;
+	core_space.table_count = 0;
+	core_space.root = NULL;
+	core_space.last_entry = NULL;
+	core_space.last_table = NULL;
+	core_space.last_changed = 0;
+	core_space.free_head = -1;
+	core_space.retire_head = -1;
+	core_space.lists_inited = true;
+	gpu_unmap_pending = false;
+	gpu_kept = true;
+	context = smmu_context(&core_space);
+	tlbi_addr = G8_SMMU + context + SMMU_CB_TLBIASID;
+	tlbsync_addr = G8_SMMU + context + SMMU_CB_TLBSYNC;
+	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 0u;
+
+	/* 1. Empty batch -> 0 MMIO writes */
+	mark = write_count;
+	CHECK(hakios_gpu_unmap_flush(), "empty batch flush succeeds");
+	CHECK(count_writes_exact(tlbi_addr, mark) == 0u && count_writes_exact(tlbsync_addr, mark) == 0u,
+	    "empty batch issued 0 TLBIASID and 0 TLBSYNC writes");
+
+	/* 2. Zero-size defer -> still empty batch */
+	mark = write_count;
+	hakios_gpu_unmap_defer(0x60000000ull, 0ull);
+	CHECK(hakios_gpu_unmap_flush(), "zero-size defer flush succeeds");
+	CHECK(count_writes_exact(tlbi_addr, mark) == 0u && count_writes_exact(tlbsync_addr, mark) == 0u,
+	    "zero-size defer issued 0 TLBIASID and 0 TLBSYNC writes");
+
+	/* 3. Single BO defer + flush -> 1 TLBIASID + 1 TLBSYNC */
+	CHECK(hakios_gpu_map(0x60000000ull, 0x81000000ull, false), "map single BO");
+	hakios_gpu_mapped();
+	mark = write_count;
+	hakios_gpu_unmap_defer(0x60000000ull, 4096ull);
+	CHECK(count_writes_exact(tlbi_addr, mark) == 0u && count_writes_exact(tlbsync_addr, mark) == 0u,
+	    "single defer issued 0 TLBI writes before flush");
+	CHECK(hakios_gpu_unmap_flush(), "single BO flush succeeds");
+	CHECK(count_writes_exact(tlbi_addr, mark) == 1u && count_writes_exact(tlbsync_addr, mark) == 1u,
+	    "single BO flush issued exactly 1 TLBIASID and 1 TLBSYNC");
+	CHECK(core_space.retire_head == -1 && core_space.free_head >= 0,
+	    "single BO L3 reclaimed onto free_head");
+
+	/* 4. 16 BOs across 16 distinct 2 MiB L3 regions -> 0 TLBI during defer, 1 TLBIASID + 1 TLBSYNC on flush */
+	for (unsigned i = 0; i < 16u; i++) {
+		uint64_t va = 0x62000000ull + (uint64_t)i * 0x200000ull;
+		CHECK(hakios_gpu_map(va, 0x82000000ull + (uint64_t)i * 4096ull, false), "map batch BO %u", i);
+	}
+	hakios_gpu_mapped();
+	mark = write_count;
+	for (unsigned i = 0; i < 16u; i++) {
+		uint64_t va = 0x62000000ull + (uint64_t)i * 0x200000ull;
+		hakios_gpu_unmap_defer(va, 4096ull);
+	}
+	CHECK(count_writes_exact(tlbi_addr, mark) == 0u && count_writes_exact(tlbsync_addr, mark) == 0u,
+	    "16x defer issued 0 TLBI writes before flush");
+	CHECK(core_space.retire_head >= 0, "16 empty L3 tables queued in retire_head before flush");
+	CHECK(hakios_gpu_unmap_flush(), "16-BO batch flush succeeds");
+	CHECK(count_writes_exact(tlbi_addr, mark) == 1u && count_writes_exact(tlbsync_addr, mark) == 1u,
+	    "16-BO batch flush issued exactly 1 TLBIASID and 1 TLBSYNC (got %u/%u)",
+	    count_writes_exact(tlbi_addr, mark), count_writes_exact(tlbsync_addr, mark));
+	CHECK(core_space.retire_head == -1 && core_space.free_head >= 0,
+	    "all 16 retired L3 tables reclaimed after single batched flush");
+
+	/* 5. TLBSYNC timeout in batched flush preserves retired L3 tables until retry succeeds */
+	for (unsigned i = 0; i < 4u; i++) {
+		uint64_t va = 0x66000000ull + (uint64_t)i * 0x200000ull;
+		CHECK(hakios_gpu_map(va, 0x84000000ull + (uint64_t)i * 4096ull, false), "map timeout BO %u", i);
+	}
+	hakios_gpu_mapped();
+	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 1u;
+	for (unsigned i = 0; i < 4u; i++) {
+		uint64_t va = 0x66000000ull + (uint64_t)i * 0x200000ull;
+		hakios_gpu_unmap_defer(va, 4096ull);
+	}
+	CHECK(!hakios_gpu_unmap_flush(), "batched flush fails when TLBSTATUS stays busy");
+	CHECK(core_space.retire_head >= 0 && gpu_unmap_pending,
+	    "retired tables and pending flag preserved after TLBSYNC timeout");
+	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 0u;
+	mark = write_count;
+	CHECK(hakios_gpu_unmap_flush(), "retry batched flush succeeds once TLBSTATUS clears");
+	CHECK(count_writes_exact(tlbi_addr, mark) == 1u && count_writes_exact(tlbsync_addr, mark) == 1u,
+	    "retry flush issued 1 TLBIASID and 1 TLBSYNC");
+	CHECK(core_space.retire_head == -1 && !gpu_unmap_pending,
+	    "retry flush drained all retired L3 tables");
+
+	/* 6. Sysctl default checks for Sprint 3.4b pressure thresholds */
+	CHECK(hakios_gpu_trim_low == 8u && hakios_gpu_spare_resume == 12u,
+	    "GPU trim thresholds defaulted to 8/12 (got %u/%u)",
+	    hakios_gpu_trim_low, hakios_gpu_spare_resume);
+	gpu_kept = false;
+}
+
 static uint32_t ifpc_ack_words = 4u;
 static uint32_t ifpc_ack_w2 = 0u;
 static uint32_t ifpc_ack_w3 = 0u;
@@ -2875,6 +2996,7 @@ main(int argc, char **argv)
 		{ "gen8_gpu_gov_boost_idle_sleep_and_teardown", gen8_gpu_gov_boost_idle_sleep_and_teardown },
 		{ "gen8_gpu_kept_ttl_and_preempt_defaults", gen8_gpu_kept_ttl_and_preempt_defaults },
 		{ "space_tables_reclaim_tlbi_order", space_tables_reclaim_tlbi_order },
+		{ "space_unmap_batched_tlbi", space_unmap_batched_tlbi },
 		{ "gen8_ifpc_fenced_write_and_gx_on", gen8_ifpc_fenced_write_and_gx_on },
 		{ "gen8_ifpc_xoclk_regs_and_counter_setup", gen8_ifpc_xoclk_regs_and_counter_setup },
 		{ "gen8_ifpc_hfi_order", gen8_ifpc_hfi_order },

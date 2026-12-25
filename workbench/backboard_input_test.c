@@ -31,7 +31,9 @@
 
 /* ---- what the code needs of Darwin's headers --------------------------------------------------- */
 
+#ifndef __unused
 #define __unused        __attribute__((unused))
+#endif
 
 typedef const void *CFTypeRef;
 typedef const char *CFStringRef;        /* the characters themselves */
@@ -192,7 +194,9 @@ dispatch_source_set_timer(dispatch_source_t s, dispatch_time_t start, uint64_t i
 }
 UNUSED_STUB void dispatch_source_set_event_handler_f(dispatch_source_t s, void (*handler)(void *)) { (void)s; (void)handler; }
 UNUSED_STUB void dispatch_resume(void *o) { (void)o; }
+#if !defined(__APPLE__)
 UNUSED_STUB int pthread_set_qos_class_self_np(int qos, int relative) { (void)qos; (void)relative; return 0; }
+#endif
 
 #define NOTIFY_TOKEN_INVALID    (-1)
 #define NOTIFY_STATUS_OK        0
@@ -1125,9 +1129,9 @@ scenario_motion_as_asked(void)
 {
 	static const int hid[] = { 1 }, motion[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0 };
 	static const char *const texts[] = {
-		"1 100000000 0 0 -1000", "2 200000000 0 0 -1000", "3 300000000 0 0 -1000", "4 400000000 0 0 -1000",
-		"5 500000000 0 0 -1000", "6 600000000 0 0 -1000", "7 700000000 0 0 -1000", "8 800000000 0 0 -1000",
-		"9 900000000 0 0 -1000", "10 1000000000 0 0 -1000",
+		"1 100000000 0 0 -1000", "2 200000000 100 0 -1000", "3 300000000 200 0 -1000", "4 400000000 300 0 -1000",
+		"5 500000000 400 0 -1000", "6 600000000 500 0 -1000", "7 700000000 600 0 -1000", "8 800000000 700 0 -1000",
+		"9 900000000 800 0 -1000", "10 1000000000 900 0 -1000",
 	};
 
 	kernel_says(&kernel_hid, 1, hid);
@@ -1141,11 +1145,37 @@ scenario_motion_as_asked(void)
 	CHECK(accelerometer_events() == 4, "%u samples sent, not 4", accelerometer_events());
 	for (unsigned n = 0; n < 4; n++) {
 		static const uint64_t times[] = { 100000000, 200000000, 400000000, 600000000 };
+		static const double x[] = { 0.0, 0.1, 0.3, 0.5 };
 
-		check_accelerometer_event(n, times[n], 0, 0, -1);
+		check_accelerometer_event(n, times[n], x[n], 0, -1);
 	}
 	CHECK(kernel_sample.asked == 6, "the kernel's sample looked at %u times, not 6: looked at while none was wanted",
 	    kernel_sample.asked);
+	CHECK(live_events == 0, "%d events never let go of", live_events);
+}
+
+/* Stationary accelerometer micro-jitter (< 15 mg) is suppressed; real tilt (>= 15 mg) passes through immediately. */
+static void
+scenario_motion_deadband(void)
+{
+	static const int hid[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0 }, motion[] = { 1 };
+	static const char *const texts[] = {
+		"1 100000000 0 0 -1000",
+		"2 200000000 4 -3 -1005",       /* micro-jitter (< 15 mg): suppressed */
+		"3 300000000 -10 12 -992",      /* micro-jitter (< 15 mg): suppressed */
+		"4 400000000 20 0 -1000",       /* 20 mg tilt (>= 15 mg): emitted */
+		"5 500000000 25 5 -1004",       /* within 15 mg of last emitted (20,0,-1000): suppressed */
+		"6 600000000 20 -30 -998",      /* -30 mg delta on y: emitted */
+	};
+
+	kernel_says(&kernel_hid, 9, hid);
+	kernel_says(&kernel_motion, 1, motion);
+	samples_say(6, texts);
+	motion_thread(&the_client);
+	CHECK(accelerometer_events() == 3, "%u samples sent, not 3 (stationary jitter not suppressed)", accelerometer_events());
+	check_accelerometer_event(0, 100000000, 0, 0, -1);
+	check_accelerometer_event(1, 400000000, 0.02, 0, -1);
+	check_accelerometer_event(2, 600000000, 0.02, -0.03, -0.998);
 	CHECK(live_events == 0, "%d events never let go of", live_events);
 }
 
@@ -1427,6 +1457,32 @@ scenario_gyro_without_the_call(void)
 	    service_count, sent_count, kernel_sample.asked);
 }
 
+/* Stationary gyroscope noise (< 8 mrad/s) is suppressed; real rotation (>= 8 mrad/s) passes through immediately. */
+static void
+scenario_gyro_deadband(void)
+{
+	static const int one[] = { 1 }, gyro[] = { 1, 1, 1, 1, 1, 1, 1, 0 };
+	static const char *const texts[] = {
+		"1 100000000 0 0 -1000 0 0 0",
+		"2 200000000 0 0 -1000 3 -4 2",         /* noise (< 8 mrad/s): suppressed */
+		"3 300000000 0 0 -1000 -7 6 -5",        /* noise (< 8 mrad/s): suppressed */
+		"4 400000000 0 0 -1000 15 0 0",         /* 15 mrad/s rotation: emitted */
+		"5 500000000 0 0 -1000 18 -3 2",        /* within 8 mrad/s of (15,0,0): suppressed */
+		"6 600000000 0 0 -1000 0 0 0",          /* stopped rotating (-15 mrad/s): emitted */
+	};
+
+	kernel_says(&kernel_hid, 1, one);
+	kernel_says(&kernel_motion, 1, one);
+	kernel_says(&kernel_gyro, 8, gyro);
+	samples_say(6, texts);
+	gyro_thread(&the_client);
+	CHECK(gyro_events() == 3, "%u rates sent, not 3 (stationary noise not suppressed)", gyro_events());
+	check_gyro_event(0, 100000000, 0, 0, 0);
+	check_gyro_event(1, 400000000, 0.015, 0, 0);
+	check_gyro_event(2, 600000000, 0, 0, 0);
+	CHECK(live_events == 0, "%d events never let go of", live_events);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1442,6 +1498,7 @@ static const struct {
 	{ "orientation_not_without_the_kernel", scenario_orientation_not_without_the_kernel },
 	{ "motion_followed", scenario_motion_followed },
 	{ "motion_as_asked", scenario_motion_as_asked },
+	{ "motion_deadband", scenario_motion_deadband },
 	{ "motion_feed", scenario_motion_feed },
 	{ "motion_kept_from_darwin", scenario_motion_kept_from_darwin },
 	{ "motion_waits_for_the_kernel", scenario_motion_waits_for_the_kernel },
@@ -1449,6 +1506,7 @@ static const struct {
 	{ "motion_reads_past_the_rates", scenario_motion_reads_past_the_rates },
 	{ "gyro_followed", scenario_gyro_followed },
 	{ "gyro_as_asked", scenario_gyro_as_asked },
+	{ "gyro_deadband", scenario_gyro_deadband },
 	{ "gyro_kept_from_darwin", scenario_gyro_kept_from_darwin },
 	{ "gyro_waits_for_the_kernel", scenario_gyro_waits_for_the_kernel },
 	{ "gyro_without_the_call", scenario_gyro_without_the_call },

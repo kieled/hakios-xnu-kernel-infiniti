@@ -107,6 +107,8 @@ static struct {
 	bool legacy_v1_touched;
 	bool v2_fifo_used;
 	bool va_swr_reset_seen;
+	bool hpf1_held_at_bank_switch;
+	bool wrote_3581;
 	uint32_t rd_fifo_word;
 	bool rd_fifo_ready;
 	uint8_t slave_regs[16][0x4000];
@@ -248,6 +250,10 @@ swr2_model_wr(uint64_t addr, uint32_t val)
 			}
 			if (reg == 0x0060u || reg == 0x0070u) {
 				uint32_t new_bank = (reg == 0x0070u) ? 1u : 0u;
+				if (swr2_model.bank_switches == 0u && swr2_model.attach_dev != 0u) {
+					swr2_model.hpf1_held_at_bank_switch =
+					    (swr2_model.slave_regs[swr2_model.attach_dev][0x300fu] & 0x40u) != 0u;
+				}
 				*mmio_cell(SWR2_BASE + 0x104cu) =
 				    (*mmio_cell(SWR2_BASE + 0x104cu) & ~1u) | new_bank;
 				swr2_model.bank_switches++;
@@ -255,6 +261,9 @@ swr2_model_wr(uint64_t addr, uint32_t val)
 		} else if (reg < 0x4000u) {
 			swr2_model.slave_regs[dev][reg] = byte;
 			swr2_model.ever_written[dev][reg] |= byte;
+			if (reg == 0x3581u) {
+				swr2_model.wrote_3581 = true;
+			}
 		}
 		break;
 	}
@@ -562,6 +571,18 @@ wrote_value(uint64_t addr, uint32_t mask, uint32_t expected)
 	return false;
 }
 
+static int
+find_write_idx(uint64_t addr, uint32_t mask, uint32_t expected, unsigned start_idx)
+{
+	for (unsigned i = start_idx; i < mmio_log_count; i++) {
+		if (mmio_log[i].is_write && mmio_log[i].addr == addr &&
+		    (mmio_log[i].val & mask) == (expected & mask)) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
 static void
 wait_driver_done(void)
 {
@@ -823,16 +844,21 @@ mode3_capture_selftest(void)
 	for (unsigned i = 0; i < 6u; i++) {
 		swr2_model.slave_regs[1][0x0050u + i] = scp_bytes[i];
 	}
+	/* Model OnePlus 15 WCD9395 rev 2.0 (0x3402 == 0x01 -> skip 0x3581) */
+	swr2_model.slave_regs[1][0x3401u] = 0x00u;
+	swr2_model.slave_regs[1][0x3402u] = 0x01u;
+	swr2_model.slave_regs[1][0x3403u] = 0x0eu;
+	swr2_model.slave_regs[1][0x3404u] = 0x01u;
 	/* Pre-populate VA DEC0 defaults to verify full restore after teardown */
 	*mmio_cell(VA_BASE + 0x0d0u) = 0x11u;
 	*mmio_cell(VA_BASE + 0x100u) = 0x00u;
 	*mmio_cell(VA_BASE + 0x104u) = 0x00u;
 	*mmio_cell(VA_BASE + 0x400u) = 0x00u;
-	*mmio_cell(VA_BASE + 0x404u) = 0x20u; /* saved HPF cutoff = 1 */
+	*mmio_cell(VA_BASE + 0x404u) = 0x00u;
 	*mmio_cell(VA_BASE + 0x40cu) = 0x05u;
 	*mmio_cell(VA_BASE + 0x418u) = 0x00u;
 
-	mock_rd_pace_us = 15000u; /* ~15 ms per period after burst -> ~1.05 s total, >48k frames */
+	mock_rd_pace_us = 15000u; /* ~15 ms per period after burst -> ~1.3 s total (settle + 1 s emit) */
 	mock_recording_mic = true;
 
 	hakios_mic_wcd9395_dsp_up();
@@ -847,37 +873,61 @@ mode3_capture_selftest(void)
 	CHECK(swr2_model.bank_switches >= 2u, "expected SWR2 bank switch on bring-up and teardown (got %u)",
 	    swr2_model.bank_switches);
 
-	/* WCD9395 MICBIAS1 (2.7 V = 0x22) + AMIC1 (CH1_AMIC1) + ADC1 (ADC_LP 2.4 MHz PDM) enabled, then disabled */
+	/* WCD9395 MICBIAS1 (2.7 V = 0x22) + AMIC1 + ADC1 (ADC_NORMAL 4.8 MHz PDM) + 0x30ce init */
+	CHECK((swr2_model.ever_written[1][0x30ceu] & 0x12u) == 0x12u,
+	    "WCD9395 0x30ce init must set bits 4 and 1 (0x12), got 0x%02x", swr2_model.ever_written[1][0x30ceu]);
+	CHECK(!swr2_model.wrote_3581, "WCD9395 rev 2.0 (0x3402==1) must skip 0x3581");
 	CHECK((swr2_model.ever_written[1][0x3127u] & 0x07u) == 1u,
-	    "WCD9395 TX_NEW_CH12_MUX must select CH1_AMIC1 (1), got %#x", swr2_model.ever_written[1][0x3127u]);
+	    "WCD9395 TX_NEW_CH12_MUX must select CH1_AMIC1 (1), got 0x%02x", swr2_model.ever_written[1][0x3127u]);
 	CHECK((swr2_model.ever_written[1][0x3022u] & 0x7fu) == (0x40u | 0x22u),
-	    "WCD9395 ANA_MICB1 must have enabled 2.7 V (0x22 | 0x40), got %#x", swr2_model.ever_written[1][0x3022u]);
+	    "WCD9395 ANA_MICB1 must have enabled 2.7 V (0x22 | 0x40), got 0x%02x", swr2_model.ever_written[1][0x3022u]);
 	CHECK((swr2_model.ever_written[1][0x300eu] & 0x1fu) == 6u,
-	    "WCD9395 ADC1 default gain=6 (+9 dB), got %#x", swr2_model.ever_written[1][0x300eu]);
-	CHECK((swr2_model.ever_written[1][0x3410u] & 0x0fu) == 5u,
-	    "WCD9395 ADC1 ADC_LP mode (5 = 2.4 MHz PDM), got %#x", swr2_model.ever_written[1][0x3410u]);
+	    "WCD9395 ADC1 default gain=6 (+9 dB), got 0x%02x", swr2_model.ever_written[1][0x300eu]);
+	CHECK((swr2_model.ever_written[1][0x3410u] & 0x0fu) == 3u,
+	    "WCD9395 ADC1 default ADC_NORMAL mode (3 = 4.8 MHz PDM), got 0x%02x", swr2_model.ever_written[1][0x3410u]);
+	CHECK(swr2_model.hpf1_held_at_bank_switch,
+	    "WCD9395 ANA_TX_CH2 HPF1_INIT (0x40) must remain held across swr2 bank switch");
+	CHECK((swr2_model.slave_regs[1][0x300fu] & 0x40u) == 0u,
+	    "WCD9395 ANA_TX_CH2 HPF1_INIT must be released during settle/teardown");
 	CHECK((swr2_model.slave_regs[1][0x3127u] & 0x07u) == 0u,
-	    "WCD9395 TX_NEW_CH12_MUX must be disabled on teardown (got %#x)", swr2_model.slave_regs[1][0x3127u]);
+	    "WCD9395 TX_NEW_CH12_MUX must be disabled on teardown (got 0x%02x)", swr2_model.slave_regs[1][0x3127u]);
 	CHECK((swr2_model.slave_regs[1][0x3022u] & 0xc0u) == 0u,
-	    "WCD9395 ANA_MICB1 must be disabled on teardown (got %#x)", swr2_model.slave_regs[1][0x3022u]);
+	    "WCD9395 ANA_MICB1 must be disabled on teardown (got 0x%02x)", swr2_model.slave_regs[1][0x3022u]);
 	CHECK((swr2_model.slave_regs[1][0x3001u] & 0xc0u) == 0u,
-	    "WCD9395 ANA_BIAS must be disabled on teardown (got %#x)", swr2_model.slave_regs[1][0x3001u]);
+	    "WCD9395 ANA_BIAS must be disabled on teardown (got 0x%02x)", swr2_model.slave_regs[1][0x3001u]);
 
-	/* swr2 Master Port 2 (0x1224/0x1264) configured for ch_mask=0x01, master_si=7 (from phone.dts 0x2e) */
-	CHECK(wrote_value(SWR2_BASE + 0x1264u, 0xffffffffu, (0x01u << 24) | 7u),
-	    "swr2 Master Port 2 bank 1 DP_PORT_CTRL programmed for ADC1 ch0");
+	/* 4.8 MHz PDM swr2 framing: master_si=3, slave_si=1 (div2=1) */
+	CHECK(wrote_value(SWR2_BASE + 0x1264u, 0xffffffffu, (0x01u << 24) | 3u),
+	    "swr2 Master Port 2 bank 1 DP_PORT_CTRL programmed for 4.8 MHz PDM (ch_mask=0x01, master_si=3)");
 	CHECK(wrote_value(SWR2_BASE + 0x1268u, 0xffffffffu, 1u),
 	    "swr2 Master Port 2 bank 1 DP_PORT_CTRL_2 lane 1");
+	CHECK(swr2_model.slave_regs[1][0x0132u] == 1u,
+	    "WCD9395 DP1_SAMPLE_CONTROL_1 bank 1 must be slave_si=1 for 4.8 MHz PDM (got %u)",
+	    swr2_model.slave_regs[1][0x0132u]);
 
-	/* VA DEC0 configured (SWR_MIC0 = mux 1, ADC_LOW_PWR), unmuted at 200 ms, settled at 300 ms, and fully restored */
+	/* VA DEC0: ADC_DEFAULT (0), +12 dB digital gain (0x0c), HPF/SEC2 ordering strictly BEFORE unmute */
 	CHECK(wrote_value(VA_BASE + 0x100u, 0x0fu, 1u), "VA_ADC_MUX0_CFG0 = SWR_MIC0 (1, Master Port 2 ch0)");
-	CHECK(wrote_value(VA_BASE + 0x404u, 0xe6u, (2u << 5) | (1u << 1)),
-	    "VA_TX0_PATH_CFG0 = SWR + 150 Hz HPF + ADC_LOW_PWR (0x42)");
-	CHECK(wrote_value(VA_BASE + 0x400u, 0x3fu, 0x34u), "VA_TX0_PATH_CTL enabled muted 48 kHz");
-	CHECK(logged("va-macro DEC0 unmuted (200 ms)"), "DEC0 unmuted logged: %s", log_text);
-	CHECK(logged("va-macro DEC0 HPF settled (300 ms)"), "DEC0 HPF settled logged: %s", log_text);
+	CHECK(wrote_value(VA_BASE + 0x404u, 0xe6u, (2u << 5) | (0u << 1)),
+	    "VA_TX0_PATH_CFG0 = SWR + 150 Hz fast-settle HPF + ADC_DEFAULT (0x40)");
+	CHECK(wrote_value(VA_BASE + 0x40cu, 0xffu, 12u),
+	    "VA_TX0_VOL_CTL = +12 dB default digital gain (0x0c)");
+	{
+		int idx_mute_on = find_write_idx(VA_BASE + 0x400u, 0x3fu, 0x34u, 0u);
+		int idx_sec2_pulse1 = find_write_idx(VA_BASE + 0x418u, 0x03u, 0x02u, idx_mute_on >= 0 ? (unsigned)idx_mute_on : 0u);
+		int idx_sec2_open1 = find_write_idx(VA_BASE + 0x418u, 0x03u, 0x01u, idx_sec2_pulse1 >= 0 ? (unsigned)idx_sec2_pulse1 : 0u);
+		int idx_unmute = find_write_idx(VA_BASE + 0x400u, 0x3fu, 0x24u, idx_sec2_open1 >= 0 ? (unsigned)idx_sec2_open1 : 0u);
+
+		CHECK(idx_mute_on >= 0, "VA_TX0_PATH_CTL enabled muted 48 kHz");
+		CHECK(idx_sec2_pulse1 > idx_mute_on, "VA_TX0_PATH_SEC2 0x02 pulse after muted enable");
+		CHECK(idx_sec2_open1 > idx_sec2_pulse1, "VA_TX0_PATH_SEC2 immediately opened (0x01) while muted");
+		CHECK(idx_unmute > idx_sec2_open1, "VA_TX0_PATH_CTL unmute happens strictly AFTER SEC2 open");
+	}
+	CHECK(logged("HPF1_INIT released (80 ms)"), "HPF1_INIT release logged: %s", log_text);
+	CHECK(logged("va-macro DEC0 HPF settled -> 150 Hz (160 ms, still muted)"), "DEC0 HPF settled logged: %s", log_text);
+	CHECK(logged("va-macro DEC0 unmuted (220 ms)"), "DEC0 unmuted logged: %s", log_text);
+	CHECK(logged("applying 960-sample fade-in"), "960-sample fade-in logged: %s", log_text);
 	CHECK(*mmio_cell(VA_BASE + 0x0d0u) == 0x11u && *mmio_cell(VA_BASE + 0x400u) == 0u &&
-	    *mmio_cell(VA_BASE + 0x404u) == 0x20u && *mmio_cell(VA_BASE + 0x40cu) == 0x05u,
+	    *mmio_cell(VA_BASE + 0x404u) == 0x00u && *mmio_cell(VA_BASE + 0x40cu) == 0x05u,
 	    "VA DEC0 registers restored on teardown");
 
 	/* AudioReach GPR capture graph lifecycle & disjoint ports/IIDs */
@@ -896,23 +946,72 @@ mode3_capture_selftest(void)
 	CHECK(mock_rec_frames >= 48000u, "rec_sound_mic tap fed >= 48000 frames (got %u)", mock_rec_frames);
 	for (unsigned i = 0; i < gpr_log_count; i++) {
 		CHECK(gpr_log[i].src_port == 0x2011u || gpr_log[i].src_port == 0x2012u,
-		    "control GPR port must be disjoint 0x2011/0x2012 (got %#x)", gpr_log[i].src_port);
+		    "control GPR port must be disjoint 0x2011/0x2012 (got 0x%x)", gpr_log[i].src_port);
 	}
 	CHECK(logged("first RD_DONE_V2 (56 B)"), "logged 56-byte SPF V2 RD_DONE: %s", log_text);
 	CHECK(logged("second 1:"), "logged per-second PCM/RMS stats: %s", log_text);
 	CHECK(logged("t=1s samples[0..11]: 42 1086 2112 3103 4041 4911 5698 6389 6970 7433 7769 7973"),
 	    "logged t=1s 12-sample diagnostic dump: %s", log_text);
-	CHECK(logged("dc 42"), "logged expected +42 DC offset: %s", log_text);
+	CHECK(logged("dc 40") || logged("dc 41") || logged("dc 42"),
+	    "logged expected +40..42 DC offset (960-sample fade-in on period 0): %s", log_text);
 	CHECK(logged("peak 8042"), "logged expected 8042 peak (8000 + 42): %s", log_text);
 	CHECK(logged("summary:"), "logged overall PCM/RMS/DC summary: %s", log_text);
 	CHECK(logged("stage M2.3 (AMIC1 + AudioReach capture self-test) complete"), "M2.3 complete: %s", log_text);
 }
 
 static void
+mode3_options_and_rev1_init(void)
+{
+	const uint8_t scp_bytes[6] = { 0x23, 0x02, 0x17, 0x01, 0x0e, 0x00 };
+
+	/* Test pre-2.0 silicon (0x3402 == 0x00 -> writes 0x3581=0x05), ADC_LP fallback (master_si=7, slave_si=3),
+	 * digital gain clamp (99 -> 24 = 0x18), analog gain override (10), and 75 Hz HPF switch while STILL MUTED. */
+	setup_infiniti("mic=3 mic_secs=1 mic_gain=10 mic_dig_gain=99 mic_adc_mode=5 mic_hpf=1");
+	swr2_model.modelled = true;
+	swr2_model.link_on_enable = true;
+	swr2_model.attach_dev = 1u;
+	for (unsigned i = 0; i < 6u; i++) {
+		swr2_model.slave_regs[1][0x0050u + i] = scp_bytes[i];
+	}
+	swr2_model.slave_regs[1][0x3402u] = 0x00u; /* pre-2.0 -> 0x3581 = 0x05 must be written */
+	mock_rd_pace_us = 15000u;
+
+	hakios_mic_wcd9395_dsp_up();
+	for (unsigned i = 0; i < 4000u && mic_running; i++) {
+		usleep(1000);
+	}
+
+	CHECK(!mic_running, "worker finished cleanly");
+	CHECK(swr2_model.wrote_3581 && swr2_model.slave_regs[1][0x3581u] == 0x05u,
+	    "pre-2.0 WCD9395 must write 0x3581 = 0x05");
+	CHECK((swr2_model.ever_written[1][0x300eu] & 0x1fu) == 10u, "mic_gain=10 applied");
+	CHECK((swr2_model.ever_written[1][0x3410u] & 0x0fu) == 5u, "mic_adc_mode=5 (ADC_LP) applied");
+	CHECK(wrote_value(SWR2_BASE + 0x1264u, 0xffffffffu, (0x01u << 24) | 7u),
+	    "ADC_LP uses master_si=7");
+	CHECK(swr2_model.slave_regs[1][0x0132u] == 3u, "ADC_LP uses slave_si=3");
+	CHECK(wrote_value(VA_BASE + 0x404u, 0xe6u, (2u << 5) | (1u << 1)),
+	    "ADC_LP uses VA_TX0_PATH_CFG0 ADC_LOW_PWR (0x42)");
+	CHECK(wrote_value(VA_BASE + 0x40cu, 0xffu, 24u),
+	    "mic_dig_gain=99 clamped safely to +24 dB (0x18)");
+	{
+		int idx_sec2_open1 = find_write_idx(VA_BASE + 0x418u, 0x03u, 0x01u, 0u);
+		int idx_hpf_75 = find_write_idx(VA_BASE + 0x404u, 0x60u, (1u << 5), idx_sec2_open1 >= 0 ? (unsigned)idx_sec2_open1 : 0u);
+		int idx_sec2_open2 = find_write_idx(VA_BASE + 0x418u, 0x03u, 0x01u, idx_hpf_75 >= 0 ? (unsigned)idx_hpf_75 : 0u);
+		int idx_unmute = find_write_idx(VA_BASE + 0x400u, 0x3fu, 0x24u, idx_sec2_open2 >= 0 ? (unsigned)idx_sec2_open2 : 0u);
+
+		CHECK(idx_hpf_75 > idx_sec2_open1, "mic_hpf=1 switches VA_TX0_PATH_CFG0 to 75 Hz");
+		CHECK(idx_sec2_open2 > idx_hpf_75, "VA_TX0_PATH_SEC2 re-opened after 75 Hz switch");
+		CHECK(idx_unmute > idx_sec2_open2, "unmute strictly after 75 Hz switch & SEC2 open");
+	}
+	CHECK(logged("HPF settled -> 75 Hz (160 ms, still muted)"), "mic_hpf=1 switched to 75 Hz: %s", log_text);
+	CHECK(!forbidden_touched, "forbidden peripheral touched");
+}
+
+static void
 mode4_darwin_dev_ring(void)
 {
 	const uint8_t scp_bytes[6] = { 0x23, 0x02, 0x17, 0x01, 0x0e, 0x00 };
-	int16_t buf[960];
+	int16_t buf[960], buf2[960];
 	size_t got = 0;
 
 	setup_infiniti("mic=4");
@@ -922,6 +1021,7 @@ mode4_darwin_dev_ring(void)
 	for (unsigned i = 0; i < 6u; i++) {
 		swr2_model.slave_regs[1][0x0050u + i] = scp_bytes[i];
 	}
+	swr2_model.slave_regs[1][0x3402u] = 0x01u;
 	mock_rd_ramp_mode = true;
 	mock_rd_pace_us = 2000u; /* fast 2 ms pacing for ring test */
 
@@ -937,19 +1037,27 @@ mode4_darwin_dev_ring(void)
 	CHECK(fake_dev_pread("hakios-mic", buf, sizeof(buf), 0, &got) == 0 && got == 0u,
 	    "unprimed /dev/hakios-mic read returns 0 bytes (got %zu)", got);
 
-	/* Open /dev/hakios-mic: starts capture path and fills ring */
+	/* Open /dev/hakios-mic: starts capture path, discards settle periods, then fills ring with fade-in */
 	CHECK(fake_dev_open("hakios-mic", FREAD) == 0, "open /dev/hakios-mic");
-	for (unsigned i = 0; i < 1000u && __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE) < 2880u; i++) {
+	for (unsigned i = 0; i < 1500u && __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE) < 2880u; i++) {
 		usleep(1000);
 	}
-	CHECK(__atomic_load_n(&ring_written, __ATOMIC_ACQUIRE) >= 2880u, "ring filled past RING_KEEP");
+	CHECK(__atomic_load_n(&ring_written, __ATOMIC_ACQUIRE) >= 2880u, "ring filled past RING_KEEP after settle");
 
-	/* Read 960 mono 16-bit frames and verify monotonically increasing ramp samples */
+	/* First 960 emitted frames have the 20 ms linear software fade-in applied (monotonic from near-0 to full scale) */
 	memset(buf, 0, sizeof(buf));
 	CHECK(fake_dev_pread("hakios-mic", buf, sizeof(buf), 0, &got) == 0 && got == sizeof(buf),
-	    "primed read delivered 1920 bytes (got %zu)", got);
-	CHECK(buf[0] > 0 && buf[1] == buf[0] + 1 && buf[959] == buf[0] + 959,
-	    "PCM samples intact (%d, %d, ..., %d)", buf[0], buf[1], buf[959]);
+	    "first primed read delivered 1920 bytes (got %zu)", got);
+	CHECK(buf[0] >= 0 && buf[0] < buf[480] && buf[480] < buf[959],
+	    "first 960 samples ramp smoothly via 20 ms linear fade-in (%d -> %d -> %d)",
+	    buf[0], buf[480], buf[959]);
+
+	/* Second 960 emitted frames are unattenuated bit-exact PCM (ramp +1/sample) */
+	memset(buf2, 0, sizeof(buf2));
+	CHECK(fake_dev_pread("hakios-mic", buf2, sizeof(buf2), 0, &got) == 0 && got == sizeof(buf2),
+	    "second primed read delivered 1920 bytes (got %zu)", got);
+	CHECK(buf2[0] > 0 && buf2[1] == buf2[0] + 1 && buf2[959] == buf2[0] + 959,
+	    "post-fade PCM samples intact (%d, %d, ..., %d)", buf2[0], buf2[1], buf2[959]);
 
 	/* Let ring overflow past RING_MOST (4800 frames) and verify reader skips oldest to RING_KEEP */
 	{
@@ -1036,6 +1144,7 @@ main(int argc, char **argv)
 		{ "mode2_refuses_legacy_hw_version", mode2_refuses_legacy_hw_version },
 		{ "quiesce_cleanliness", quiesce_cleanliness },
 		{ "mode3_capture_selftest", mode3_capture_selftest },
+		{ "mode3_options_and_rev1_init", mode3_options_and_rev1_init },
 		{ "mode4_darwin_dev_ring", mode4_darwin_dev_ring },
 		{ "mode4_quiesce_while_active", mode4_quiesce_while_active },
 	};

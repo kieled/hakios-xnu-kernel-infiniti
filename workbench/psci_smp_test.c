@@ -465,6 +465,77 @@ deep_idle_rejects_powerdown(void)
 	    cpu_suspend_calls, calls_after_err);
 }
 
+/*
+ * deep_idle_us defaults to 700 us, and optional deep_idle_cluster_state (e.g. 0x01000054 for SM8850
+ * Prime CLUSTER_PD1) is strictly restricted to non-Cluster-0 CPUs (Aff2 != 0), rejects bit 30
+ * power-down, and falls back independently to per-core standby on PSCI error.
+ */
+static void
+deep_idle_cluster_prime_only(void)
+{
+	psci_features_answer = 3;       /* Extended StateID + OSI supported */
+
+	/* Power-down bit 30 in deep_idle_cluster_state must be refused while per-core stays on */
+	boot_args = "deep_idle=1 deep_idle_cluster_state=0x41000054";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_on == 1 && psci_smp_deep_min == 700 * NSEC_PER_USEC,
+	    "default deep_idle_us is 700 us (on=%u min=%llu)", psci_smp_deep_on, (unsigned long long)psci_smp_deep_min);
+	CHECK(psci_smp_cluster_state == 0u, "bit 30 cluster state refused (got 0x%x)", psci_smp_cluster_state);
+	CHECK(logged("refused power-down cluster state 0x41000054"), "logged cluster refusal");
+
+	/* Valid Prime CLUSTER_PD1 standby retention (0x01000054) */
+	cpu_data[2].cpu_phys_id = 0x10000;      /* Aff2 == 1 (non-Cluster-0, e.g. SM8850 Prime CPU6-7) */
+	boot_args = "deep_idle=1 deep_idle_cluster_state=0x01000054";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_on == 1 && psci_smp_cluster_state == 0x01000054u,
+	    "Prime cluster retention accepted (state=0x%x)", psci_smp_cluster_state);
+	CHECK(psci_smp_cluster_min == 9144 * NSEC_PER_USEC,
+	    "default cluster min is 9144 us (got %llu)", (unsigned long long)psci_smp_cluster_min);
+
+	/* Cluster 0 CPU 1 (Aff2 == 0) MUST stay on per-core 0x04 even with 20 ms idle */
+	psci_smp_idle_len[1] = 20 * NSEC_PER_MSEC;
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 20 * NSEC_PER_MSEC);
+	CHECK(cpu_suspend_calls == 1 && cpu_suspend_state == 0x00000004u,
+	    "Cluster 0 CPU 1 never uses cluster state (state=0x%llx)", (unsigned long long)cpu_suspend_state);
+	CHECK(psci_smp_cluster_idle_total() == 0, "cluster counter still 0 (got %llu)",
+	    (unsigned long long)psci_smp_cluster_idle_total());
+
+	/* Prime CPU 2 (Aff2 == 1) with short 2 ms idle uses per-core 0x04 */
+	psci_smp_idle_len[2] = 2 * NSEC_PER_MSEC;
+	this_cpu = 2;
+	psci_smp_idle(now_ns + 2 * NSEC_PER_MSEC);
+	CHECK(cpu_suspend_calls == 2 && cpu_suspend_state == 0x00000004u,
+	    "Prime CPU 2 short idle uses per-core 0x04 (state=0x%llx)", (unsigned long long)cpu_suspend_state);
+
+	/* Prime CPU 2 (Aff2 == 1) with 15 ms idle uses 0x01000054 */
+	psci_smp_idle_len[2] = 15 * NSEC_PER_MSEC;
+	psci_smp_idle(now_ns + 15 * NSEC_PER_MSEC);
+	CHECK(cpu_suspend_calls == 3 && cpu_suspend_state == 0x01000054u,
+	    "Prime CPU 2 long idle uses 0x01000054 (state=0x%llx)", (unsigned long long)cpu_suspend_state);
+	CHECK(psci_smp_cluster_idle_total() == 1 && psci_smp_cluster_idle_status() == 0,
+	    "cluster counter=1 status=0 (got %llu, %lld)",
+	    (unsigned long long)psci_smp_cluster_idle_total(), (long long)psci_smp_cluster_idle_status());
+
+	/* Firmware error on cluster state disables ONLY cluster state, keeping per-core 0x04 active */
+	cpu_suspend_answer = -2;
+	psci_smp_idle_len[2] = 15 * NSEC_PER_MSEC;
+	psci_smp_idle(now_ns + 15 * NSEC_PER_MSEC);
+	CHECK(psci_smp_cluster_on == 0u && psci_smp_cluster_idle_status() == -2,
+	    "cluster error disables cluster state (on=%u status=%lld)",
+	    psci_smp_cluster_on, (long long)psci_smp_cluster_idle_status());
+	CHECK(psci_smp_deep_on == 1 && psci_smp_deep_idle_status() == 0,
+	    "per-core deep idle stays enabled after cluster error (on=%u status=%lld)",
+	    psci_smp_deep_on, (long long)psci_smp_deep_idle_status());
+
+	cpu_suspend_answer = 0;
+	psci_smp_idle_len[2] = 15 * NSEC_PER_MSEC;
+	psci_smp_idle(now_ns + 15 * NSEC_PER_MSEC);
+	this_cpu = 0;
+	CHECK(cpu_suspend_state == 0x00000004u, "after cluster fallback Prime CPU 2 uses 0x04 (got 0x%llx)",
+	    (unsigned long long)cpu_suspend_state);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -475,6 +546,7 @@ main(int argc, char **argv)
 		{ "sleeping_core_leaves_device_interrupts", sleeping_core_leaves_device_interrupts },
 		{ "ending_core_takes_device_interrupts", ending_core_takes_device_interrupts },
 		{ "deep_idle_rejects_powerdown", deep_idle_rejects_powerdown },
+		{ "deep_idle_cluster_prime_only", deep_idle_cluster_prime_only },
 	};
 
 	if (argc < 2) {

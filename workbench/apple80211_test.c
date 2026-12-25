@@ -1199,6 +1199,27 @@ beacon_cache(void)
 	fake_continuous_ns = 0;
 }
 
+/* HAKIOS_STA_QUALITY logs "link quality" (not "the link") and suppresses steady-state spam after 3 logs. */
+static void
+quality_event_label_and_throttle(void)
+{
+	state.phase = HAKIOS_STA_JOINED;
+	state.bss = network("home", false);
+	printed[0] = '\0';
+	for (unsigned i = 0; i < 6; i++) {
+		hakios_apple80211_event(HAKIOS_STA_QUALITY, 0);
+	}
+	CHECK(printed_has("link quality, 0"), "HAKIOS_STA_QUALITY prints 'link quality': %s", printed);
+	CHECK(!printed_has("the link, 0"), "HAKIOS_STA_QUALITY must not print 'the link': %s", printed);
+	unsigned hits = 0;
+	for (const char *p = printed; (p = strstr(p, "link quality, 0")) != NULL; p++) {
+		hits++;
+	}
+	CHECK(hits == 3, "steady-state quality logs capped at 3 (got %u)", hits);
+	CHECK(fake_events == 6 && fake_last_event.event_code == EVENT_LQM,
+	    "all 6 kernel events still delivered to Darwin (%u)", fake_events);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1211,6 +1232,7 @@ main(int argc, char **argv)
 		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
 		{ "driver_name", driver_name }, { "join_ios27_abi", join_ios27_abi }, { "nss_and_power_debug", nss_and_power_debug },
 		{ "assoc_done_and_scan_timestamp", assoc_done_and_scan_timestamp }, { "beacon_cache", beacon_cache },
+		{ "quality_event_label_and_throttle", quality_event_label_and_throttle },
 	};
 
 	if (argc < 2) {
