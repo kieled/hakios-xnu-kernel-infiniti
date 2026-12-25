@@ -1638,6 +1638,14 @@ class Generate(Sandbox):
         self.assertIn('\t{ "phone", 24 },', boards.user_boards_text(*boards.load()))
         path.write_text(path.read_text().replace('<24>', '<2400>'))
         self.assertIn('some tens, not hundreds', self.problems())
+        # Signed negative shift as 32-bit two's-complement DTS cell (e.g. 0xfffffff1 == -15 pt)
+        path.write_text(path.read_text().replace('<2400>', '<0xfffffff1>'))
+        self.assertEqual(self.problems(), '')
+        self.assertIn('\t{ "phone", -15 },', boards.user_boards_text(*boards.load()))
+        path.write_text(path.read_text().replace('<0xfffffff1>', '<0xfffffe00>'))
+        self.assertIn('some tens, not hundreds', self.problems())
+        path.write_text(path.read_text().replace('<0xfffffe00>', '<0x80000000>'))
+        self.assertIn('some tens, not hundreds', self.problems())
 
     def test_it_is_the_same_every_time(self):
         self.assertEqual(boards.table_text(*boards.load()), boards.table_text(*boards.load()))

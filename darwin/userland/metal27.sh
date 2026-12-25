@@ -33,7 +33,7 @@ printf 'include tools/compiler.mk\nprint:\n\t@echo $(HAKIOS_METAL_IOS_MESA_LIBS)
 MESA_LIBS=$(make -s -C "$M" -f "$TMPMK" IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" IOS_MESA_ROOT="$IOS_MESA_ROOT" DARWIN_SDK="$SDK" print)
 # shellcheck disable=SC2086
 $DYN --ld-path="$LLD/ld64.lld" -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -framework CoreFoundation -lobjc \
-	-I"$M/include" -I"$M/plugin" -o "$OUT" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$P_OUT/libhakios-metal.a" $MESA_LIBS \
+	-I"$M/include" -I"$M/plugin" -o "$OUT" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/plugin/mtlb_llvm35_upgrade.c" "$P_OUT/libhakios-metal.a" $MESA_LIBS \
 	"$V/frontend.o" "$V/libadreno_metal_bridge.a" -lc++ -Wl,-dead_strip
 pac_strip "$OUT"
 "$LDID" -S "$OUT"

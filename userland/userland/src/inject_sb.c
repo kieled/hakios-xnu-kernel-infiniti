@@ -38,11 +38,14 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <math.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <stdbool.h>
@@ -65,10 +68,12 @@ say(const char *format, ...)
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
-	if (n > (int)sizeof(line) - 1) {
-		n = sizeof(line) - 1;
+	if (n > 0) {
+		if (n > (int)sizeof(line) - 1) {
+			n = sizeof(line) - 1;
+		}
+		write(say_fd, line, (size_t)n);
 	}
-	write(say_fd, line, (size_t)n);
 }
 
 /*
@@ -659,14 +664,109 @@ lock_long_press(id self, SEL selector, id recognizer)
 
 #define UNLOCK_SOURCE_COVER_SHEET       24      /* what the lock screen itself passes */
 
+static bool
+bootarg_flag_set(const char *flag)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	size_t flen = strlen(flag);
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	args[size] = '\0';
+	for (const char *at = strstr(args, flag); at != NULL; at = strstr(at + 1, flag)) {
+		if ((at == args || at[-1] == ' ') && (at[flen] == '\0' || at[flen] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+unlock_blocked_by_passcode(id manager, const char **reason_out)
+{
+	if (bootarg_flag_set("passcode=1")) {
+		*reason_out = "passcode=1 in boot-args";
+		return true;
+	}
+	Class app_cls = objc_getClass("UIApplication");
+	SEL shared_app = sel_registerName("sharedApplication");
+	id app = (app_cls != NULL && class_getClassMethod(app_cls, shared_app) != NULL) ?
+	    ((id (*)(Class, SEL))objc_msgSend)(app_cls, shared_app) : NULL;
+	SEL auth_sel = sel_registerName("authenticationController");
+	id auth = (app != NULL && class_getInstanceMethod(object_getClass(app), auth_sel) != NULL) ?
+	    ((id (*)(id, SEL))objc_msgSend)(app, auth_sel) : NULL;
+
+	if (auth != NULL) {
+		Class acls = object_getClass(auth);
+		SEL has_passcode = sel_registerName("hasPasscodeSet");
+		SEL passcode_locked = sel_registerName("isPasscodeLocked");
+
+		if (class_getInstanceMethod(acls, has_passcode) != NULL &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(auth, has_passcode)) {
+			*reason_out = "hasPasscodeSet";
+			return true;
+		}
+		if (class_getInstanceMethod(acls, passcode_locked) != NULL &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(auth, passcode_locked)) {
+			*reason_out = "isPasscodeLocked";
+			return true;
+		}
+	}
+	if (manager != NULL) {
+		Class mcls = object_getClass(manager);
+		SEL passcode_visible = sel_registerName("isPasscodeEntryVisible");
+		SEL passcode_locked = sel_registerName("isPasscodeLocked");
+
+		if (class_getInstanceMethod(mcls, passcode_visible) != NULL &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(manager, passcode_visible)) {
+			*reason_out = "isPasscodeEntryVisible";
+			return true;
+		}
+		if (class_getInstanceMethod(mcls, passcode_locked) != NULL &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(manager, passcode_locked)) {
+			*reason_out = "isPasscodeLocked";
+			return true;
+		}
+	}
+	Class dlc_cls = objc_getClass("SBFDeviceLockController");
+	SEL shared_sel = sel_registerName("sharedInstance");
+	if (dlc_cls != NULL && class_getClassMethod(dlc_cls, shared_sel) != NULL) {
+		id dlc = ((id (*)(Class, SEL))objc_msgSend)(dlc_cls, shared_sel);
+		if (dlc != NULL) {
+			Class dcls = object_getClass(dlc);
+			SEL has_passcode = sel_registerName("hasPasscodeSet");
+			SEL passcode_locked = sel_registerName("isPasscodeLocked");
+
+			if (class_getInstanceMethod(dcls, has_passcode) != NULL &&
+			    ((BOOL (*)(id, SEL))objc_msgSend)(dlc, has_passcode)) {
+				*reason_out = "SBFDeviceLockController.hasPasscodeSet";
+				return true;
+			}
+			if (class_getInstanceMethod(dcls, passcode_locked) != NULL &&
+			    ((BOOL (*)(id, SEL))objc_msgSend)(dlc, passcode_locked)) {
+				*reason_out = "SBFDeviceLockController.isPasscodeLocked";
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void
 unlock(void)
 {
 	Class cls = objc_getClass("SBLockScreenManager");
 	SEL shared = sel_registerName("sharedInstance"), locked = sel_registerName("isUILocked");
 	SEL unlock_ui = sel_registerName("unlockUIFromSource:withOptions:");
+	const char *why = NULL;
 	id manager;
 
+	if (bootarg_flag_set("passcode=1")) {
+		say("hakios: unlock: refused (passcode=1 in boot-args)\n");
+		return;
+	}
 	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL ||
 	    class_getInstanceMethod(cls, unlock_ui) == NULL) {
 		say("hakios: unlock: SBLockScreenManager is not what it was\n");
@@ -675,6 +775,8 @@ unlock(void)
 	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
 	if (manager == NULL) {
 		say("hakios: unlock: no lock screen manager yet\n");
+	} else if (unlock_blocked_by_passcode(manager, &why)) {
+		say("hakios: unlock: refused (%s)\n", why);
 	} else if (!((BOOL (*)(id, SEL))objc_msgSend)(manager, locked)) {
 		say("hakios: unlock: not locked\n");
 	} else {
@@ -2050,6 +2152,120 @@ sb_clip_hold_install(void)
 	method_setImplementation(m, (IMP)sb_add_modifier);
 }
 
+/*
+ * SIGUSR1 SpringBoard thread-stack dumper (ported from joyeuse commit 0c04bed3).
+ * Delivered via a GCD signal dispatch source on a dedicated high-priority serial queue (never raw
+ * async-signal context, never deadlocked by the main thread, and never re-entered concurrently).
+ * Zero heap allocations: frame PCs and names live on the stack, each thread is resumed immediately
+ * after reading its state before dladdr()/write(), and Mach ports/task_threads VM are released.
+ */
+static int sb_sigusr1_dump_busy;
+
+static void
+sb_sigusr1_dump_threads(void)
+{
+	thread_act_array_t threads = NULL;
+	mach_msg_type_number_t count = 0;
+	thread_t self_t;
+	uintptr_t pcs[20];
+
+	if (__atomic_exchange_n(&sb_sigusr1_dump_busy, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	self_t = mach_thread_self();
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		mach_port_deallocate(mach_task_self(), self_t);
+		__atomic_store_n(&sb_sigusr1_dump_busy, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	say("hakios: SpringBoard SIGUSR1 dump: %u threads\n", count);
+	for (unsigned t = 0; t < count; t++) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+		char tname[64];
+		pthread_t pt;
+		uintptr_t lo = 0, hi = 0;
+		unsigned got = 0;
+
+		if (threads[t] == self_t) {
+			continue;
+		}
+		tname[0] = '\0';
+		pt = pthread_from_mach_thread_np(threads[t]);
+		if (pt != NULL) {
+			size_t sz = pthread_get_stacksize_np(pt);
+
+			pthread_getname_np(pt, tname, sizeof(tname));
+			hi = (uintptr_t)pthread_get_stackaddr_np(pt);
+			if (sz > 0 && hi > sz) {
+				lo = hi - sz;
+			}
+		}
+		if (thread_suspend(threads[t]) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+			uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_pc(st);
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_lr(st);
+			while (got < 20 && lo != 0 && hi > lo + 16 && fp >= lo && fp <= hi - 16 && (fp & 7) == 0) {
+				uintptr_t *frame = (uintptr_t *)fp;
+
+				pcs[got++] = frame[1];
+				if (frame[0] <= fp) {
+					break;
+				}
+				fp = frame[0];
+			}
+		}
+		thread_resume(threads[t]);
+		say("hakios: sb-dump t%u '%s'\n", t, tname);
+		for (unsigned i = 0; i < got; i++) {
+			Dl_info dl;
+			uintptr_t pc = pcs[i] & 0x0000007fffffffffUL;
+
+			if (pc != 0 && dladdr((void *)pc, &dl) && dl.dli_fname != NULL) {
+				const char *slash = strrchr(dl.dli_fname, '/');
+				const char *img = slash != NULL ? slash + 1 : dl.dli_fname;
+
+				say("hakios:   [%u] %s+%#lx %s\n", i, img, (unsigned long)(pc - (uintptr_t)dl.dli_fbase),
+				    dl.dli_sname != NULL ? dl.dli_sname : "?");
+			} else {
+				say("hakios:   [%u] %#lx\n", i, (unsigned long)pc);
+			}
+		}
+	}
+	for (unsigned t = 0; t < count; t++) {
+		mach_port_deallocate(mach_task_self(), threads[t]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]));
+	mach_port_deallocate(mach_task_self(), self_t);
+	__atomic_store_n(&sb_sigusr1_dump_busy, 0, __ATOMIC_RELEASE);
+}
+
+static void
+sb_sigusr1_install(void)
+{
+	static dispatch_queue_t sigusr1_q;
+	static dispatch_source_t sigusr1_src;
+
+	signal(SIGUSR1, SIG_IGN);
+	sigusr1_q = dispatch_queue_create("com.hakios.sb.sigusr1", DISPATCH_QUEUE_SERIAL);
+	if (sigusr1_q == NULL) {
+		return;
+	}
+	dispatch_set_target_queue(sigusr1_q, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0));
+	sigusr1_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, sigusr1_q);
+	if (sigusr1_src == NULL) {
+		return;
+	}
+	dispatch_source_set_event_handler(sigusr1_src, ^{
+		sb_sigusr1_dump_threads();
+	});
+	dispatch_resume(sigusr1_src);
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -2211,9 +2427,13 @@ hakios_springboard_init(void)
 	    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 		battery_post_notifications();
 	});
-	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
-		unlock();
-	});
+	if (bootarg_flag_set("passcode=1")) {
+		say("hakios: unlock: com.hakios.unlock disabled (passcode=1 in boot-args)\n");
+	} else {
+		notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
+			unlock();
+		});
+	}
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		layers();
 	});
@@ -2223,6 +2443,8 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.open", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		open_requested();
 	});
+	/* SIGUSR1 on a high-priority serial GCD queue: sample every SpringBoard thread even if main is deadlocked. */
+	sb_sigusr1_install();
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
 	 * works fine when the touch driver is doing its job. But if touch is still probing, has

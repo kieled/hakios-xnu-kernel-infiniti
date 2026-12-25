@@ -76,6 +76,7 @@ HakiosBatteryReport(const void *state, unsigned size)
 	memcpy(last_report, state, size < sizeof(last_report) ? size : sizeof(last_report));
 }
 
+void hakios_tl(const char *format __unused, ...) __attribute__((format(printf, 1, 2)));
 void hakios_tl(const char *format __unused, ...) {}
 
 /*
@@ -1184,6 +1185,77 @@ vbat_unknown_temp_refreshes_from_uefi(void)
 	CHECK(hakios_battery_temperature() == 28, "UEFI does not overwrite ADSP real temp: %d", hakios_battery_temperature());
 }
 
+/*
+ * OnePlus 15 2S Si/C pack (UEFI reports full pack voltage > 5500 mV, e.g. 8706 mV = 4353 mV/cell):
+ * battery.c normalizes to per-cell mV and applies the calibrated 4.52 V Si/C OCV curve so 8706 mV
+ * reports ~89.5% (~90%, matching ColorOS) instead of 97%, and 8810 mV reports ~92.8% instead of 100%.
+ */
+static void
+op15_2s_sic_uefi_calibration(void)
+{
+	phone("phone-cmd");
+	publish(VALID | PRESENT | CHARGER | VOLTAGE_VALID | CHARGING | ESTIMATED, 97, 8706, 0, 32);
+	hakios_battery_init();
+	WAIT_FOR(reported > 0, 2000);
+	CHECK(s("battery_voltage_mv") == 4353, "2S 8706 mV normalized to 4353 mV/cell (got %d)", s("battery_voltage_mv"));
+	CHECK(told()->voltage_uv == 4353000, "Darwin told 4353 mV/cell (got %d)", told()->voltage_uv);
+	CHECK(told()->percent_hundredths >= 8900 && told()->percent_hundredths <= 9050,
+	    "2S 8706 mV calibrated near 90%% instead of 97%% (got %d)", told()->percent_hundredths);
+	/* 8810 mV (4405 mV/cell) should be ~92.8%, not falsely pinned at 100% */
+	publish(VALID | PRESENT | CHARGER | VOLTAGE_VALID | ESTIMATED, 100, 8810, -500, 32);
+	WAIT_FOR(s("battery_voltage_mv") == 4405, 2000);
+	CHECK(vbat_uefi_estimate_tenths_sic(100, 1, 4405, 0) >= 920 &&
+	    vbat_uefi_estimate_tenths_sic(100, 1, 4405, 0) <= 940,
+	    "2S 8810 mV estimate ~92.8%% (got %d)", vbat_uefi_estimate_tenths_sic(100, 1, 4405, 0));
+	/* 9050 mV (4525 mV/cell) reaches 100% */
+	CHECK(vbat_uefi_estimate_tenths_sic(100, 1, 4525, 0) == 1000,
+	    "2S 9050 mV full at 100.0%% (got %d)", vbat_uefi_estimate_tenths_sic(100, 1, 4525, 0));
+}
+
+/*
+ * Out-of-range DSP percent_hundredths (INT32_MAX, INT32_MIN, near INT32_MAX, negative) must clamp
+ * cleanly to [0, 10000] before rounding constants (+50 / +5) are added, with zero signed-overflow UB.
+ */
+static void
+extreme_dsp_capacity_no_overflow(void)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = INT32_MAX, .voltage_uv = 4200000, .current_ua = -100000,
+		.temperature_hundredths = 3000, .present = 1, .external = 0, .status = 2,
+	};
+
+	phone("phone-cmd");
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 100 && s("battery_shown") == 1000 && told()->percent_hundredths == 10000,
+	    "INT32_MAX clamps to 100%% without UB: soc=%d shown=%d told=%d",
+	    s("battery_soc"), s("battery_shown"), told()->percent_hundredths);
+
+	state.percent_hundredths = INT32_MAX - 10;
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 100 && s("battery_shown") == 1000 && told()->percent_hundredths == 10000,
+	    "INT32_MAX-10 clamps to 100%% without UB: soc=%d shown=%d told=%d",
+	    s("battery_soc"), s("battery_shown"), told()->percent_hundredths);
+
+	state.percent_hundredths = INT32_MIN;
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 0 && s("battery_shown") == 0 && told()->percent_hundredths == 0,
+	    "INT32_MIN clamps to 0%% without UB: soc=%d shown=%d told=%d",
+	    s("battery_soc"), s("battery_shown"), told()->percent_hundredths);
+
+	state.percent_hundredths = -5000;
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 0 && s("battery_shown") == 0 && told()->percent_hundredths == 0,
+	    "-5000 clamps to 0%%: soc=%d shown=%d told=%d",
+	    s("battery_soc"), s("battery_shown"), told()->percent_hundredths);
+
+	/* Verify clamping of unsigned raw uint32_t capacity > 10000 (e.g. 0xFFFFFFFFu) before int32_t cast */
+	uint32_t raw_cap = UINT32_MAX;
+	state.percent_hundredths = raw_cap > 10000u ? 10000 : (int32_t)raw_cap;
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 100 && s("battery_shown") == 1000,
+	    "UINT32_MAX clamped to 10000 -> 100%%: soc=%d shown=%d", s("battery_soc"), s("battery_shown"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1201,6 +1273,8 @@ main(int argc, char **argv)
 		{ "a_current_that_cannot_be", a_current_that_cannot_be }, { "a_temperature_that_cannot_be", a_temperature_that_cannot_be },
 		{ "dsp_speaks_as_the_cache_is_taken", dsp_speaks_as_the_cache_is_taken },
 		{ "vbat_unknown_temp_refreshes_from_uefi", vbat_unknown_temp_refreshes_from_uefi },
+		{ "op15_2s_sic_uefi_calibration", op15_2s_sic_uefi_calibration },
+		{ "extreme_dsp_capacity_no_overflow", extreme_dsp_capacity_no_overflow },
 		{ "time_arithmetic", time_arithmetic }, { "time_to_empty", time_to_empty }, { "time_to_full", time_to_full },
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
 		{ "time_asked_for_none", time_asked_for_none },

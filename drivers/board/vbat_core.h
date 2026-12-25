@@ -21,14 +21,25 @@
 #include "battery_core.h"
 
 /*
- * Input current ADC code threshold from which net charge enters the battery (override via boot-arg vbat_iin_charging;
- * 0 = cable-in always treated as charging). Kept at 0x1000: on SM8850 / OnePlus 15, standard 500 mA USB host ports
- * read ~0x98a..0x99a while the active system still drains the pack (vbat falls, vph_pwr < vbat), whereas a charger
- * putting net charge into the battery reads ~0x1cbd+.
+ * Input current ADC code threshold from which charge is treated as entering the battery (override via boot-arg
+ * vbat_iin_charging; 0 = cable-in always treated as charging).
+ *
+ *   - Generic SM8850 / 1S boards keep VBAT_IIN_CHARGING (0x1000).
+ *   - OnePlus 15 (infiniti, PMIH010x pmih010x_iin ch 0x2717): USB 500 mA SDP input reads 0x991..0x99b
+ *     (~159 mV / ~500 mA), whereas zero/idle input reads ~0x0000 or signed-negative ~0xfffc. Using
+ *     VBAT_IIN_CHARGING_INFINITI (0x0400, ~200 mA) reliably distinguishes active USB charging (500 mA+ SDP/DCP/PD)
+ *     from halted/zero-current states while USBIN_PLUGIN (bus 1, slave 7, periph 0x29, reg 0x10 bit 4) handles
+ *     immediate plug/unplug detection.
  */
-#define VBAT_IIN_CHARGING       0x1000
+#define VBAT_IIN_CHARGING          0x1000
+#define VBAT_IIN_CHARGING_INFINITI 0x0400
 #define VBAT_CHARGE_LOOKS       2       /* looks in a row that say charging (or not) before it is believed */
 #define VBAT_CHARGE_STEP_TENTHS 1       /* max upward step per look while charging (every 10 s: 0.6 % a minute) */
+
+enum vbat_curve {
+	VBAT_CURVE_LIION_4400 = 0,      /* generic 4.40 V Li-ion / 1S cell curve (vbat_tenths_at) */
+	VBAT_CURVE_SIC_4520 = 1,        /* OnePlus 15 (infiniti) 7300 mAh 2S Si/C 4.52-4.53 V/cell OCV curve */
+};
 /*
  * Sentinel passed in hakios_battery_state.temperature_hundredths (matches HAKIOS_BATTERY_TEMP_UNKNOWN
  * in battery.c) when a voltage-only driver does not measure cell temperature, so battery.c leaves
@@ -112,7 +123,7 @@ vbat_cell_mv(int pack_uv, unsigned cells)
 	return uv < 0 ? -1 : uv / 1000;
 }
 
-/* Charge from per-cell voltage, tenths of a percent: lithium-ion / silicon-carbon cell of 4.45 V full. */
+/* Charge from per-cell voltage, tenths of a percent: generic 4.40 V lithium-ion cell. */
 static inline int
 vbat_tenths_at(int mv)
 {
@@ -131,6 +142,58 @@ vbat_tenths_at(int mv)
 		}
 	}
 	return 0;
+}
+
+/*
+ * Calibrated OnePlus 15 (infiniti) 7300 mAh 2S Silicon-Carbon (Si/C) per-cell OCV curve, tenths of a percent.
+ * Anchored against OP15 dumps/phone.dts (oplus_spec,fv-mv = 4520..4530 mV, wired-vbatdet-mv = 4430 mV,
+ * vbat_uv_thr_mv = 2750 mV), ColorOS sn28z729 fuel gauge (90% at 4383 mV rest), and live Darwin boots
+ * (UEFI 8706 mV -> 4353 mV/cell at ~90% SOC -> 89.6%; 8810 mV -> 4405 mV/cell -> 92.8%).
+ */
+static inline int
+vbat_tenths_at_sic(int mv)
+{
+	static const int16_t curve[][2] = {
+		{ 4520, 100 }, { 4440, 95 }, { 4360, 90 }, { 4280, 85 }, { 4205, 80 }, { 4135, 75 }, { 4070, 70 },
+		{ 4010, 65 },  { 3955, 60 }, { 3905, 55 }, { 3860, 50 }, { 3820, 45 }, { 3785, 40 }, { 3755, 35 },
+		{ 3725, 30 },  { 3695, 25 }, { 3660, 20 }, { 3610, 15 }, { 3540, 10 }, { 3430, 5 },  { 3200, 0 },
+	};
+
+	if (mv >= curve[0][0]) {
+		return 1000;
+	}
+	for (unsigned i = 1; i < sizeof(curve) / sizeof(curve[0]); i++) {
+		if (mv >= curve[i][0]) {
+			return curve[i][1] * 10 + (curve[i - 1][1] - curve[i][1]) * 10 * (mv - curve[i][0]) / (curve[i - 1][0] - curve[i][0]);
+		}
+	}
+	return 0;
+}
+
+static inline int
+vbat_tenths_at_curve(int mv, enum vbat_curve curve)
+{
+	return curve == VBAT_CURVE_SIC_4520 ? vbat_tenths_at_sic(mv) : vbat_tenths_at(mv);
+}
+
+/*
+ * UEFI voltage-estimate companion to battery_core.h's bat_estimate_tenths() for 2S Si/C packs (OnePlus 15):
+ * uses per-cell OCV with bat_ocv_mv() and vbat_tenths_at_sic(), keeping the exact BAT_AGREE_TENTHS contract.
+ */
+static inline int
+vbat_uefi_estimate_tenths_sic(int gauge_percent, int gauge_estimated, int mv, int discharge_ma)
+{
+	int from_voltage;
+
+	if (mv < 0) {
+		return gauge_percent * 10;
+	}
+	from_voltage = vbat_tenths_at_sic(bat_ocv_mv(mv, discharge_ma));
+	if (gauge_estimated || gauge_percent < 0) {
+		return from_voltage;
+	}
+	return gauge_percent * 10 - from_voltage <= BAT_AGREE_TENTHS && from_voltage - gauge_percent * 10 <= BAT_AGREE_TENTHS ?
+	       gauge_percent * 10 : from_voltage;
 }
 
 /*
@@ -175,9 +238,15 @@ vbat_charge_look(struct vbat_charge *c, int now, int cable)
  * CHARGING == 0), no load-sag inflation is added.
  */
 static inline int
+vbat_estimate_tenths_curve(int smoothed_mv, int load_mv, int cable, int charging, enum vbat_curve curve)
+{
+	return vbat_tenths_at_curve(smoothed_mv + (cable == 0 && !charging ? load_mv : 0), curve);
+}
+
+static inline int
 vbat_estimate_tenths(int smoothed_mv, int load_mv, int cable, int charging)
 {
-	return vbat_tenths_at(smoothed_mv + (cable == 0 && !charging ? load_mv : 0));
+	return vbat_estimate_tenths_curve(smoothed_mv, load_mv, cable, charging, VBAT_CURVE_LIION_4400);
 }
 
 /* What is shown after a look: battery_core.h's way (SHOWN < 0: nothing yet), up at most VBAT_CHARGE_STEP_TENTHS. */

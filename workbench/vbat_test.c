@@ -98,6 +98,51 @@ test_voltage_curve(void)
 }
 
 static void
+test_op15_sic_curve_and_iin(void)
+{
+	/* OP15 2S Si/C 4.52-4.53 V/cell boundaries and real ColorOS / UEFI anchors */
+	CHECK(vbat_tenths_at_sic(3199) == 0, "Si/C below 3200 mV -> 0");
+	CHECK(vbat_tenths_at_sic(3200) == 0, "Si/C 3200 mV -> 0");
+	CHECK(vbat_tenths_at_sic(3860) == 500, "Si/C 3860 mV -> 50.0%% (got %d)", vbat_tenths_at_sic(3860));
+	CHECK(vbat_tenths_at_sic(4360) == 900, "Si/C 4360 mV -> 90.0%% (got %d)", vbat_tenths_at_sic(4360));
+	CHECK(vbat_tenths_at_sic(4520) == 1000, "Si/C 4520 mV -> 100.0%% (got %d)", vbat_tenths_at_sic(4520));
+	CHECK(vbat_tenths_at_sic(4530) == 1000, "Si/C 4530 mV -> 100.0%%");
+
+	/* Live OP15 anchors: 4353 mV (UEFI 8706 mV, ColorOS ~90%) -> ~89.5%, 4383 mV (ColorOS 90% rest) -> ~91.4% */
+	int t_4353 = vbat_tenths_at_sic(4353);
+	int t_4383 = vbat_tenths_at_sic(4383);
+	int t_4405 = vbat_tenths_at_sic(4405);
+	CHECK(t_4353 >= 890 && t_4353 <= 905, "OP15 UEFI 4353 mV near 90%% (got %d)", t_4353);
+	CHECK(t_4383 >= 905 && t_4383 <= 920, "OP15 ColorOS 4383 mV near 90-91%% (got %d)", t_4383);
+	CHECK(t_4405 >= 920 && t_4405 <= 940, "OP15 4405 mV not pinned at 100%% (got %d)", t_4405);
+
+	/* Strictly non-decreasing across full Si/C cell range */
+	int prev = -1;
+	for (int mv = 3100; mv <= 4600; mv += 5) {
+		int t = vbat_tenths_at_sic(mv);
+		CHECK(t >= prev && t >= 0 && t <= 1000, "Si/C monotonic at %d mV: %d < %d", mv, t, prev);
+		prev = t;
+	}
+
+	/* Curve selector & UEFI Si/C estimate helper */
+	CHECK(vbat_tenths_at_curve(4353, VBAT_CURVE_LIION_4400) == vbat_tenths_at(4353), "liion curve dispatch");
+	CHECK(vbat_tenths_at_curve(4353, VBAT_CURVE_SIC_4520) == t_4353, "Si/C curve dispatch");
+	CHECK(vbat_estimate_tenths_curve(4353, 105, 1, 1, VBAT_CURVE_SIC_4520) == t_4353, "Si/C plugged no sag");
+	CHECK(vbat_estimate_tenths_curve(4248, 105, 0, 0, VBAT_CURVE_SIC_4520) == t_4353, "Si/C unplugged +105 mV sag");
+	CHECK(vbat_uefi_estimate_tenths_sic(97, 1, 4353, 0) == t_4353, "UEFI estimated overrides stale 97%%");
+	CHECK(vbat_uefi_estimate_tenths_sic(90, 0, 4353, 0) == 900, "UEFI non-estimated agrees within 15 pts");
+	CHECK(vbat_uefi_estimate_tenths_sic(15, 0, 4353, 0) == t_4353, "UEFI stale 15%% replaced by Si/C voltage");
+
+	/* OP15 PMIH010x iin (ch 0x2717): 500 mA USB SDP reads 0x991..0x99b -> charging under VBAT_IIN_CHARGING_INFINITI */
+	CHECK(vbat_charging_now(1, 0x0994, VBAT_IIN_CHARGING_INFINITI) == 1, "OP15 0x994 USB SDP charges");
+	CHECK(vbat_charging_now(1, 0x1cbd, VBAT_IIN_CHARGING_INFINITI) == 1, "OP15 0x1cbd fast charger charges");
+	CHECK(vbat_charging_now(1, 0x0000, VBAT_IIN_CHARGING_INFINITI) == 0, "OP15 0x0000 idle not charging");
+	CHECK(vbat_charging_now(1, 0x0100, VBAT_IIN_CHARGING_INFINITI) == 0, "OP15 0x0100 noise not charging");
+	CHECK(vbat_charging_now(1, 0xfffc, VBAT_IIN_CHARGING_INFINITI) == 0, "OP15 0xfffc negative not charging");
+	CHECK(vbat_charging_now(0, 0x0994, VBAT_IIN_CHARGING_INFINITI) == 0, "OP15 cable out never charging");
+}
+
+static void
 test_charging_debounce_and_display(void)
 {
 	struct vbat_charge ch = { .charging = -1, .against = 0 };
@@ -190,6 +235,7 @@ main(void)
 	test_adc_microvolts();
 	test_cell_scaling_1s_2s();
 	test_voltage_curve();
+	test_op15_sic_curve_and_iin();
 	test_charging_debounce_and_display();
 	test_plug_watch();
 	if (failures != 0) {

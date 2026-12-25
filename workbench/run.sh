@@ -204,6 +204,24 @@ if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /de
 	fi
 fi
 
+# pure C11 userland core logic tests (components/power/battery_health_core.h, components/installer/zipread.h)
+for test in battery_health_test zipread_test; do
+	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$HERE/$test.c" -o "$WORK/$test"; then
+		scenarios "" "$WORK/$test"
+	else
+		failed=1
+	fi
+	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+		echo "== $test (aarch64, qemu-aarch64)"
+		if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "$HERE/$test.c" -o "$WORK/$test.a64"; then
+			scenarios qemu-aarch64 "$WORK/$test.a64"
+		else
+			failed=1
+		fi
+	fi
+done
+
 # WCN7861 Peach v2 standalone host unit tests (CE/HTC/HTT/WMI and Datapath/SRNG/ReoPool/BA), no fakekernel
 echo "== peach_wmi_test (host${SANITIZE[0]:+, sanitizers})"
 if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 "${SANITIZE[@]}" -I"$SRC/board" "$HERE/peach_wmi_test.c" -o "$WORK/peach_wmi_test"; then

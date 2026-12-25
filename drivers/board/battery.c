@@ -25,6 +25,7 @@
 #include "kernel.h"
 #include "board.h"
 #include "battery_core.h"
+#include "vbat_core.h"
 /* what is said goes to the loader's log as it is said, and to the kernel's (board/log.h) */
 #include "log.h"
 #define printf hakios_say
@@ -292,17 +293,21 @@ battery_tell_ios(const struct loader_battery *sample)
 	/* Dual-cell (2S) packs report ~6.8-9.0 V from UEFI; normalize to per-cell mV for SOC & telemetry */
 	const int raw_mv = (sample->flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample->voltage_mv : -1;
 	const int mv = raw_mv > 5500 ? raw_mv / 2 : raw_mv;
+	const bool is_2s_sic = raw_mv > 5500 ||
+	    (hakios_board() != NULL && hakios_board()->name != NULL && strcmp(hakios_board()->name, "infiniti") == 0);
 	const int external = (sample->flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
 	/* (a current that cannot be is none: battery_core.h, BAT_MOST_MA) */
 	const int ma = sample->current_ma >= -BAT_MOST_MA && sample->current_ma <= BAT_MOST_MA ? sample->current_ma : 0;
 	const int gaining = external && ma < BAT_GAINING_MA;
+	const int estimate = is_2s_sic ?
+	    vbat_uefi_estimate_tenths_sic(sample->soc_percent, (sample->flags & LOADER_BATTERY_SOC_ESTIMATED) != 0, mv, ma) :
+	    bat_estimate_tenths(sample->soc_percent, (sample->flags & LOADER_BATTERY_SOC_ESTIMATED) != 0, mv, ma);
 	struct hakios_battery_state state;
 
 	if (battery_source_dsp) {
 		return;
 	}
-	battery_shown_tenths = bat_shown_tenths(battery_shown_tenths,
-	    bat_estimate_tenths(sample->soc_percent, (sample->flags & LOADER_BATTERY_SOC_ESTIMATED) != 0, mv, ma), gaining);
+	battery_shown_tenths = bat_shown_tenths(battery_shown_tenths, estimate, gaining);
 	if (battery_shown_override <= 100) {
 		battery_shown_tenths = (int)battery_shown_override * 10;
 	}
@@ -414,21 +419,24 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED
 void
 hakios_battery_report(const struct hakios_battery_state *b)
 {
-	int percent = (b->percent_hundredths + 50) / 100;
-	int shown_tenths = (b->percent_hundredths + 5) / 10;
+	/* Clamp before adding rounding constants so out-of-range firmware values cannot signed-overflow. */
+	int clamped_hundredths = b->percent_hundredths < 0 ? 0 :
+	    b->percent_hundredths > 10000 ? 10000 : b->percent_hundredths;
+	int percent = (clamped_hundredths + 50) / 100;
+	int shown_tenths = (clamped_hundredths + 5) / 10;
 	const int hundredths = b->temperature_hundredths;
 	struct hakios_battery_state told = *b;  /* what is handed on: the DSP's, and how long the charge lasts */
 	int tl_shown, tl_mv, tl_ma, tl_temp, tl_ext;
 	bool back;
 
-	shown_tenths = shown_tenths < 0 ? 0 : shown_tenths > 1000 ? 1000 : shown_tenths;
+	told.percent_hundredths = clamped_hundredths;
 	if (battery_shown_override <= 100) {
 		shown_tenths = (int)battery_shown_override * 10;
 	}
 
 	/* (under the lock, as the loader's readings: see battery_report_lock) */
 	lck_mtx_lock(&battery_report_lock);
-	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	battery_soc_percent = percent;
 	battery_shown_tenths = shown_tenths;
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;

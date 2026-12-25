@@ -108,10 +108,71 @@ shapesOf(CALayer *layer)
 /* (the most pixels a picture is drawn with, 16 M: 64 MB of it; a layer larger than that is left as it is) */
 #define PICTURE_MAX (16.0 * 1024 * 1024)
 
+/* render LAYER's background and shape sublayers into CX via an offscreen canvas so the live layer is never mutated */
+static BOOL
+render_shapes_offscreen(CALayer *layer, CGRect b, CGFloat k, size_t h, CGContextRef cx)
+{
+	if ([layer mask] != nil || [[layer filters] count] != 0) return NO;
+	for (CALayer *l in [layer sublayers]) {
+		if (![l isKindOfClass:[CAShapeLayer class]] || [[l sublayers] count] != 0 || [l mask] != nil || [[l filters] count] != 0) {
+			return NO;
+		}
+	}
+	CALayer *canvas = [[CALayer alloc] init];
+	[canvas setBounds:b];
+	[canvas setBackgroundColor:[layer backgroundColor]];
+	[canvas setMasksToBounds:[layer masksToBounds]];
+	[canvas setCornerRadius:[layer cornerRadius]];
+	[canvas setSublayerTransform:[layer sublayerTransform]];
+	[canvas setGeometryFlipped:[layer isGeometryFlipped]];
+	for (CALayer *l in [layer sublayers]) {
+		CAShapeLayer *s = (CAShapeLayer *)l;
+		CAShapeLayer *copy = [[CAShapeLayer alloc] init];
+		[copy setBounds:[s bounds]];
+		[copy setPosition:[s position]];
+		[copy setAnchorPoint:[s anchorPoint]];
+		[copy setAnchorPointZ:[s anchorPointZ]];
+		[copy setTransform:[s transform]];
+		[copy setZPosition:[s zPosition]];
+		[copy setOpacity:[s opacity]];
+		[copy setBackgroundColor:[s backgroundColor]];
+		[copy setBorderColor:[s borderColor]];
+		[copy setBorderWidth:[s borderWidth]];
+		[copy setMasksToBounds:[s masksToBounds]];
+		[copy setCornerRadius:[s cornerRadius]];
+		[copy setContentsScale:[s contentsScale]];
+		[copy setCompositingFilter:[s compositingFilter]];
+		[copy setGeometryFlipped:[s isGeometryFlipped]];
+		[copy setPath:[s path]];
+		[copy setFillColor:[s fillColor]];
+		[copy setFillRule:[s fillRule]];
+		[copy setStrokeColor:[s strokeColor]];
+		[copy setLineWidth:[s lineWidth]];
+		[copy setStrokeStart:[s strokeStart]];
+		[copy setStrokeEnd:[s strokeEnd]];
+		[copy setLineCap:[s lineCap]];
+		[copy setLineJoin:[s lineJoin]];
+		[copy setMiterLimit:[s miterLimit]];
+		[copy setLineDashPattern:[s lineDashPattern]];
+		[copy setLineDashPhase:[s lineDashPhase]];
+		[copy setHidden:NO];
+		[canvas addSublayer:copy];
+		[copy release];
+	}
+	CGContextTranslateCTM(cx, 0, (CGFloat)h);
+	CGContextScaleCTM(cx, k, -k);
+	CGContextTranslateCTM(cx, -b.origin.x, -b.origin.y);
+	[canvas renderInContext:cx];
+	[canvas release];
+	return YES;
+}
+
 static unsigned
 picture(CALayer *layer, unsigned depth)
 {
 	static NSMapTable *drawn;
+	static NSMapTable *drawnImages;
+	static NSMapTable *missingTicks;
 	unsigned shapes = 0, made = 0;
 	CGFloat scale = 0;
 
@@ -119,32 +180,55 @@ picture(CALayer *layer, unsigned depth)
 	/* (kept: this file is built without ARC, and the table as made is autoreleased -- stored as it was, it was freed with
 	 * the pool, and the next look at it took CollectionsPoster down in objc_msgSend, again and again) */
 	if (drawn == nil) drawn = [[NSMapTable weakToStrongObjectsMapTable] retain];
+	if (drawnImages == nil) drawnImages = [[NSMapTable weakToStrongObjectsMapTable] retain];
+	if (missingTicks == nil) missingTicks = [[NSMapTable weakToStrongObjectsMapTable] retain];
 	for (CALayer *s in [layer sublayers]) {
 		if ([s isKindOfClass:[CAShapeLayer class]]) shapes++, scale = MAX(scale, [s contentsScale]);
 	}
 	NSString *sig = shapes >= 2 ? shapesOf(layer) : nil;
 	NSString *had = [drawn objectForKey:layer];
 	if (sig == nil) {
-		/* (a layer drawn before that has not got its shapes any more: its picture taken away, the shape layers it has shown) */
+		/* (a layer drawn before that has not got its shapes any more: hold the cached picture across a single transient
+		 * SwiftUI rebuild tick so the wallpaper does not flash transparent; clear once it stays gone) */
 		if (had != nil) {
+			unsigned miss = [[missingTicks objectForKey:layer] unsignedIntValue] + 1;
+			NSValue *ownVal = [drawnImages objectForKey:layer];
+			BOOL hasOwnContents = ownVal != nil && (const void *)[layer contents] == [ownVal pointerValue];
+			if (hasOwnContents && miss < 2) {
+				[missingTicks setObject:@(miss) forKey:layer];
+			} else {
+				[CATransaction begin];
+				[CATransaction setDisableActions:YES];
+				if (hasOwnContents) [layer setContents:nil];
+				for (CALayer *s in [layer sublayers]) {
+					if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:NO];
+				}
+				[CATransaction commit];
+				[drawn removeObjectForKey:layer];
+				[drawnImages removeObjectForKey:layer];
+				[missingTicks removeObjectForKey:layer];
+			}
+		}
+	} else if ([sig isEqualToString:had] && [layer contents] != nil) {
+		[missingTicks removeObjectForKey:layer];
+		/* (a layer that keeps its picture: its shape layers hidden again, should SwiftUI have shown them since) */
+		BOOL needHide = NO;
+		for (CALayer *s in [layer sublayers]) {
+			if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) {
+				needHide = YES;
+				break;
+			}
+		}
+		if (needHide) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
-			[layer setContents:nil];
 			for (CALayer *s in [layer sublayers]) {
-				if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:NO];
+				if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) [s setHidden:YES];
 			}
 			[CATransaction commit];
-			[drawn removeObjectForKey:layer];
 		}
-	} else if ([sig isEqualToString:had]) {
-		/* (a layer that keeps its picture: its shape layers hidden again, should SwiftUI have shown them since) */
-		[CATransaction begin];
-		[CATransaction setDisableActions:YES];
-		for (CALayer *s in [layer sublayers]) {
-			if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) [s setHidden:YES];
-		}
-		[CATransaction commit];
 	} else {
+		[missingTicks removeObjectForKey:layer];
 		const CGRect b = [layer bounds];
 		const CGFloat k = scale > 0 ? scale : 2;
 		/* (a size that is not a number, is nothing or is past PICTURE_MAX is not drawn) */
@@ -156,31 +240,61 @@ picture(CALayer *layer, unsigned depth)
 
 		CGColorSpaceRelease(rgb);
 		if (cx != NULL) {
-			[CATransaction begin];
-			[CATransaction setDisableActions:YES];
-			/* (the shapes shown and the picture taken away for the drawing: renderInContext draws the layers as set) */
-			[layer setContents:nil];
-			[layer setShouldRasterize:NO];
-			for (CALayer *s in [layer sublayers]) {
-				if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:NO];
+			CGImageRef image = NULL;
+			if (render_shapes_offscreen(layer, b, k, h, cx)) {
+				/* Offscreen canvas rendered without mutating the live layer: swap contents atomically */
+				image = CGBitmapContextCreateImage(cx);
+				CGContextRelease(cx);
+				if (image != NULL) {
+					[CATransaction begin];
+					[CATransaction setDisableActions:YES];
+					[layer setShouldRasterize:NO];
+					[layer setContents:(__bridge id)image];
+					[layer setContentsScale:k];
+					for (CALayer *s in [layer sublayers]) {
+						if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:YES];
+					}
+					[CATransaction commit];
+				}
+			} else {
+				/* Fallback for layers with non-shape sublayers or masks/filters: preserve previous contents on failure */
+				id prevContents = [[layer contents] retain];
+				[CATransaction begin];
+				[CATransaction setDisableActions:YES];
+				[layer setContents:nil];
+				[layer setShouldRasterize:NO];
+				for (CALayer *s in [layer sublayers]) {
+					if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:NO];
+				}
+				CGContextTranslateCTM(cx, 0, (CGFloat)h);
+				CGContextScaleCTM(cx, k, -k);
+				CGContextTranslateCTM(cx, -b.origin.x, -b.origin.y);
+				[layer renderInContext:cx];
+				image = CGBitmapContextCreateImage(cx);
+				CGContextRelease(cx);
+				if (image != NULL) {
+					[layer setContents:(__bridge id)image];
+					[layer setContentsScale:k];
+					for (CALayer *s in [layer sublayers]) {
+						if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:YES];
+					}
+				} else if (prevContents != nil) {
+					[layer setContents:prevContents];
+					for (CALayer *s in [layer sublayers]) {
+						if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:YES];
+					}
+				}
+				[CATransaction commit];
+				[prevContents release];
 			}
-			CGContextTranslateCTM(cx, 0, (CGFloat)h);
-			CGContextScaleCTM(cx, k, -k);
-			CGContextTranslateCTM(cx, -b.origin.x, -b.origin.y);
-			[layer renderInContext:cx];
-			CGImageRef image = CGBitmapContextCreateImage(cx);
-			[layer setContents:(__bridge id)image];
-			[layer setContentsScale:k];
-			for (CALayer *s in [layer sublayers]) {
-				if ([s isKindOfClass:[CAShapeLayer class]]) [s setHidden:YES];
+			if (image != NULL) {
+				[drawn setObject:sig forKey:layer];
+				[drawnImages setObject:[NSValue valueWithPointer:(const void *)image] forKey:layer];
+				CGImageRelease(image);
+				made++;
+				say([NSString stringWithFormat:@"hakios: wallpaper: %u shape layers of a %.0fx%.0f layer drawn into a %zux%zu picture", shapes,
+					 b.size.width, b.size.height, w, h]);
 			}
-			[CATransaction commit];
-			CGImageRelease(image);
-			CGContextRelease(cx);
-			[drawn setObject:shapesOf(layer) forKey:layer];
-			made++;
-			say([NSString stringWithFormat:@"hakios: wallpaper: %u shape layers of a %.0fx%.0f layer drawn into a %zux%zu picture", shapes,
-				 b.size.width, b.size.height, w, h]);
 		}
 	}
 	for (CALayer *s in [layer sublayers]) made += picture(s, depth + 1);

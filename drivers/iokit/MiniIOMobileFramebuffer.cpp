@@ -241,7 +241,7 @@ bindDrawer(unsigned index, const char * who)
 	}
 }
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
-static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+static TUNABLE(uint32_t, gQueue, "fb_queue", 1);
 static inline unsigned
 swapQueue(void)
 {
@@ -2012,10 +2012,15 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	    (uint64_t) ((header->width - 1) * REC_STEP + 2) * 4)) {
 		return;
 	}
+	IOMemoryMap * recPxMap = NULL;
+	const uint8_t * px = MiniIOSurfaceMapPixels(s, &recPxMap);
+	if (px == NULL) {
+		return;
+	}
 	const bool isL10r = s->info.pixelFormat == FOURCC('l', '1', '0', 'r');
 
 	for (uint32_t y = 0; y < header->height; y++) {
-		const uint32_t * from = (const uint32_t *) (s->pixels() + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
+		const uint32_t * from = (const uint32_t *) (px + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
 
 		for (uint32_t x = 0; x < header->width; x++) {
 			uint32_t pixel = from[x * REC_STEP + 1];        /* B G R A in memory */
@@ -2031,6 +2036,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 			*to++ = (uint8_t) pixel;
 		}
 	}
+	OSSafeReleaseNULL(recPxMap);
 	fRecUsed += frame_size;
 	if (!fRecWrapped) {
 		header->frames++;
@@ -2594,13 +2600,12 @@ bool
 IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
 {
 	const struct minisurf_plane * luma = &s->planes[0], * chroma = &s->planes[1];
-	const uint8_t * base = s->pixels();
 	const bool video = s->info.pixelFormat == FOURCC('4', '2', '0', 'v');
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1;
 
-	if (base == NULL || s->info.planeCount != 2 || luma->width == 0 || luma->height == 0 || chroma->width == 0 ||
+	if (s->info.planeCount != 2 || luma->width == 0 || luma->height == 0 || chroma->width == 0 ||
 	    chroma->height == 0) {
 		return false;
 	}
@@ -2644,6 +2649,12 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 	if (!panelSpan(dx, dw, fWidth, fPanelWidth, &px0, &px1) || !panelSpan(dy, dh, fHeight, fPanelHeight, &py0, &py1)) {
 		return false;
 	}
+	IOMemoryMap * yuvPxMap = NULL;
+	const uint8_t * base = MiniIOSurfaceMapPixels(s, &yuvPxMap);
+	if (base == NULL) {
+		OSSafeReleaseNULL(yuvPxMap);
+		return false;
+	}
 	for (int32_t y = py0 > 0 ? py0 : 0; y < py1 && (uint32_t) y < fPanelHeight; y++) {
 		const int32_t row = sy + (int32_t) ((int64_t) (y - py0) * sh / (py1 - py0));
 		const uint8_t * yl = base + luma->offset + (size_t) row * luma->bytesPerRow;
@@ -2671,6 +2682,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 			to[x] = 0xff000000u | (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
 		}
 	}
+	OSSafeReleaseNULL(yuvPxMap);
 	return true;
 }
 
@@ -2761,7 +2773,13 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
 	}
-	job.pixels = s->pixels();
+	IOMemoryMap * layerPxMap = NULL;
+	uint8_t * layerPx = MiniIOSurfaceMapPixels(s, &layerPxMap);
+	if (layerPx == NULL) {
+		OSSafeReleaseNULL(layerPxMap);
+		return;
+	}
+	job.pixels = layerPx;
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
 	job.sy = sy;
@@ -2782,6 +2800,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.l10r = s->info.pixelFormat == FOURCC('l', '1', '0', 'r');
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, cy0, cy1, fBlendRow, fOutRow);
+		OSSafeReleaseNULL(layerPxMap);
 		return;
 	}
 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
@@ -2797,6 +2816,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
+	OSSafeReleaseNULL(layerPxMap);
 }
 
 /*
@@ -2931,19 +2951,21 @@ IOMobileFramebuffer::presenter(void)
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
 		bzero(fSwapSurfaces[fSwapFirst], sizeof(fSwapSurfaces[fSwapFirst]));
 		fShowFresh = fSwapFresh[fSwapFirst];
-		/*
-		 * Release the queue slot now that the swap payload and retained surface references are copied locally,
-		 * so backboardd can queue the next frame while presenter waits on GPU completion and VSync latch.
-		 */
-		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-		fSwapsWaiting--;
-		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 		IOLockUnlock(fSwapLock);
 		if (!bound) {
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(0, "the presenter");
 		}
 		show(swap, surfaces);
+		/*
+		 * Release the queue slot only after show() has finished its GPU wait, flipSettle(), and
+		 * swap handoff, so backboardd cannot queue 3 in-flight swaps over 3 triple-buffered surfaces.
+		 */
+		IOLockLock(fSwapLock);
+		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				MiniIOSurfaceDrop(surfaces[layer]);
@@ -3040,7 +3062,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				    "frame on the panel stays\n", swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 			}
 			fStatWaiting += mach_absolute_time() - began;
-			/* slot was already dequeued by presenter() (which drops surfaces on return) */
+			/* presenter() releases the swap queue slot and drops surfaces on return */
 			IOLockLock(fSwapLock);
 			fStatLost++;
 			fReportLost++;
@@ -3289,7 +3311,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4)) {
 				char line[512];
 				size_t n = 0;
-				const uint8_t * px = s->pixels();
+				IOMemoryMap * profPxMap = NULL;
+				const uint8_t * px = MiniIOSurfaceMapPixels(s, &profPxMap);
 
 				profiled++;
 				for (uint32_t y = 0; px != NULL && y < s->info.height && n + 16 < sizeof(line); y += s->info.height >= 24 ? s->info.height / 24 : 1) {
@@ -3303,6 +3326,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					}
 					n += (size_t) snprintf(line + n, sizeof(line) - n, " %u:%u/%u", y, clear, solid);
 				}
+				OSSafeReleaseNULL(profPxMap);
 				IOLog("MiniIOMobileFramebuffer: fb_yuv: layer %u over the video (%ux%u), row: clear/opaque of every 8th pixel:%s\n",
 				    layer, s->info.width, s->info.height, line);
 			}

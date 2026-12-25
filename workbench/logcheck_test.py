@@ -203,6 +203,148 @@ lx: THE HANDSHAKE DID NOT COME THROUGH in 8000 ms: its message 3 was refused: it
         self.assertRegex(said, r'Audio DSP +STOPPED +adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP')
         self.assertRegex(said, r'Wi-Fi driver +STOPPED +lx: THE HANDSHAKE DID NOT COME THROUGH')
 
+    def test_op15_gate_sync_and_gmem_thresholds(self):
+        base = (
+            'Darwin Kernel Version 12377.121.6: infiniti 24B119\n'
+            'cmdline: gpu=1 ca_triple=1 gpu_ifpc=1\n'
+            'adreno: the GPU runs\n'
+            'adreno: the GPU\'s sensors read 49.2 and 50.0 degrees; its clock is set to 160 MHz; GX: active (IFPC 420 ms)\n'
+            'HakiosGPU: 600 submissions in 5000 ms: 2000 command buffers; 0 submissions waited for the display\'s copy of a surface they draw into\n'
+            'MiniIOMobileFramebuffer: 0 swaps came before the GPU work of their surface, 0 of them shown without it\n'
+            'MiniIOMobileFramebuffer: the last swap\'s surface 14: its last GPU submission 234 (0: none ever named it)\n'
+            'HakiosMetal[backboardd 36]: m2v-tele 15: TU (gmem 15.9%) gmem 965 sysmem 5092\n'
+        )
+        code, said = run(base)
+        self.assertEqual(code, 0, said)
+        self.assertIn('all OP15/Darwin 27 checks passed', said)
+        self.assertIn('INFO      backboardd GMEM', said)
+        self.assertNotIn('0 display-copy waits', said)
+
+        # Backboardd GMEM < 10% warns (does not fail)
+        code, said = run(base.replace('gmem 15.9%', 'gmem 8.5%'))
+        self.assertEqual(code, 0, said)
+        self.assertIn('WARN      backboardd GMEM < 10%', said)
+
+        # Non-zero swaps before GPU work -> FAIL
+        code, said = run(base.replace('0 swaps came before', '2 swaps came before'))
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      swaps before GPU work', said)
+
+        # Non-zero shown without GPU work -> FAIL
+        code, said = run(base.replace('0 of them shown without it', '1 of them shown without it'))
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      shown without GPU work', said)
+
+        # Total submits > 500 with only submission 0 -> FAIL
+        code, said = run(base.replace('its last GPU submission 234', 'its last GPU submission 0'))
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      no surface->drawn GPU submission', said)
+
+        # IFPC 0 ms when gpu_ifpc=1 and run >= 30s -> FAIL
+        code, said = run(base.replace('IFPC 420 ms', 'IFPC 0 ms'))
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      IFPC 0 ms (gpu_ifpc=1)', said)
+
+    def test_op15_invalid_driver_cache_pre_vs_post_scan(self):
+        base = (
+            'Darwin Kernel Version 12377.121.6: infiniti 24B119\n'
+            'battery: SOC=98% (voltage estimate), V=4367 mV, I=0 mA, T=28 C, battery=1 charger=1 charging=1 action=16 (1 reads, 0 failed)\n'
+            '2026-12-25 13:20:32.444 wifid[34:375] -[WiFiSettlementObserver _handleScanResults:error:userInfo:]: scanType=1 client=\'wifid\' directed=0 results=\'{(\n'
+            ')}\'\n'
+        )
+        # Pre-scan empty-cache "Invalid driver cache" before first completed scan/join -> WARN, exit 0
+        pre_only = (
+            base
+            + '2026-12-25 13:21:03.417 wifid[34:4190] Invalid driver cache[0x1052b73f0]0, exiting....\n'
+            + 'peach: scan done rc=0 ms=846 passive=0 ch=13 heard=13 evs=20 mask=0xb reason=0 mis=0\n'
+            + 'peach: join OK ssid=\'test\' freq=5220 aid=17\n'
+            + '2026-12-25 13:21:12.976 wifid[34:4319] Delivering scan cache with count 13\n'
+        )
+        code, said = run(pre_only)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r'Battery +ok +battery: SOC=98%')
+        self.assertIn('WARN      pre-scan Invalid driver cache', said)
+        self.assertNotIn('FAIL      Invalid driver cache', said)
+
+        # Post-scan "Invalid driver cache" (after scan completes) -> hard-FAIL
+        post_scan = (
+            base
+            + 'peach: scan done rc=0 ms=846 passive=0 ch=13 heard=13 evs=20 mask=0xb reason=0 mis=0\n'
+            + '2026-12-25 13:21:05.001 wifid[34:4190] Invalid driver cache[0x1052b73f0]0, exiting....\n'
+        )
+        code, said = run(post_scan)
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      Invalid driver cache', said)
+
+        # Post-join "Invalid driver cache" (after association/join) -> hard-FAIL (even if a pre-scan one also occurred)
+        post_join = (
+            base
+            + '2026-12-25 13:21:03.417 wifid[34:4190] Invalid driver cache[0x1052b73f0]0, exiting....\n'
+            + 'peach: join OK ssid=\'test\' freq=5220 aid=17\n'
+            + '2026-12-25 13:21:13.029 wifid[34:7634] Invalid driver cache[0x10632c4b0]0, exiting....\n'
+        )
+        code, said = run(post_join)
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      Invalid driver cache', said)
+        self.assertIn('WARN      pre-scan Invalid driver cache', said)
+
+        # Non-zero battery failed reads still marks Battery STOPPED
+        code, said = run(base.replace('0 failed', '1 failed'))
+        self.assertEqual(code, 1, said)
+        self.assertRegex(said, r'Battery +STOPPED')
+
+    def test_op15_vm_compressor_space_shortage_gate(self):
+        base = (
+            'Darwin Kernel Version 12377.121.6: infiniti 24B119\n'
+            'adreno: the GPU runs\n'
+        )
+        # 0 code-0xc kills -> clean pass, silent
+        code, said = run(base)
+        self.assertEqual(code, 0, said)
+        self.assertIn('all OP15/Darwin 27 checks passed', said)
+        self.assertNotIn('vm-compressor-space-shortage', said)
+
+        # 1..5 non-critical code-0xc kills -> WARN, exit 0
+        few = base + ''.join(
+            f'exec: helperd[{100 + i}] ends by signal 9, reason namespace 1 code 0xc, from 0xfffffff0079514b8\n'
+            for i in range(3)
+        )
+        code, said = run(few)
+        self.assertEqual(code, 0, said)
+        self.assertIn('WARN      vm-compressor-space-shortage (0xc)', said)
+        self.assertIn('3 non-critical kill(s)', said)
+        self.assertNotIn('FAIL      vm-compressor-space-shortage (0xc)', said)
+
+        # >5 total code-0xc kills -> FAIL, exit 1
+        storm = base + ''.join(
+            f'exec: helperd[{200 + i}] ends by signal 9, reason namespace 1 code 0xc, from 0xfffffff0079514b8\n'
+            for i in range(6)
+        )
+        code, said = run(storm)
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      vm-compressor-space-shortage (0xc)', said)
+        self.assertIn('6 kill(s)', said)
+
+        # Even 1 backboardd code-0xc kill -> FAIL, exit 1
+        bb_kill = (
+            base
+            + 'exec: backboardd[864] ends by signal 9, reason namespace 1 code 0xc, from 0xfffffff0079514b8\n'
+        )
+        code, said = run(bb_kill)
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      vm-compressor-space-shortage (0xc)', said)
+        self.assertIn('critical: backboardd=1', said)
+
+        # Even 1 SpringBoard code-0xc kill -> FAIL, exit 1
+        sb_kill = (
+            base
+            + 'exec: SpringBoard[3319] ends by signal 9, reason namespace 1 code 0xc, from 0xfffffff0079514b8\n'
+        )
+        code, said = run(sb_kill)
+        self.assertEqual(code, 1, said)
+        self.assertIn('FAIL      vm-compressor-space-shortage (0xc)', said)
+        self.assertIn('critical: SpringBoard=1', said)
+
     def test_the_parts_words_are_the_drivers(self):
         # each part's prefix is one its driver writes its lines with
         # (or the loader: the identity is its)

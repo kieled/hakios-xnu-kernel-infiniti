@@ -65,6 +65,8 @@ static int not_indexed = -1;            /* a domain whose attributes say no leve
 static int ignore_above_sustained = -1; /* a domain whose firmware ignores requests above sustained (returns status 0) */
 static int ignore_all_sets_of = -1;     /* a domain whose firmware silently ignores all level sets (returns status 0) */
 static uint32_t sustained_override[4];  /* non-zero: custom sustained level returned in attr[3] */
+static bool limits_override_on[4];      /* true: return limits_override[d] for LIMITS_GET */
+static uint32_t limits_override[4][2];  /* [d][0]=max, [d][1]=min */
 static bool fc_enabled_model;           /* if true, firmware answers DESCRIBE_FASTCHANNEL (0xb) with fc_reply */
 static uint32_t fc_reply[11];
 static unsigned fc_reply_words;
@@ -159,7 +161,10 @@ firmware(void *unused __unused)
 		} else if (message == 0x6) {
 			uint32_t limits[2] = { 3000 + in, 300 + in };   /* max, min */
 
-			if ((int)in == top_at_level || (int)in == top_below_level) {
+			if (in < 4 && limits_override_on[in]) {
+				limits[0] = limits_override[in][0];
+				limits[1] = limits_override[in][1];
+			} else if ((int)in == top_at_level || (int)in == top_below_level) {
 				limits[0] = levels[in] - ((int)in == top_below_level);
 			}
 
@@ -197,6 +202,10 @@ channel(void)
 	shmem[0x04 / 4] = 1;                    /* free */
 	pthread_create(&thread, NULL, firmware, NULL);
 }
+
+static uint32_t fake_thermal_guard;
+#define HAKIOS_TEST_THERMAL_GUARD 1
+static inline uint32_t hakios_thermal_guard(void) { return fake_thermal_guard; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #include "board/board.c"
@@ -848,6 +857,90 @@ scmi_max_at_or_below_found(void)
 	    i, limit_max_set[0], levels[0]);
 }
 
+/*
+ * SM8850 warm-boot LIMITS_GET quirk: firmware returns out-of-range 0..255 on domain 0,
+ * degenerate 0..0 on domain 1 (which previously caused domain 1 to be dropped), or inverted
+ * max < min bounds. Defensive guard must fall back to safe OPP bounds and preserve all domains.
+ */
+static void
+warm_boot_bogus_limits_fallback(void)
+{
+	uint32_t min_lvl = 0, found = 0, top = 0;
+
+	channel();
+	/* Domain 0: indexed, sustained=27, level=11, bogus limits 0..255 */
+	levels[0] = 11;
+	sustained_override[0] = 27;
+	limits_override_on[0] = true;
+	limits_override[0][0] = 255;
+	limits_override[0][1] = 0;
+	/* Domain 1: indexed, sustained=26, level=8, bogus limits 0..0 */
+	levels[1] = 8;
+	sustained_override[1] = 26;
+	limits_override_on[1] = true;
+	limits_override[1][0] = 0;
+	limits_override[1][1] = 0;
+	/* Domain 2: indexed, sustained=20, level=5, inverted limits min=15..max=10 */
+	levels[2] = 5;
+	sustained_override[2] = 20;
+	limits_override_on[2] = true;
+	limits_override[2][0] = 10;
+	limits_override[2][1] = 15;
+
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+
+	CHECK(hakios_scmi_perf_domain(0, &found, &top) && found == 11 && top == 27,
+	    "domain 0 sanitized from 0..255 to 0..27 (got found=%u top=%u)", found, top);
+	CHECK(max_level_requested[0] == 27 && levels[0] == 27,
+	    "domain 0 never requested bogus 255 (max_req=%u now=%u)", max_level_requested[0], levels[0]);
+
+	CHECK(hakios_scmi_perf_domain(1, &found, &top) && found == 8 && top == 26,
+	    "domain 1 NOT dropped on 0..0 limits, sanitized to 0..26 (got found=%u top=%u)", found, top);
+	CHECK(hakios_scmi_perf_gov_domain(1, &min_lvl, &found, &top, NULL) && min_lvl == 0 && found == 8 && top == 26,
+	    "domain 1 gov range 0..26 (got %u..%u)", min_lvl, top);
+	CHECK(levels[1] == 26, "domain 1 raised to safe top 26 (got %u)", levels[1]);
+
+	CHECK(hakios_scmi_perf_domain(2, &found, &top) && found == 5 && top == 20,
+	    "domain 2 inverted 15..10 sanitized to 0..20 (got found=%u top=%u)", found, top);
+	CHECK(levels[2] == 20, "domain 2 raised to safe top 20 (got %u)", levels[2]);
+
+	CHECK(logged("scmi-perf: domain 0 bogus limits 0..255 (level 11, sustained 27), falling back to 0..27") &&
+	    logged("scmi-perf: domain 1 bogus limits 0..0 (level 8, sustained 26), falling back to 0..26") &&
+	    logged("scmi-perf: domain 2 bogus limits 15..10 (level 5, sustained 20), falling back to 0..20"),
+	    "bogus limits fallback logged: %s", log_text);
+}
+
+/* large uint32_t SCMI limits (e.g. 0x40000000..0xFFFFFFFE) must not wrap 32-bit span * guard math */
+static void
+gov_set_large_limits_no_wrap(void)
+{
+	uint32_t lo = 0x40000000u, hi = 0xFFFFFFFEu; /* UINT32_MAX is the unknown-level sentinel */
+	uint32_t span_g5 = (uint32_t)(((uint64_t)(hi - lo) * 5u) / 9u);
+	uint32_t expected_cap = hi - span_g5;
+
+	channel();
+	domains = 1;
+	levels[0] = 0x80000000u;
+	sustained_override[0] = hi;
+	limits_override_on[0] = true;
+	limits_override[0][0] = hi;
+	limits_override[0][1] = lo;
+	boot_args = "scmi_perf=2";
+	hakios_scmi_perf_init();
+	CHECK(levels[0] == hi, "domain 0 raised to hi=%#x (got %#x)", hi, levels[0]);
+
+	fake_thermal_guard = 5;
+	CHECK(hakios_scmi_perf_gov_set(0, hi) == 0, "gov_set succeeded under guard=5");
+	CHECK(levels[0] == expected_cap,
+	    "large SCMI limits guard=5 cap %#x (got %#x, wrap would differ)", expected_cap, levels[0]);
+
+	fake_thermal_guard = 9;
+	CHECK(hakios_scmi_perf_gov_set(0, hi) == 0, "gov_set succeeded under guard=9");
+	CHECK(levels[0] == lo, "guard=9 clamps exactly to lo=%#x (got %#x)", lo, levels[0]);
+	fake_thermal_guard = 0;
+}
+
 /* (the board is looked up once a process: another board is another scenario) */
 static void
 board_without_it(void)
@@ -887,6 +980,8 @@ main(int argc, char **argv)
 		{ "fastchannel_validation", fastchannel_validation, 4 },
 		{ "scmi_max_and_prime_max_cap_before_raise", scmi_max_and_prime_max_cap_before_raise, 1 },
 		{ "scmi_max_at_or_below_found", scmi_max_at_or_below_found, 2 },
+		{ "warm_boot_bogus_limits_fallback", warm_boot_bogus_limits_fallback, 1 },
+		{ "gov_set_large_limits_no_wrap", gov_set_large_limits_no_wrap, 1 },
 	};
 
 	if (argc < 2) {

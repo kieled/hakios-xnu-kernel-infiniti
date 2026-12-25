@@ -145,6 +145,8 @@ struct ramfs_mount {
 	struct ramfs_node  *rm_root;
 	uint64_t            rm_next_ino;
 	uint64_t            rm_nodes;
+	uint64_t            rm_dirents;         /* directory entries currently linked in this mount */
+	uint64_t            rm_dirent_bytes;    /* bytes of dirent structs + names currently linked */
 	uint64_t            rm_pages;           /* file pages in use, extended attributes' bytes in pages, rm_slot_bytes in pages */
 	uint64_t            rm_slot_bytes;      /* the files' tables of their pages, together */
 	uint64_t            rm_max_pages;
@@ -175,8 +177,12 @@ extern int(**ramfs_fifoop_p)(void *);
 static struct ramfs_node *
 ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap)
 {
-	struct ramfs_node *node = kalloc_type(struct ramfs_node, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	struct ramfs_node *node = kalloc_type(struct ramfs_node, Z_WAITOK | Z_ZERO);
 	struct timespec now;
+
+	if (node == NULL) {
+		return NULL;
+	}
 
 	nanotime(&now);
 	node->rn_mount = rm;
@@ -627,12 +633,48 @@ ramfs_track(struct ramfs_node *node)
 	}
 }
 
+static inline uint64_t
+ramfs_dirent_size(size_t namelen)
+{
+	return (uint64_t)sizeof(struct ramfs_dirent) + (uint64_t)namelen + 1u;
+}
+
+static inline uint64_t
+ramfs_dirent_limit_count(const struct ramfs_mount *rm)
+{
+	return rm->rm_max_pages <= UINT64_MAX / 2u ? rm->rm_max_pages * 2u : UINT64_MAX;
+}
+
+static inline uint64_t
+ramfs_dirent_limit_bytes(const struct ramfs_mount *rm)
+{
+	return rm->rm_max_pages <= UINT64_MAX / 512u ? rm->rm_max_pages * 512u : UINT64_MAX;
+}
+
+/* Check node + dirent headroom against rm_max_pages. The mount lock is held. */
+static inline bool
+ramfs_can_add_dirent(const struct ramfs_mount *rm, size_t namelen)
+{
+	uint64_t add = ramfs_dirent_size(namelen);
+	uint64_t max_bytes = ramfs_dirent_limit_bytes(rm);
+
+	return rm->rm_dirents < ramfs_dirent_limit_count(rm) &&
+	    add <= max_bytes && rm->rm_dirent_bytes <= max_bytes - add;
+}
+
 static struct ramfs_dirent *
 ramfs_dirent_alloc(const char *name, size_t len)
 {
-	struct ramfs_dirent *de = kalloc_type(struct ramfs_dirent, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	struct ramfs_dirent *de = kalloc_type(struct ramfs_dirent, Z_WAITOK | Z_ZERO);
 
-	de->rd_name = kalloc_data(len + 1, Z_WAITOK | Z_NOFAIL);
+	if (de == NULL) {
+		return NULL;
+	}
+	de->rd_name = kalloc_data(len + 1, Z_WAITOK);
+	if (de->rd_name == NULL) {
+		kfree_type(struct ramfs_dirent, de);
+		return NULL;
+	}
 	memcpy(de->rd_name, name, len);
 	de->rd_name[len] = '\0';
 	de->rd_namelen = (uint32_t)len;
@@ -666,6 +708,8 @@ ramfs_dir_add(struct ramfs_node *dir, struct ramfs_dirent *de, struct ramfs_node
 	de->rd_cookie = 2 + dir->rn_cookies++;  /* (0 and 1 are . and ..) */
 	TAILQ_INSERT_TAIL(&dir->rn_entries, de, rd_link);
 	dir->rn_nentries++;
+	dir->rn_mount->rm_dirents++;
+	dir->rn_mount->rm_dirent_bytes += ramfs_dirent_size(de->rd_namelen);
 	ramfs_touch(dir, true);
 }
 
@@ -674,6 +718,8 @@ ramfs_dir_remove(struct ramfs_node *dir, struct ramfs_dirent *de)
 {
 	TAILQ_REMOVE(&dir->rn_entries, de, rd_link);
 	dir->rn_nentries--;
+	dir->rn_mount->rm_dirents--;
+	dir->rn_mount->rm_dirent_bytes -= ramfs_dirent_size(de->rd_namelen);
 	ramfs_touch(dir, true);
 	ramfs_dirent_free(de);
 }
@@ -1094,14 +1140,28 @@ ramfs_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	if (cnp->cn_namelen > RAMFS_MAX_NAME) {
 		return ENAMETOOLONG;
 	}
+	lck_mtx_lock(&rm->rm_lock);
+	if (rm->rm_nodes >= rm->rm_max_pages || !ramfs_can_add_dirent(rm, (size_t)cnp->cn_namelen)) {
+		lck_mtx_unlock(&rm->rm_lock);
+		return ENOSPC;
+	}
+	lck_mtx_unlock(&rm->rm_lock);
 	node = ramfs_node_alloc(rm, type, vap);
+	if (node == NULL) {
+		return ENOMEM;
+	}
 	/* (a class not asked for: the directory's, as APFS has it inherited) */
 	if (vap == NULL || !VATTR_IS_ACTIVE(vap, va_dataprotect_class) || vap->va_dataprotect_class == 0) {
 		node->rn_dpclass = dir->rn_dpclass != 0 ? dir->rn_dpclass : PROTECTION_CLASS_C;
 	}
 	if (type == VLNK) {
 		node->rn_size = strlen(target);
-		node->rn_target = kalloc_data(node->rn_size + 1, Z_WAITOK | Z_NOFAIL);
+		node->rn_target = kalloc_data(node->rn_size + 1, Z_WAITOK);
+		if (node->rn_target == NULL) {
+			lck_rw_destroy(&node->rn_io_lock, &ramfs_lck_grp);
+			kfree_type(struct ramfs_node, node);
+			return ENOMEM;
+		}
 		memcpy(node->rn_target, target, node->rn_size + 1);
 	}
 	return ramfs_insert(dvp, node, cnp, vpp);
@@ -1121,16 +1181,25 @@ ramfs_insert(vnode_t dvp, struct ramfs_node *node, struct componentname *cnp, vn
 	int error;
 
 	de = ramfs_dirent_alloc(cnp->cn_nameptr, (size_t)cnp->cn_namelen);
+	if (de == NULL) {
+		lck_mtx_lock(&rm->rm_lock);
+		rm->rm_nodes++;         /* (what ramfs_node_free takes off) */
+		ramfs_node_free(node);
+		lck_mtx_unlock(&rm->rm_lock);
+		return ENOMEM;
+	}
 
 	lck_mtx_lock(&rm->rm_lock);
-	rm->rm_nodes++;
 	if (dir->rn_nlink == 0) {
 		error = ENOENT;         /* the directory has been removed */
 	} else if (ramfs_dir_find(dir, cnp->cn_nameptr, (size_t)cnp->cn_namelen) != NULL) {
 		error = EEXIST;
+	} else if (rm->rm_nodes >= rm->rm_max_pages || !ramfs_can_add_dirent(rm, (size_t)cnp->cn_namelen)) {
+		error = ENOSPC;
 	} else {
 		error = 0;
 	}
+	rm->rm_nodes++;
 	if (error) {
 		ramfs_node_free(node);
 		lck_mtx_unlock(&rm->rm_lock);
@@ -1282,13 +1351,24 @@ ramfs_link(struct vnop_link_args *ap)
 	if (cnp->cn_namelen > RAMFS_MAX_NAME) {
 		return ENAMETOOLONG;
 	}
+	lck_mtx_lock(&rm->rm_lock);
+	if (!ramfs_can_add_dirent(rm, (size_t)cnp->cn_namelen)) {
+		lck_mtx_unlock(&rm->rm_lock);
+		return ENOSPC;
+	}
+	lck_mtx_unlock(&rm->rm_lock);
 	de = ramfs_dirent_alloc(cnp->cn_nameptr, (size_t)cnp->cn_namelen);
+	if (de == NULL) {
+		return ENOMEM;
+	}
 
 	lck_mtx_lock(&rm->rm_lock);
 	if (dir->rn_nlink == 0 || node->rn_nlink == 0) {
 		error = ENOENT;
 	} else if (ramfs_dir_find(dir, cnp->cn_nameptr, (size_t)cnp->cn_namelen) != NULL) {
 		error = EEXIST;
+	} else if (!ramfs_can_add_dirent(rm, (size_t)cnp->cn_namelen)) {
+		error = ENOSPC;
 	} else {
 		ramfs_dir_add(dir, de, node);
 		node->rn_nlink++;
@@ -1317,6 +1397,9 @@ ramfs_rename(struct vnop_rename_args *ap)
 		return ENAMETOOLONG;
 	}
 	spare = ramfs_dirent_alloc(tcnp->cn_nameptr, (size_t)tcnp->cn_namelen);
+	if (spare == NULL) {
+		return ENOMEM;
+	}
 
 	lck_mtx_lock(&rm->rm_lock);
 	fde = ramfs_dir_find(fdir, fcnp->cn_nameptr, (size_t)fcnp->cn_namelen);
@@ -1383,6 +1466,14 @@ ramfs_rename(struct vnop_rename_args *ap)
 		tde->rd_node = node;
 		ramfs_touch(tdir, true);
 	} else {
+		uint64_t old_sz = ramfs_dirent_size(fde->rd_namelen);
+		uint64_t new_sz = ramfs_dirent_size(spare->rd_namelen);
+		uint64_t max_bytes = ramfs_dirent_limit_bytes(rm);
+
+		if (new_sz > old_sz && (new_sz - old_sz > max_bytes || rm->rm_dirent_bytes > max_bytes - (new_sz - old_sz))) {
+			error = ENOSPC;
+			goto out;
+		}
 		ramfs_dir_add(tdir, spare, node);
 		spare = NULL;
 	}
@@ -1667,14 +1758,28 @@ ramfs_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vno
 	if (cnp->cn_namelen > RAMFS_MAX_NAME) {
 		return ENAMETOOLONG;
 	}
+	lck_mtx_lock(&rm->rm_lock);
+	if (rm->rm_nodes >= rm->rm_max_pages || !ramfs_can_add_dirent(rm, (size_t)cnp->cn_namelen)) {
+		lck_mtx_unlock(&rm->rm_lock);
+		return ENOSPC;
+	}
+	lck_mtx_unlock(&rm->rm_lock);
 	if (src->rn_type == VREG) {
 		ramfs_sync_mapping(svp, src);
 	}
 	node = ramfs_node_alloc(rm, src->rn_type, vap);
+	if (node == NULL) {
+		return ENOMEM;
+	}
 	if (src->rn_type == VLNK) {
 		/* a symlink's target never changes, and the vnode keeps the node */
 		node->rn_size = src->rn_size;
-		node->rn_target = kalloc_data(node->rn_size + 1, Z_WAITOK | Z_NOFAIL);
+		node->rn_target = kalloc_data(node->rn_size + 1, Z_WAITOK);
+		if (node->rn_target == NULL) {
+			lck_rw_destroy(&node->rn_io_lock, &ramfs_lck_grp);
+			kfree_type(struct ramfs_node, node);
+			return ENOMEM;
+		}
 		memcpy(node->rn_target, src->rn_target, node->rn_size + 1);
 	}
 
@@ -2362,6 +2467,10 @@ ramfs_ioctl(struct vnop_ioctl_args *ap)
 	uint32_t *value = (uint32_t *)(void *)ap->a_data;
 
 	switch (ap->a_command) {
+	/* Support F_FULLFSYNC / F_BARRIERFSYNC natively on /private/var and /tmp (ramfs uses nop_fsync)
+	 * so Go tools (ipatool, unfairplay) and SQLite/CoreData do not fail with ENOTTY. */
+	case F_FULLFSYNC:
+	case F_BARRIERFSYNC:
 	case RAMFS_APFSIOC_MARK_PURGEABLE:
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
@@ -2888,6 +2997,16 @@ const struct vnodeopv_desc ramfs_fifoop_opv_desc = {
 /* ------------------------------------------------------------------------ */
 /* Mount operations                                                         */
 
+/*
+ * Boot-arg ramfs_mb=N (default 1024): per-mount size limit in MiB, clamped to at most max_mem / 4 so
+ * pageable ramfs slabs (unkillable kernel_task memory) cannot exceed the VM compressor pool and trigger
+ * a vm-compressor-space-shortage jetsam panic (e.g. mobileassetd / STExtractionService downloads over
+ * Wi-Fi). 1024 MiB leaves ample /var/tmp headroom for installerd IPAs while staying well within a 3 GiB
+ * compressor pool (vm_compression_limit=196608).
+ */
+#define RAMFS_DEFAULT_MAX_MB    1024u
+static TUNABLE(uint32_t, ramfs_max_mb, "ramfs_mb", RAMFS_DEFAULT_MAX_MB);
+
 /* mount(2) with no arguments: an empty filesystem appears. */
 static int
 ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unused vfs_context_t ctx)
@@ -2909,15 +3028,41 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 		rm->rm_mount_time = rm->rm_last_mtime = (uint32_t)now.tv_sec;
 	}
 	/*
-	 * A runaway writer must not be able to take the whole machine: half of memory at most (pages are taken
-	 * only as files are written). A quarter was too little once /private/var was kept between boots
-	 * (var_store): its 580 MB left some 470 MB of 1 GB free, and Camera.app said "iPhone Storage Full"
-	 * and would not capture.
+	 * A runaway writer must not be able to exhaust the VM compressor pool with unkillable kernel_task
+	 * slabs: cap each mount to ramfs_mb (default 1024 MiB) and never more than a quarter of RAM.
+	 * Pass ramfs_mb=N (up to max_mem / 4) if a larger var_store mount is needed.
 	 */
-	rm->rm_max_pages = (max_mem / 2) / PAGE_SIZE;
+	{
+		uint64_t quarter_pages = (max_mem / 4) / PAGE_SIZE;
+		uint64_t cap_mb = ramfs_max_mb ? (uint64_t)ramfs_max_mb : (uint64_t)RAMFS_DEFAULT_MAX_MB;
+		uint64_t cap_pages = (cap_mb <= (UINT64_MAX / (1024ULL * 1024ULL)))
+		    ? ((cap_mb * (1024ULL * 1024ULL)) / PAGE_SIZE)
+		    : quarter_pages;
 
-	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+		if (cap_pages == 0) {
+			cap_pages = 1;
+		}
+		if (quarter_pages == 0) {
+			quarter_pages = 1;
+		}
+		rm->rm_max_pages = MIN(cap_pages, quarter_pages);
+	}
+	printf("ramfs: mounted with %llu MiB limit (%llu pages, ramfs_mb=%u)\n",
+	    (rm->rm_max_pages * (uint64_t)PAGE_SIZE) >> 20, rm->rm_max_pages, ramfs_max_mb);
+
+	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO);
+	if (rm->rm_hash == NULL) {
+		lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
+		kfree_type(struct ramfs_mount, rm);
+		return ENOMEM;
+	}
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
+	if (rm->rm_root == NULL) {
+		kfree_type(struct ramfs_node *, RAMFS_HASH_SIZE, rm->rm_hash);
+		lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
+		kfree_type(struct ramfs_mount, rm);
+		return ENOMEM;
+	}
 	rm->rm_root->rn_ino = RAMFS_ROOT_INO;
 	ramfs_hash_insert(rm, rm->rm_root);
 	rm->rm_root->rn_nlink = 2;
@@ -2936,7 +3081,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	sp->f_blocks = rm->rm_max_pages;
 	sp->f_bfree = sp->f_bavail = rm->rm_max_pages;
 	sp->f_bused = 0;
-	/* there is no table of nodes to run out of; report as many as there could be pages */
+	/* nodes are capped at rm_max_pages so empty files cannot exhaust kernel memory */
 	sp->f_files = rm->rm_max_pages;
 	sp->f_ffree = rm->rm_max_pages - 1;
 	strlcpy(sp->f_mntfromname, "ramfs", sizeof(sp->f_mntfromname));
@@ -2953,6 +3098,8 @@ ramfs_free_tree(struct ramfs_node *dir)
 		struct ramfs_node *node = de->rd_node;
 
 		TAILQ_REMOVE(&dir->rn_entries, de, rd_link);
+		dir->rn_mount->rm_dirents--;
+		dir->rn_mount->rm_dirent_bytes -= ramfs_dirent_size(de->rd_namelen);
 		ramfs_dirent_free(de);
 		if (node->rn_type == VDIR) {
 			ramfs_free_tree(node);

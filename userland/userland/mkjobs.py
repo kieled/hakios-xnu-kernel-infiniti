@@ -233,7 +233,9 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
 # (A test for 26 alone gave 27, unpacked into its own directory, 16.5's list for two weeks: no dmd, so every App Intents
 # restriction check of linkd failed -- "Couldn't communicate with a helper application" --, no homed and no
 # caraccessoryd, whose App Intents linkd could not register, no ReportCrash, and the rest of those 16 jobs.)
-DARWIN_VERSION = re.match(r'(?:darwin|ios)(\d+)', os.path.basename(os.environ.get('DARWIN_FW', os.environ.get('IOS', '')).rstrip('/')))
+DARWIN_VERSION = re.match(r'(?:darwin|ipados|ios)(\d+)',
+                          os.path.basename((os.environ.get('DARWIN_FW') or os.environ.get('IOS') or '').rstrip('/')),
+                          re.IGNORECASE)
 if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
@@ -247,6 +249,8 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
             'PerfPowerServices',
+            # (accessoryupdaterd: no external Apple accessories on this device; mirrors hxfuxyy/iPadOS-nabu)
+            'accessoryupdaterd',
             # (Darwin 27.2 RAM-boot crash/respawn loops: safetyalertsd 15x SIGABRT on pruned UserNotifications bundle;
             # spaceattributiond 28x 10s respawn loop on RAM /var; icloudmailagent SIGTRAP on pruned CoreML weight.bin;
             # finhealthd FinHealthXPCServices SIGABRT loop. financed is kept because passd synchronously depends on

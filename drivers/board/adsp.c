@@ -2615,7 +2615,7 @@ static struct hakios_qrtr_port qrtr_ports[8];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
-} qrtr_servers[64];
+} qrtr_servers[256];
 static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT;
@@ -3694,20 +3694,20 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
 			}
-			b.percent_hundredths = (int32_t)capacity;
-			b.voltage_uv = (int32_t)volt;
+			b.percent_hundredths = capacity > 10000u ? 10000 : (int32_t)capacity;
+			b.voltage_uv = volt > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)volt;
 			b.current_ua = (int32_t)curr;
 			b.temperature_hundredths = (int32_t)temp;
 			b.present = present != 0;
 			b.external = usb != 0;
-			b.status = (int32_t)status;
-			b.charge_uah = (int32_t)charge;
-			b.full_uah = (int32_t)full;
-			b.design_uah = (int32_t)design;
-			b.cycles = (int32_t)cycles;
-			b.usb_type = (int32_t)usb_type;
-			b.usb_voltage_uv = (int32_t)usb_volt;
-			b.usb_current_ua = (int32_t)usb_curr;
+			b.status = status > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)status;
+			b.charge_uah = charge > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)charge;
+			b.full_uah = full > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)full;
+			b.design_uah = design > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)design;
+			b.cycles = cycles > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)cycles;
+			b.usb_type = usb_type > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)usb_type;
+			b.usb_voltage_uv = usb_volt > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)usb_volt;
+			b.usb_current_ua = usb_curr > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)usb_curr;
 			hakios_battery_report(&b);
 		}
 		if (round < 3 || round % 6 == 0 || !good) {

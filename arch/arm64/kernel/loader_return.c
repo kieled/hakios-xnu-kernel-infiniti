@@ -87,6 +87,7 @@ extern void hakios_var_save_on_return(void);   /* bsd/dev/board/ufs.c: the data 
 extern void console_suspend(void);             /* osfmk/console/serial_console.c */
 static void hv_wdt_feed(void);
 static bool hv_wdt_hard_deadline_exceeded(void);
+static void loader_hard_reset_arm(void);
 void loader_checkpoint(uint64_t n);
 
 /*
@@ -813,6 +814,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hk_stack_snapshot();
 	}
 	if (!as_panic) {
+		loader_hard_reset_arm();
 		loader_log_step("--- loader_return_timer: var_save ---\n");
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		loader_log_step("--- loader_return_timer: adreno_stop ---\n");
@@ -894,6 +896,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 			loader_log_putc(*c);
 		}
 		loader_log_flush_cache();
+		loader_hard_reset_arm();
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_pcie_stop();
@@ -937,6 +940,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 #define HV_WDT_MAX_MS           120000u
 #define HV_WDT_HW_MAX_MS        65000u          /* hypervisor takes 16 bits of milliseconds (see watchdog.c) */
 #define LOADER_HARD_DEADLINE_GRACE_SECONDS 30u
+#define LOADER_HARD_RESET_BACKSTOP_SECONDS 30u
 
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
@@ -944,6 +948,37 @@ static uint32_t hv_wdt_pet_seconds = HV_WDT_PET_SECONDS;
 static uint64_t hv_wdt_hard_deadline;           /* 0 when loader_return_after == 0 (interactive boot) */
 static uint32_t loader_hard_reset;              /* opt-in boot-arg loader_hard_reset=1 (default 0; off for interactive boots) */
 static bool     hv_wdt_hard_deadline_hit;
+static thread_call_t loader_hard_reset_call;
+static uint32_t loader_hard_reset_armed;
+
+/*
+ * Backstop for orderly returns (ported from akita commit d296552f): when opted in, arm a
+ * one-shot high-priority 30 s timer as soon as orderly teardown begins so a hung var_save,
+ * driver stop, or SMP quiesce forces a reset instead of leaving the phone stuck indefinitely.
+ */
+static void
+loader_hard_reset_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	loader_log_step("--- loader_hard_reset: orderly return hung for 30s; forcing reset ---\n");
+#if defined(GENERIC_PSCI_SMP)
+	psci_system_reset();
+#endif
+}
+
+static void
+loader_hard_reset_arm(void)
+{
+	uint64_t deadline;
+
+	if (loader_hard_reset == 0 || loader_hard_reset_call == NULL) {
+		return;
+	}
+	if (!os_atomic_cmpxchg(&loader_hard_reset_armed, 0, 1, acq_rel)) {
+		return;
+	}
+	clock_interval_to_deadline(LOADER_HARD_RESET_BACKSTOP_SECONDS, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(loader_hard_reset_call, deadline);
+}
 
 #define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
 
@@ -1156,6 +1191,10 @@ hv_wdt_pet_init(void)
 
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
 	PE_parse_boot_argn("loader_hard_reset", &loader_hard_reset, sizeof(loader_hard_reset));
+	if (loader_hard_reset != 0) {
+		loader_hard_reset_call = thread_call_allocate_with_options(loader_hard_reset_fire, NULL,
+		    THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
+	}
 	if (PE_parse_boot_argn("loader_return_after", &return_after, sizeof(return_after)) && return_after > 0) {
 		uint64_t grace_ns = ((uint64_t)return_after + LOADER_HARD_DEADLINE_GRACE_SECONDS) * NSEC_PER_SEC;
 

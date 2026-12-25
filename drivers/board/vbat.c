@@ -63,6 +63,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 static struct hakios_spmi arb;
 static uint32_t load_mv = 105;                  /* boot-arg vbat_load_mv: load sag added back while discharging */
 static uint32_t iin_charging = VBAT_IIN_CHARGING; /* boot-arg vbat_iin_charging: 0 = cable-in is charging */
+static enum vbat_curve vbat_curve_kind = VBAT_CURVE_LIION_4400; /* boot-arg vbat_curve: 0 = 4.40 V Li-ion, 1 = 4.52 V Si/C */
 static uint32_t vbat_cells = 0;                 /* boot-arg vbat_cells: 0 = auto 1S/2S, 1 = force 1S, 2 = force 2S */
 static uint32_t vbat_prescale = VBAT_ADC_PRESCALE_DIV3; /* boot-arg vbat_prescale: 3 (1/3) or 6 (1/6) */
 static uint16_t adc_channel;
@@ -249,7 +250,7 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 	 * internal-resistance step is absorbed cleanly.
 	 */
 	v->smoothed = v->smoothed < 0 || changed ? cell_uv : (v->smoothed * 7 + cell_uv) / 8;
-	estimate = vbat_estimate_tenths(v->smoothed / 1000, (int)load_mv, cable, charging || now);
+	estimate = vbat_estimate_tenths_curve(v->smoothed / 1000, (int)load_mv, cable, charging || now, vbat_curve_kind);
 	v->shown = vbat_shown_tenths(v->shown, estimate, charging);
 	memset(&s, 0, sizeof(s));
 	s.size = sizeof(s);
@@ -330,27 +331,35 @@ vbat_find_usbin(void)
 void
 hakios_vbat_init(void)
 {
-	uint32_t wanted = 0, asked_cells = 0, asked_prescale = 0;
+	uint32_t wanted = 0, asked_cells = 0, asked_prescale = 0, asked_curve = 0;
 	thread_t thread;
 	bool found = false;
 
 	if (!PE_parse_boot_argn("vbat", &wanted, sizeof(wanted)) || wanted == 0) {
 		return;
 	}
+	if (hakios_board() == NULL || hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0) {
+		say("vbat: disabled: the SoC file's spmi { } does not say where the arbiter is\n");
+		return;
+	}
+	/* Board-specific calibration defaults for OnePlus 15 (infiniti, 7300 mAh 2S Si/C, PMIH010x iin). */
+	if (hakios_board()->name != NULL && strcmp(hakios_board()->name, "infiniti") == 0) {
+		vbat_curve_kind = VBAT_CURVE_SIC_4520;
+		iin_charging = VBAT_IIN_CHARGING_INFINITI;
+	}
 	(void)PE_parse_boot_argn("vbat_load_mv", &load_mv, sizeof(load_mv));
 	load_mv = load_mv > 400 ? 400 : load_mv;
 	(void)PE_parse_boot_argn("vbat_iin_charging", &iin_charging, sizeof(iin_charging));
 	iin_charging = iin_charging > 0x7fff ? 0x7fff : iin_charging;
+	if (PE_parse_boot_argn("vbat_curve", &asked_curve, sizeof(asked_curve)) && asked_curve <= VBAT_CURVE_SIC_4520) {
+		vbat_curve_kind = (enum vbat_curve)asked_curve;
+	}
 	if (PE_parse_boot_argn("vbat_cells", &asked_cells, sizeof(asked_cells)) && asked_cells <= 2) {
 		vbat_cells = asked_cells;
 	}
 	if (PE_parse_boot_argn("vbat_prescale", &asked_prescale, sizeof(asked_prescale)) &&
 	    (asked_prescale == VBAT_ADC_PRESCALE_DIV3 || asked_prescale == VBAT_ADC_PRESCALE_DIV6)) {
 		vbat_prescale = asked_prescale;
-	}
-	if (hakios_board() == NULL || hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0) {
-		say("vbat: disabled: the SoC file's spmi { } does not say where the arbiter is\n");
-		return;
 	}
 	if (!hakios_spmi_map(&arb) || arb.version >> 28 != 8) {
 		/* ADC addresses and request layout are SM8850 PMK8850 on SPMI arbiter v8 */

@@ -53,6 +53,10 @@
 #define PEACH_STA_LISTEN_INTERVAL       10u
 #define PEACH_STA_DEFAULT_DWELL_MS      110u
 #define PEACH_STA_SN4_IDLE_US           500000ULL       /* >= 500 ms zero TX/RX -> drop SN4 to 50 MB/s idle floor */
+#define PEACH_STA_POST_JOIN_GRACE_US    5000000ULL      /* 5 s post-join grace to keep DHCP/ARP on home channel */
+#define PEACH_STA_GRACE_CACHE_MAX_US    30000000ULL     /* Require cached BSSes <= 30 s old for post-join grace */
+#define PEACH_STA_ASSOC_ACTIVE_DWELL_MS 40u             /* Cap active off-channel dwell while associated */
+#define PEACH_STA_ASSOC_PASSIVE_DWELL_MS 110u           /* Cap passive off-channel dwell while associated */
 
 /* 802.11 HT / VHT capability bits */
 #define PEACH_HT_CAP_LDPC               (1u << 0)
@@ -310,6 +314,7 @@ struct peach_sta_ctx {
 	uint8_t                  cur_tx_kind;
 	uint16_t                 cur_tx_mhz;
 	uint64_t                 last_alive_us;
+	uint64_t                 joined_us;
 	uint32_t                 rekey_count;
 	uint32_t                 addba_count;
 
@@ -1880,6 +1885,57 @@ peach_find_wmi_chan(const struct peach_sta_ctx *st, uint32_t freq)
 
 /* ---- Scan Operation ------------------------------------------------------------------------------- */
 
+static uint32_t peach_sta_drain_tx_queue(struct peach_sta_ctx *st);
+
+static uint32_t
+peach_sta_scan_service_tick(struct peach_sta_ctx *st)
+{
+	uint32_t work = 0u;
+
+	if (st->joined)
+		work += peach_sta_drain_tx_queue(st);
+	work += peach_sta_pump(st);
+	if (st->joined && st->wpa_active) {
+		while (st->eapol_q_out != st->eapol_q_in) {
+			(void)peach_sta_process_one_eapol(st, true, NULL);
+			work++;
+		}
+	}
+	return work;
+}
+
+static bool
+peach_sta_scan_grace_ok(struct peach_sta_ctx *st, const uint16_t *freqs, uint32_t freq_count,
+    uint64_t now)
+{
+	bool fresh_match = false;
+	uint32_t i, j;
+
+	if (!st->joined || st->scan_only || st->joined_us == 0ULL || now < st->joined_us ||
+	    (now - st->joined_us) >= PEACH_STA_POST_JOIN_GRACE_US)
+		return false;
+
+	lck_mtx_lock(&peach_sta_lock);
+	for (i = 0u; i < st->scan_count && !fresh_match; i++) {
+		const struct peach_scan_entry *e = &st->scan_cache[i];
+
+		if (now < e->seen_us || (now - e->seen_us) > PEACH_STA_GRACE_CACHE_MAX_US)
+			continue;
+		if (freq_count == 0u) {
+			fresh_match = true;
+			break;
+		}
+		for (j = 0u; j < freq_count; j++) {
+			if (e->bss.frequency == freqs[j]) {
+				fresh_match = true;
+				break;
+			}
+		}
+	}
+	lck_mtx_unlock(&peach_sta_lock);
+	return fresh_match;
+}
+
 static int
 peach_sta_do_scan(struct peach_sta_ctx *st, const struct hakios_sta_scan *what)
 {
@@ -1919,6 +1975,38 @@ peach_sta_do_scan(struct peach_sta_ctx *st, const struct hakios_sta_scan *what)
 	if (freq_count == 0u)
 		return EINVAL;
 
+	start_us = peach_sta_now_us(st);
+
+	/*
+	 * Post-join scan grace: immediately after association, wifid triggers split
+	 * background scans (2.4 GHz + 5 GHz). Serving fresh cached BSS results for
+	 * non-directed scans during the first 5 s keeps the radio on the home channel
+	 * while DHCP/ARP/IPv6 complete, without breaking sta.c/apple80211 SCAN_DONE.
+	 */
+	if (ssid_len == 0u && peach_sta_scan_grace_ok(st, freqs, freq_count, start_us)) {
+		uint64_t now;
+		uint32_t elapsed_ms, joined_ms;
+
+		(void)peach_sta_scan_service_tick(st);
+		if (!peach_sta_stopping(st))
+			peach_sta_sleep_ms(st, 5u);
+		(void)peach_sta_scan_service_tick(st);
+
+		now = peach_sta_now_us(st);
+		elapsed_ms = (now >= start_us) ? (uint32_t)((now - start_us) / 1000ULL) : 0u;
+		joined_ms = (now >= st->joined_us) ? (uint32_t)((now - st->joined_us) / 1000ULL) : 0u;
+		hakios_pcie_say("peach: scan grace rc=0 ms=%u joined_ms=%u ch=%u heard=%u\n",
+		    elapsed_ms, joined_ms, freq_count, st->scan_count);
+		return 0;
+	}
+
+	if (st->joined) {
+		if (!passive && dwell_ms > PEACH_STA_ASSOC_ACTIVE_DWELL_MS)
+			dwell_ms = PEACH_STA_ASSOC_ACTIVE_DWELL_MS;
+		else if (passive && dwell_ms > PEACH_STA_ASSOC_PASSIVE_DWELL_MS)
+			dwell_ms = PEACH_STA_ASSOC_PASSIVE_DWELL_MS;
+	}
+
 	prev_phase = st->joined ? HAKIOS_STA_JOINED : HAKIOS_STA_IDLE;
 	if (!st->joined && !st->scan_only)
 		peach_sta_update_state_snap(st, HAKIOS_STA_SCANNING, 0);
@@ -1932,7 +2020,6 @@ peach_sta_do_scan(struct peach_sta_ctx *st, const struct hakios_sta_scan *what)
 	st->scan_ev_mask = 0u;
 	st->scan_last_reason = 0u;
 	st->scan_ev_mismatch = 0u;
-	start_us = peach_sta_now_us(st);
 
 	if (!peach_wmi_start_scan(&st->wmi, 0u, scan_id, freqs, freq_count,
 	    ssid, ssid_len, passive, dwell_ms, st->joined)) {
@@ -1940,12 +2027,18 @@ peach_sta_do_scan(struct peach_sta_ctx *st, const struct hakios_sta_scan *what)
 		goto done;
 	}
 
-	/* Adaptive bounded scan wait [4s, 15s]; preempt immediately if join/leave/power is queued */
+	/*
+	 * Adaptive bounded scan wait ([4s, 15s] idle, [5s, 15s] associated with home-channel
+	 * rest windows); preempt immediately if join/leave/power is queued, and keep draining
+	 * en0 TX/RX while waiting so associated traffic is never starved.
+	 */
 	{
-		uint64_t budget_ms = (uint64_t)freq_count * (passive ? 140ULL : 80ULL) + 3000ULL;
+		uint64_t per_ch_ms = st->joined ? (passive ? 260ULL : 200ULL) : (passive ? 140ULL : 80ULL);
+		uint64_t min_ms = st->joined ? 5000ULL : 4000ULL;
+		uint64_t budget_ms = (uint64_t)freq_count * per_ch_ms + 3000ULL;
 
-		if (budget_ms < 4000ULL)
-			budget_ms = 4000ULL;
+		if (budget_ms < min_ms)
+			budget_ms = min_ms;
 		else if (budget_ms > 15000ULL)
 			budget_ms = 15000ULL;
 		deadline = start_us + budget_ms * 1000ULL;
@@ -1959,14 +2052,14 @@ peach_sta_do_scan(struct peach_sta_ctx *st, const struct hakios_sta_scan *what)
 				(void)peach_wmi_stop_scan(&st->wmi, 0u, scan_id);
 				while (!st->ev_scan_done && !peach_sta_stopping(st) &&
 				    peach_sta_now_us(st) < stop_dl) {
-					if (peach_sta_pump(st) == 0u)
+					if (peach_sta_scan_service_tick(st) == 0u)
 						peach_sta_sleep_ms(st, 1u);
 				}
 			}
 			rc = ECANCELED;
 			goto done;
 		}
-		if (peach_sta_pump(st) == 0u) {
+		if (peach_sta_scan_service_tick(st) == 0u) {
 			if (peach_sta_stopping(st) ||
 			    (st->sta_attached && hakios_sta_scan_should_abort())) {
 				if (!peach_sta_quiesced() && !st->mhi_dead) {
@@ -1975,7 +2068,7 @@ peach_sta_do_scan(struct peach_sta_ctx *st, const struct hakios_sta_scan *what)
 					(void)peach_wmi_stop_scan(&st->wmi, 0u, scan_id);
 					while (!st->ev_scan_done && !peach_sta_stopping(st) &&
 					    peach_sta_now_us(st) < stop_dl) {
-						if (peach_sta_pump(st) == 0u)
+						if (peach_sta_scan_service_tick(st) == 0u)
 							peach_sta_sleep_ms(st, 1u);
 					}
 				}
@@ -2026,6 +2119,7 @@ peach_sta_teardown_assoc(struct peach_sta_ctx *st, bool send_deauth)
 		hakios_net_link_state(false);
 
 	st->joined = false;
+	st->joined_us = 0ULL;
 	st->wpa_active = false;
 	peach_wpa_wipe(&st->wpa, sizeof(st->wpa));
 	peach_dp_clear_peer(&st->dp);
@@ -2626,6 +2720,7 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 	}
 	st->joined = true;
 	st->last_alive_us = peach_sta_now_us(st);
+	st->joined_us = st->last_alive_us;
 
 	lck_mtx_lock(&peach_sta_lock);
 	st->tx_open = true;

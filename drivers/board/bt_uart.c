@@ -20,6 +20,7 @@
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 
 #include "kernel.h"
 #include "board.h"
@@ -41,6 +42,11 @@ static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_wri
 static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, io_macro_saved, clk_sel_saved;
 static bool dfs, irq_attached, kicked;
 static volatile bool bringing_up;               /* true while BT_EN pulse + firmware download is active (Wi-Fi coex hook) */
+static volatile bool wifi_may_start;            /* boot-arg bt_wifi_early=1: release Wi-Fi once BT_EN + Peri + GETVER pass */
+static uint32_t bt_baud_now;                    /* kern.hakios.bt_baud: 0 until handed to Darwin, else active UART baud */
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_baud_now, 0,
+    "the Bluetooth controller's line: 0 not up yet, else its speed in baud");
 static LCK_GRP_DECLARE(bt_uart_lck_grp, "board-bt-uart");
 static LCK_MTX_DECLARE(bt_uart_tx_lock, &bt_uart_lck_grp);
 
@@ -52,7 +58,8 @@ bool hakios_bt_uart_busy(void);
 bool
 hakios_bt_uart_busy(void)
 {
-	return __atomic_load_n(&bringing_up, __ATOMIC_ACQUIRE);
+	return __atomic_load_n(&bringing_up, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&wifi_may_start, __ATOMIC_ACQUIRE);
 }
 static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_io_macro, saved_clk_sel;
 static uint32_t tx_depth_words = 16, s_irq_seen;
@@ -1481,7 +1488,7 @@ wait_hci_cc(uint16_t opcode, uint8_t event[258], unsigned *len_out, unsigned tim
  *   disable QCA logging -> HCI_Reset -> Read Local Version & BD_ADDR.
  */
 static bool
-peri_firmware(uint32_t target_baud)
+peri_firmware(uint32_t target_baud, bool wifi_early)
 {
 	static const uint8_t bt_getver[] = { 1, 0x00, 0xfc, 1, BT_QCA_VERSION_REQUEST };
 	static const uint8_t log_off[] = { 1, (uint8_t)BT_QCA_LOGGING_OPCODE, (uint8_t)(BT_QCA_LOGGING_OPCODE >> 8), 2, 0x14, 0x00 };
@@ -1586,6 +1593,15 @@ peri_firmware(uint32_t target_baud)
 	if (!transmit(bt_getver, sizeof(bt_getver)) || !wait_event(true, 1000)) {
 		return false;
 	}
+	/*
+	 * bt_wifi_early=1 (melvincarroz/ios-hyper f227861d): BT_EN has pulsed, Peri is patched/active,
+	 * and the BT controller answers EDL_PATCH_GETVER. The rampatch/NVM download that follows is
+	 * Bluetooth's alone, so release Wi-Fi bring-up without waiting for it.
+	 */
+	if (wifi_early) {
+		__atomic_store_n(&wifi_may_start, true, __ATOMIC_RELEASE);
+		hakios_say("bt-uart: bt_wifi_early=1: the Wi-Fi half may start\n");
+	}
 	if (!download(W->rampatch)) {
 		return false;
 	}
@@ -1633,6 +1649,7 @@ firmware(void)
 static void
 bt_cleanup(void)
 {
+	__atomic_store_n(&bt_baud_now, 0u, __ATOMIC_RELEASE);
 	if (irq_attached) {
 		gic_v3_spi_mask(uart_intid);
 		gic_v3_spi_detach(uart_intid);
@@ -1842,15 +1859,19 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 {
 	const struct hakios_board *b = hakios_board();
 	int mode = 0, fw = 1;
-	uint32_t target_baud = W->peri_rom ? 3200000u : 115200u;
+	uint32_t target_baud = W->peri_rom ? 3200000u : 115200u, wifi_early = 0;
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
 	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
 
+	__atomic_store_n(&wifi_may_start, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&bt_baud_now, 0u, __ATOMIC_RELEASE);
 	PE_parse_boot_argn("bt", &mode, sizeof(mode));
 	/* bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names */
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
-	/* bt_baud=N: UART speed after Peri GETVER on peri-rom boards (default 3200000; 115200 stays at ROM speed) */
+	/* bt_baud=N: UART speed after Peri GETVER on peri-rom boards (default 3200000; 8000000 supported; 115200 stays at ROM speed) */
 	PE_parse_boot_argn("bt_baud", &target_baud, sizeof(target_baud));
+	/* bt_wifi_early=1: release Wi-Fi bring-up once BT_EN + Peri patch + BT EDL_PATCH_GETVER succeed (default 0) */
+	PE_parse_boot_argn("bt_wifi_early", &wifi_early, sizeof(wifi_early));
 	se = ml_io_map(W->serial_engine, 0x4000);
 	wrapper = ml_io_map(W->wrapper, 0x1000);
 	gcc = ml_io_map(b->clocks.gcc, 0x100000);
@@ -1956,6 +1977,10 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		if (!transmit(getver, sizeof(getver)) || !wait_event(true, 500)) {
 			goto failed;
 		}
+		if (wifi_early != 0) {
+			__atomic_store_n(&wifi_may_start, true, __ATOMIC_RELEASE);
+			hakios_say("bt-uart: bt_wifi_early=1: the Wi-Fi half may start\n");
+		}
 	}
 	if (mode == 2 && W->peri_rom) {
 		if (!fw || W->peri_rampatch == NULL || W->rampatch == NULL) {
@@ -1963,7 +1988,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			    !fw ? " (bt_fw=0 unsupported)" : " (missing peri-rampatch or rampatch)");
 			goto failed;
 		}
-		if (!peri_firmware(target_baud)) {
+		if (!peri_firmware(target_baud, wifi_early != 0)) {
 			hakios_say("bt-uart: the firmware was not taken\n");
 			goto failed;
 		}
@@ -1999,8 +2024,10 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				hakios_say("bt-uart: GIC SPI %u attach failed; falling back to polling\n", W->interrupt);
 			}
 		}
+		__atomic_store_n(&bt_baud_now, active_baud, __ATOMIC_RELEASE);
 		error = board_bt_start(ctrl);
 		if (error != 0) {
+			__atomic_store_n(&bt_baud_now, 0u, __ATOMIC_RELEASE);
 			hakios_say("bt-uart: not handed to Darwin (%d)\n", error);
 			goto failed;
 		}

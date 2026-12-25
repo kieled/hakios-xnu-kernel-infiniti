@@ -103,8 +103,10 @@ static bool gen8_fail_clear_pseudo_ring_run;
 static bool gen8_thread_start_hook_active;
 static bool gen8_preempt_on_at_thread_start;
 static void (*gen8_hfi_doorbell_hook)(void);
-static unsigned gen8_fence_drop_reads;  /* how many times G8_GMU_AHB_FENCE_STATUS reads bit 0 set before clearing */
+static unsigned gen8_fence_drop_reads;  /* how many times G8_GMU_AHB_FENCE_STATUS reads dropped bits before clearing */
+static uint32_t gen8_fence_drop_mask;   /* dropped bitmask returned while gen8_fence_drop_reads > 0 (0 defaults to 1) */
 static unsigned gen8_fence_ctrl_busy_reads; /* how many times G8_GMU_AO_AHB_FENCE_CTRL reads non-zero before opening */
+static unsigned gen8_pwr_state_trans_reads; /* optional RPMH_POWER_STATE transition countdown to ACTIVE(0) after wake */
 static uint8_t test_zap_buf[G8_ZAP_SIZE];
 static bool test_zap_mapped;
 static unsigned test_zap_mapped_at_scm;
@@ -122,9 +124,19 @@ hakios_test_rd(vm_offset_t address)
 	if (gen8_model_active && address == G8_GMU + (0x23b13u * 4u - (G8_GMU - G8_GPU))) {
 		if (gen8_fence_drop_reads > 0) {
 			gen8_fence_drop_reads--;
-			return 1u;
+			return gen8_fence_drop_mask != 0u ? gen8_fence_drop_mask : 1u;
 		}
 		return 0u;
+	}
+	if (gen8_model_active && address == G8_GMU + (0x1f7e9u * 4u - (G8_GMU - G8_GPU)) &&
+	    gen8_pwr_state_trans_reads > 0) {
+		gen8_pwr_state_trans_reads--;
+		if (gen8_pwr_state_trans_reads == 0) {
+			*reg(address) = 0u;
+		} else {
+			*reg(address) = 2u;
+		}
+		return *reg(address);
 	}
 	if (gen8_model_active && address == G8_GMU + (0x23b10u * 4u - (G8_GMU - G8_GPU))) {
 		if (gen8_fence_ctrl_busy_reads > 0) {
@@ -1317,8 +1329,9 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 		CHECK(p != 3u && p != 4u && p != 5u, "disabled pipe %u skipped", p);
 	}
 
-	/* Fenced WPTR write: clears sticky AHB_FENCE_STATUS_CLR and retries while bit 0 is set, succeeds once clear */
+	/* Fenced WPTR write: retries while bit 0 is set without host write to AHB_FENCE_STATUS_CLR (msm_kgsl.ko:gen8_fenced_write) */
 	gen8_fence_drop_reads = 3;
+	gen8_fence_drop_mask = 0;
 	write_count = 0;
 	CHECK(g8_fenced_write(G8_CP_RB_WPTR, 10u, 1u), "g8_fenced_write succeeds after 3 retries");
 	{
@@ -1329,12 +1342,12 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 		for (unsigned i = 0; i < write_count; i++) {
 			if (writes[i].address == wptr_addr && writes[i].value == 10u) {
 				wptr_writes++;
-			} else if (writes[i].address == clr_addr && writes[i].value == 1u) {
+			} else if (writes[i].address == clr_addr) {
 				clr_writes++;
 			}
 		}
-		CHECK(wptr_writes == 4u && clr_writes == 3u && *reg(wptr_addr) == 10u,
-		    "retried 4 WPTR writes (%u) with 3 sticky-clear writes (%u)", wptr_writes, clr_writes);
+		CHECK(wptr_writes == 4u && clr_writes == 0u && *reg(wptr_addr) == 10u,
+		    "retried 4 WPTR writes (%u) with 0 host AHB_FENCE_STATUS_CLR writes (%u)", wptr_writes, clr_writes);
 	}
 
 	/* Gen8 single-ring hakios_gpu_submit emits the full BR/BV concurrent-binning wrapper */
@@ -2313,16 +2326,14 @@ gen8_ifpc_fenced_write_and_gx_on(void)
 	phone_gen8();
 	fake_delay_divisor = 1000;
 
-	/* 1. g8_fenced_write clears sticky AHB_FENCE_STATUS_CLR and polls AO_AHB_FENCE_CTRL == 0 before retrying */
+	/* 1. g8_fenced_write retries while AHB_FENCE_STATUS bit is set, without host write to AHB_FENCE_STATUS_CLR */
 	gen8_fence_drop_reads = 2u;
-	gen8_fence_ctrl_busy_reads = 3u;
+	gen8_fence_drop_mask = 0u;
 	write_count = 0;
 	CHECK(g8_fenced_write(G8_CP_RB_WPTR, 42u, G8_AHB_FENCE_WRITEDROPPED0),
-	    "g8_fenced_write recovers after sticky clear and AHB fence open");
-	CHECK(gen8_fence_ctrl_busy_reads == 0u, "polled AO_AHB_FENCE_CTRL until open (remaining=%u)",
-	    gen8_fence_ctrl_busy_reads);
-	CHECK(written(clr_addr, G8_AHB_FENCE_WRITEDROPPED0, 0) >= 0,
-	    "wrote G8_GMU_AHB_FENCE_STATUS_CLR before retry");
+	    "g8_fenced_write recovers once GMU clears AHB_FENCE_STATUS");
+	CHECK(written(clr_addr, G8_AHB_FENCE_WRITEDROPPED0, 0) < 0,
+	    "g8_fenced_write must NOT write G8_GMU_AHB_FENCE_STATUS_CLR from host (matches msm_kgsl.ko:0x4ff94)");
 	CHECK(*reg(G8_GPU + GPU_WORD(G8_CP_RB_WPTR)) == 42u, "retried WPTR write landed");
 
 	/* 2. gx_on() under gpu_ifpc=1 checks GMU health instead of failing on PWR_CLK_STATUS & 3 */
@@ -2343,8 +2354,12 @@ gen8_ifpc_fenced_write_and_gx_on(void)
 
 	gpu_gx_lost = false;
 	*reg(gmu_intr_addr) = 0u;
-	*reg(pwr_state_addr) = 2u;              /* unexpected RPMH power state */
-	CHECK(!gx_on("ifpc bad pwr_state") && gpu_gx_lost, "gx_on fails closed on bad RPMH_POWER_STATE");
+	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_SLUMBER; /* 0xf: SLUMBER is unhealthy while GPU is kept */
+	CHECK(!gx_on("ifpc slumber pwr_state") && gpu_gx_lost, "gx_on fails closed on SLUMBER RPMH_POWER_STATE");
+
+	gpu_gx_lost = false;
+	*reg(pwr_state_addr) = 0xdeadbeefu;     /* corrupt register read */
+	CHECK(!gx_on("ifpc corrupt pwr_state") && gpu_gx_lost, "gx_on fails closed on corrupt RPMH_POWER_STATE");
 
 	gpu_gx_lost = false;
 	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_IFPC;
@@ -2410,6 +2425,424 @@ gen8_ifpc_fenced_write_and_gx_on(void)
 	hfi = NULL;
 }
 
+/* 20. Gen8 IFPC XOCLK register offsets (0x1fca0..0x1fcab), 0x1fc41/0x1f7e9 aliases, and POWER_OFF_CYCLES (0x03) setup */
+static void
+gen8_ifpc_xoclk_regs_and_counter_setup(void)
+{
+	const vm_offset_t sel0_addr = G8_GMU + (G8_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0 * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t sel1_addr = G8_GMU + (G8_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_1 * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t en_addr = G8_GMU + (G8_GMU_CX_GMU_POWER_COUNTER_ENABLE * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t xoclk4_l_addr = G8_GMU + (G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t xoclk4_h_addr = G8_GMU + (G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t legacy4_l_addr = G8_GMU + (0x1f84cu * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t legacy4_h_addr = G8_GMU + (0x1f84du * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t rpmh_pwr_addr = G8_GMU + (G8_GPU_GMU_CX_GMU_RPMH_POWER_STATE * 4u - (G8_GMU - G8_GPU));
+
+	/* 1. Exact Gen8 GMU register offsets verified against ColorOS msm_kgsl.ko & Mesa a6xx_gmu.xml / a8xx_perfcntrs.xml */
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_ENABLE == 0x1fc10u, "POWER_COUNTER_ENABLE == 0x1fc10");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0 == 0x1fc40u, "SELECT_XOCLK_0 == 0x1fc40");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_1 == 0x1fc41u, "SELECT_XOCLK_1 == 0x1fc41");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_L == 0x1fca0u && G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_H == 0x1fca1u,
+	    "XOCLK_0_L/H == 0x1fca0/0x1fca1");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_L == 0x1fca2u && G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_H == 0x1fca3u,
+	    "XOCLK_1_L/H == 0x1fca2/0x1fca3");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_L == 0x1fca4u && G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_H == 0x1fca5u,
+	    "XOCLK_2_L/H == 0x1fca4/0x1fca5");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_L == 0x1fca6u && G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_H == 0x1fca7u,
+	    "XOCLK_3_L/H == 0x1fca6/0x1fca7");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L == 0x1fca8u && G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H == 0x1fca9u,
+	    "XOCLK_4_L/H == 0x1fca8/0x1fca9");
+	CHECK(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_5_L == 0x1fcaau && G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_5_H == 0x1fcabu,
+	    "XOCLK_5_L/H == 0x1fcaa/0x1fcab");
+	CHECK(G8_GPU_GMU_CX_GMU_RPMH_POWER_STATE == 0x1f7e9u, "RPMH_POWER_STATE == 0x1f7e9");
+	CHECK(G8_GMU_CX_FAL_INTF_W == 0x1f7ecu && G8_GMU_CX_FALNEXT_INTF_W == 0x1f7edu,
+	    "CX_FAL_INTF == 0x1f7ec, CX_FALNEXT_INTF == 0x1f7ed");
+	CHECK(G8_GMU_XOCLK_POWER_OFF_CYCLES == 0x03u && G8_GMU_XOCLK_POWER_ON_SWITCHING_CYCLES == 0x04u,
+	    "POWER_OFF_CYCLES == 0x03, POWER_ON_SWITCHING_CYCLES == 0x04");
+
+	/* 2. step_core_start() with gpu_ifpc=1 must preserve SELECT_XOCLK_1=0x03 (NOT clobber with 0x04) */
+	phone_gen8();
+	fake_delay_divisor = 1000;
+	gpu_ifpc = 1u;
+	core_is_on = true;
+	core_space_is_on = true;
+	zap_is_loaded = false;
+	gmu_talks = false;
+	*reg(sel0_addr) = 0x19171300u;
+	*reg(sel1_addr) = G8_GMU_XOCLK_POWER_OFF_CYCLES;
+	*reg(en_addr) = 0u;
+	*reg(rpmh_pwr_addr) = G8_GMU_PWR_STATE_ACTIVE;
+	{
+		void *ring_mem = calloc(1, CORE_RING_SIZE);
+		void *scratch_mem = calloc(1, 4096);
+		static uint32_t fake_sqe[16];
+
+		memset(fake_sqe, 0, sizeof(fake_sqe));
+		fake_sqe[0] = 0x08020001u;
+		image_data = (const uint8_t *)fake_sqe;
+		image_size = sizeof(fake_sqe);
+		core_ring.memory = (vm_offset_t)ring_mem;
+		core_scratch.memory = (vm_offset_t)scratch_mem;
+		boot_args = "adreno_blind=1";
+		step = newest_step = 20;
+		write_count = 0;
+		(void)step_core_start();
+		CHECK(*reg(sel1_addr) == G8_GMU_XOCLK_POWER_OFF_CYCLES,
+		    "step_core_start with gpu_ifpc=1 preserves SELECT_XOCLK_1=0x03 (got %#x)", *reg(sel1_addr));
+		CHECK(written(sel1_addr, G8_GMU_XOCLK_POWER_ON_SWITCHING_CYCLES, 0) < 0,
+		    "step_core_start with gpu_ifpc=1 must NOT write 0x04 to SELECT_XOCLK_1");
+		CHECK(*reg(sel0_addr) == 0x19171320u,
+		    "step_core_start sets XOCLK_0=0x20 preserving upper bytes (got %#x)", *reg(sel0_addr));
+		CHECK(*reg(en_addr) == 1u, "step_core_start enables POWER_COUNTER_ENABLE=1");
+
+		/* With gpu_ifpc=0, SELECT_XOCLK_1 gets KGSL default 0x04 (POWER_ON_SWITCHING_CYCLES) */
+		gpu_ifpc = 0u;
+		*reg(sel1_addr) = 0u;
+		write_count = 0;
+		(void)step_core_start();
+		CHECK(*reg(sel1_addr) == G8_GMU_XOCLK_POWER_ON_SWITCHING_CYCLES,
+		    "step_core_start with gpu_ifpc=0 sets SELECT_XOCLK_1=0x04 (got %#x)", *reg(sel1_addr));
+		boot_args = NULL;
+		core_ring.memory = 0;
+		core_scratch.memory = 0;
+		free(ring_mem);
+		free(scratch_mem);
+	}
+
+	/* 3. XOCLK_4 counter read hits Gen8 0x1fca8/0x1fca9 (not dead legacy 0x1f84c/0x1f84d) */
+	{
+		uint64_t expected_cycles = 19200ull * 1234ull;
+		uint32_t lo, hi;
+		uint64_t ifpc_ms;
+
+		*reg(legacy4_l_addr) = 0u;
+		*reg(legacy4_h_addr) = 0u;
+		*reg(xoclk4_l_addr) = (uint32_t)expected_cycles;
+		*reg(xoclk4_h_addr) = (uint32_t)(expected_cycles >> 32);
+		lo = g8_gmu_rd(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L);
+		hi = g8_gmu_rd(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H);
+		ifpc_ms = (((uint64_t)hi << 32) | lo) / 19200ull;
+		CHECK(ifpc_ms == 1234ull, "XOCLK_4 read from 0x1fca8/0x1fca9 yields 1234 ms (got %llu)",
+		    (unsigned long long)ifpc_ms);
+	}
+}
+
+/* 21. Gen8 IFPC HFI init order: HFI_FEATURE_CTRL(IFPC) strictly BEFORE HFI_CORE_FW_START (msm_kgsl.ko:gen8_hfi_start) */
+static struct {
+	uint32_t id;
+	uint32_t words;
+	uint32_t w1, w2, w3;
+	bool after_oob_boot_slumber;
+} ifpc_order_log[16];
+static unsigned ifpc_order_count;
+
+static void
+gen8_mock_record_hfi_order(void)
+{
+	volatile uint32_t *q0 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	volatile uint32_t *q1 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(1));
+	uint32_t r = hfi->queue[0].read % HFI_QUEUE_WORDS;
+	uint32_t hdr = q0[r], id = hdr & 0xffu, words = (hdr >> 8) & 0xffu;
+	uint32_t w = hfi->queue[1].write % HFI_QUEUE_WORDS;
+	const vm_offset_t intr_set_addr = G8_GMU + (G8_GMU_HOST2GMU_INTR_SET_W * 4u - (G8_GMU - G8_GPU));
+
+	if (ifpc_order_count < 16u) {
+		ifpc_order_log[ifpc_order_count].id = id;
+		ifpc_order_log[ifpc_order_count].words = words;
+		ifpc_order_log[ifpc_order_count].w1 = words > 1u ? q0[(r + 1u) % HFI_QUEUE_WORDS] : 0u;
+		ifpc_order_log[ifpc_order_count].w2 = words > 2u ? q0[(r + 2u) % HFI_QUEUE_WORDS] : 0u;
+		ifpc_order_log[ifpc_order_count].w3 = words > 3u ? q0[(r + 3u) % HFI_QUEUE_WORDS] : 0u;
+		ifpc_order_log[ifpc_order_count].after_oob_boot_slumber =
+		    written(intr_set_addr, 1u << 30, 0) >= 0;
+		ifpc_order_count++;
+	}
+	hfi->queue[0].read = (r + ((words + 3u) / 4u) * 4u) % HFI_QUEUE_WORDS;
+	if (id == HFI_FEATURE_CTRL) {
+		/* Gen8 v5 4-dword ACK for HFI_FEATURE_CTRL (gen8_hfi_send_generic_req_v5) */
+		q1[w] = (HFI_ANSWER << 16) | (4u << 8) | 128u;
+		q1[(w + 1u) % HFI_QUEUE_WORDS] = hdr;
+		q1[(w + 2u) % HFI_QUEUE_WORDS] = 0u;
+		q1[(w + 3u) % HFI_QUEUE_WORDS] = 0u;
+		hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
+	} else {
+		q1[w] = (HFI_ANSWER << 16) | (3u << 8) | 128u;
+		q1[(w + 1u) % HFI_QUEUE_WORDS] = hdr;
+		q1[(w + 2u) % HFI_QUEUE_WORDS] = 0u;
+		q1[(w + 3u) % HFI_QUEUE_WORDS] = 0xfafafafa;
+		hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
+	}
+}
+
+static void
+gen8_ifpc_hfi_order(void)
+{
+	const vm_offset_t intr_info_addr = G8_GMU + (G8_GMU_GMU2HOST_INTR_INFO_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t pwr_clk_addr = G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU));
+	int idx_perf = -1, idx_bw = -1, idx_ifpc = -1, idx_core_fw = -1, idx_vote = -1, idx_start = -1;
+
+	phone_gen8();
+	step = newest_step = 17;
+	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		hfi->queue[i].words = HFI_QUEUE_WORDS;
+	}
+	*reg(intr_info_addr) = 0u;
+	*reg(pwr_clk_addr) = 0u;
+	gen8_hfi_doorbell_hook = gen8_mock_record_hfi_order;
+	gen8_oob_auto_ack = true;
+	gmu_talks = true;
+
+	/* Case A: gpu_ifpc=1 -> HFI_FEATURE_CTRL(IFPC) MUST precede HFI_CORE_FW_START and OOB_BOOT_SLUMBER */
+	ifpc_order_count = 0;
+	write_count = 0;
+	boot_args = "gpu_ifpc=1";
+	CHECK(step_core_power(), "Gen8 step_core_power succeeds with gpu_ifpc=1");
+	CHECK(gpu_ifpc == 1u, "gpu_ifpc parsed as 1");
+	CHECK(ifpc_order_count == 6u, "expected 6 HFI messages with gpu_ifpc=1 (got %u)", ifpc_order_count);
+	for (unsigned i = 0; i < ifpc_order_count; i++) {
+		switch (ifpc_order_log[i].id) {
+		case HFI_PERF_TABLE_GEN8: idx_perf = (int)i; break;
+		case HFI_BW_TABLE:        idx_bw = (int)i; break;
+		case HFI_FEATURE_CTRL:    idx_ifpc = (int)i; break;
+		case HFI_CORE_FW_START:   idx_core_fw = (int)i; break;
+		case HFI_GX_BW_PERF_VOTE: idx_vote = (int)i; break;
+		case HFI_START:           idx_start = (int)i; break;
+		default: break;
+		}
+	}
+	CHECK(idx_perf == 0 && idx_bw == 1 && idx_ifpc == 2 && idx_core_fw == 3 && idx_vote == 4 && idx_start == 5,
+	    "exact msm_kgsl.ko order: PERF(%d) -> BW(%d) -> IFPC(%d) -> CORE_FW(%d) -> VOTE(%d) -> START(%d)",
+	    idx_perf, idx_bw, idx_ifpc, idx_core_fw, idx_vote, idx_start);
+	CHECK(idx_ifpc >= 0 && idx_core_fw >= 0 && idx_ifpc < idx_core_fw,
+	    "HFI_FEATURE_CTRL(IFPC) queued strictly BEFORE HFI_CORE_FW_START (%d < %d)", idx_ifpc, idx_core_fw);
+	CHECK(idx_ifpc >= 0 && ifpc_order_log[idx_ifpc].words == 4u &&
+	    ifpc_order_log[idx_ifpc].w1 == HFI_FEATURE_IFPC &&
+	    ifpc_order_log[idx_ifpc].w2 == 1u &&
+	    ifpc_order_log[idx_ifpc].w3 == HFI_IFPC_HYST_DEFAULT &&
+	    !ifpc_order_log[idx_ifpc].after_oob_boot_slumber,
+	    "IFPC payload matches (feature=9, enable=1, hyst=0x1680) and precedes OOB_BOOT_SLUMBER");
+	CHECK(idx_start >= 0 && ifpc_order_log[idx_start].after_oob_boot_slumber,
+	    "HFI_START sent strictly AFTER OOB_BOOT_SLUMBER");
+
+	/* Case B: gpu_ifpc=0 -> no HFI_FEATURE_CTRL sent; 5-message sequence preserved */
+	ifpc_order_count = 0;
+	write_count = 0;
+	boot_args = "gpu_ifpc=0";
+	CHECK(step_core_power(), "Gen8 step_core_power succeeds with gpu_ifpc=0");
+	CHECK(gpu_ifpc == 0u && ifpc_order_count == 5u &&
+	    ifpc_order_log[0].id == HFI_PERF_TABLE_GEN8 &&
+	    ifpc_order_log[1].id == HFI_BW_TABLE &&
+	    ifpc_order_log[2].id == HFI_CORE_FW_START &&
+	    ifpc_order_log[3].id == HFI_GX_BW_PERF_VOTE &&
+	    ifpc_order_log[4].id == HFI_START,
+	    "gpu_ifpc=0 omits HFI_FEATURE_CTRL and preserves 5-message sequence (count=%u)", ifpc_order_count);
+
+	/* Case C: gen8_preempt_setup() does NOT emit CP_SET_PROTECTED_MODE(0) on ring 0 */
+	gen8_hfi_doorbell_hook = NULL;
+	boot_args = "";
+	smmu_page = 0x1000;
+	smmu_pages = 32;
+	core_space_is_on = true;
+	gpu8_preempt_arg = 1;
+	gen8_auto_rptr = true;
+	CHECK(block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, pte_core()), "alloc ring 0");
+	CHECK(block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 0x1000u, pte_core()), "alloc scratch");
+	ring_at = 0;
+	ring_sent = 0;
+	gen8_preempt_setup();
+	CHECK(os_atomic_load(&gen8_preempt_on, acquire), "gen8_preempt_setup succeeded");
+	{
+		const uint32_t *rb = (const uint32_t *)core_ring.memory;
+		bool saw_prot_off = false, saw_pseudo = false;
+
+		for (uint32_t i = 0; i < ring_at; i++) {
+			if ((rb[i] >> 28) == 7u) {
+				uint32_t op = (rb[i] >> 16) & 0x7fu;
+
+				if (op == CP_SET_PROTECTED_MODE) {
+					saw_prot_off = true;
+				}
+				if (op == CP_SET_PSEUDO_REG) {
+					saw_pseudo = true;
+				}
+			}
+		}
+		CHECK(saw_pseudo && !saw_prot_off,
+		    "gen8_preempt_setup emits CP_SET_PSEUDO_REG without CP_SET_PROTECTED_MODE(0) (pseudo=%u prot=%u)",
+		    saw_pseudo ? 1u : 0u, saw_prot_off ? 1u : 0u);
+	}
+	CHECK(gen8_preempt_stop(), "gen8_preempt_stop cleaned up poller");
+	gen8_auto_rptr = false;
+	free((void *)(uintptr_t)hfi);
+}
+
+/*
+ * 22. Regression test for t65.log submission-517 false-trip:
+ *     fw_init=0x100, gmu2host=0, rpmh_pwr_state=0x2, pwr_clk=0, cx_busy=0x71000000, fence=0.
+ *     Verifies transitional RPMH_POWER_STATE values (0..6) pass gx_on(), fenced WPTR submission
+ *     and IFPC wake succeed without OOB_GPU_SET or host AHB_FENCE_STATUS_CLR writes, and Gen8
+ *     preemption wakes GX from IFPC via range-1 fenced writes (0x8c3/0x8c0, WRITEDROPPED1) +
+ *     g8_wait_for_active_transition().
+ */
+static void
+gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
+{
+	const vm_offset_t fw_init_addr = G8_GMU + (G8_GMU_CM3_FW_INIT_RESULT_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t gmu_intr_addr = G8_GMU + (G8_GMU_GMU2HOST_INTR_INFO_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t pwr_state_addr = G8_GMU + (G8_GPU_GMU_CX_GMU_RPMH_POWER_STATE * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t pwr_clk_addr = G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t cx_busy_addr = G8_GMU + (G8_GMU_AO_CX_BUSY_STATUS_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t clr_addr = G8_GMU + (G8_GMU_AHB_FENCE_STATUS_CLR_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t intr_set_addr = G8_GMU + (G8_GMU_HOST2GMU_INTR_SET_W * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t preempt_ka_addr = G8_GMU + (G8_GMU_PWR_COL_PREEMPT_KEEPALIVE * 4u - (G8_GMU - G8_GPU));
+	const vm_offset_t wptr_addr = G8_GPU + GPU_WORD(G8_CP_RB_WPTR);
+	const vm_offset_t restore_lo_addr = G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR);
+	const vm_offset_t ctx_cntl_addr = G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_CNTL);
+	void *ring0_mem = calloc(1, CORE_RING_SIZE);
+	void *ring1_mem = calloc(1, CORE_RING_SIZE);
+	void *scratch_mem = calloc(1, 0x1000u);
+	void *rec0_mem = calloc(1, PREEMPT_RECORD_SIZE);
+	void *rec1_mem = calloc(1, PREEMPT_RECORD_SIZE);
+	uint64_t ib_addr = 0x10000000ull;
+	uint32_t ib_words = 16u;
+
+	phone_gen8();
+	fake_delay_divisor = 1000;
+	gpu_ifpc = 1u;
+	gpu_kept = true;
+	gpu_gx_lost = false;
+	os_atomic_store(&gen8_preempt_on, false, release);
+
+	core_ring.memory = (vm_offset_t)ring0_mem;
+	core_ring.size = CORE_RING_SIZE;
+	core_scratch.memory = (vm_offset_t)scratch_mem;
+	core_scratch.size = 0x1000u;
+	ring_at = 0;
+	ring_sent = 0;
+	gpu_fence = 516u;
+
+	/* 1. Exact submission-517 register snapshot from logs/darwin/wave5a_final/t65.log line 4061 */
+	*reg(fw_init_addr) = 0x100u;
+	*reg(gmu_intr_addr) = 0u;
+	*reg(pwr_state_addr) = 0x2u;
+	*reg(pwr_clk_addr) = 0u;
+	*reg(cx_busy_addr) = 0x71000000u;
+	gen8_fence_drop_reads = 0u;
+	gen8_fence_drop_mask = 0u;
+	gen8_pwr_state_trans_reads = 0u;
+
+	CHECK(gx_on("a submission") && !gpu_gx_lost,
+	    "exact sub-517 snapshot (fw_init=0x100 gmu2host=0 rpmh_pwr_state=0x2 pwr_clk=0 cx_busy=0x71000000 fence=0) passes gx_on");
+
+	/* All healthy active/transitional/IFPC/MINBW states 0..6 pass; 7, 0xf (SLUMBER), and corrupt values fail closed */
+	for (uint32_t st = 0u; st <= G8_GMU_PWR_STATE_MINBW; st++) {
+		*reg(pwr_state_addr) = st;
+		CHECK(gx_on("ifpc valid state") && !gpu_gx_lost, "rpmh_pwr_state %#x accepted under IFPC", st);
+	}
+	{
+		const uint32_t bad_states[] = { 7u, G8_GMU_PWR_STATE_SLUMBER, 0x10u, 0xdeadbeefu, 0xffffffffu };
+
+		for (unsigned i = 0; i < sizeof(bad_states) / sizeof(bad_states[0]); i++) {
+			gpu_gx_lost = false;
+			*reg(pwr_state_addr) = bad_states[i];
+			CHECK(!gx_on("ifpc invalid state") && gpu_gx_lost,
+			    "rpmh_pwr_state %#x rejected under IFPC", bad_states[i]);
+		}
+		gpu_gx_lost = false;
+	}
+
+	/* 2. Single-ring hakios_gpu_submit() at submission 517 under exact snapshot succeeds cleanly */
+	*reg(pwr_state_addr) = 0x2u;
+	write_count = 0;
+	{
+		uint32_t ticket = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
+
+		CHECK(ticket == 517u && !gpu_gx_lost, "submission 517 succeeds under rpmh_pwr_state=0x2 (ticket=%u)", ticket);
+		CHECK(*reg(wptr_addr) == ring_at && ring_at > 0u, "submission 517 WPTR landed (%u)", *reg(wptr_addr));
+		CHECK(written(clr_addr, G8_AHB_FENCE_WRITEDROPPED0, 0) < 0, "no host AHB_FENCE_STATUS_CLR write");
+		CHECK(written(intr_set_addr, 1u << 28, 0) < 0, "no OOB_GPU_SET issued on submission");
+	}
+
+	/* 3. Submission 518 when GX is collapsed in IFPC (pwr_state=3, pwr_clk=3): fenced WPTR retries wake GX cleanly */
+	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_IFPC;
+	*reg(pwr_clk_addr) = 3u;
+	gen8_fence_drop_reads = 3u;
+	gen8_fence_drop_mask = G8_AHB_FENCE_WRITEDROPPED0;
+	write_count = 0;
+	{
+		uint32_t ticket = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
+		unsigned wptr_writes = 0u, clr_writes = 0u;
+
+		for (unsigned i = 0; i < write_count; i++) {
+			if (writes[i].address == wptr_addr && writes[i].value == ring_at) {
+				wptr_writes++;
+			} else if (writes[i].address == clr_addr) {
+				clr_writes++;
+			}
+		}
+		CHECK(ticket == 518u && !gpu_gx_lost, "submission 518 wakes GX from IFPC via fenced WPTR (ticket=%u)", ticket);
+		CHECK(wptr_writes == 4u && clr_writes == 0u,
+		    "fenced WPTR retried 4 times (%u) with 0 host AHB_FENCE_STATUS_CLR writes (%u)", wptr_writes, clr_writes);
+		CHECK(written(intr_set_addr, 1u << 28, 0) < 0, "no OOB_GPU_SET issued on IFPC wake");
+	}
+
+	/* 4. Gen8 2-ring preemption trigger wakes GX from IFPC via range-1 fenced writes (0x8c3/0x8c0, WRITEDROPPED1) */
+	core_ring1.memory = (vm_offset_t)ring1_mem;
+	core_ring1.size = CORE_RING_SIZE;
+	g8_core_record[0].memory = (vm_offset_t)rec0_mem;
+	g8_core_record[0].size = PREEMPT_RECORD_SIZE;
+	g8_core_record[1].memory = (vm_offset_t)rec1_mem;
+	g8_core_record[1].size = PREEMPT_RECORD_SIZE;
+	*g8_ring_ats[1] = 0u;
+	g8_last_ticket[0] = 0u;
+	g8_last_ticket[1] = 0u;
+	g8_cur_ring = 0u;
+	g8_preempt_state = G8_PREEMPT_NONE;
+	gen8_preempt_halted = false;
+	os_atomic_store(&gen8_preempt_on, true, release);
+	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_IFPC;
+	*reg(pwr_clk_addr) = 3u;
+	*reg(preempt_ka_addr) = 0u;
+	gen8_fence_drop_reads = 2u;
+	gen8_fence_drop_mask = G8_AHB_FENCE_WRITEDROPPED1;
+	gen8_pwr_state_trans_reads = 2u;        /* transitions 3 -> 2 -> 0 during g8_wait_for_active_transition() */
+	g8_submit_ring = 1u;
+	write_count = 0;
+	{
+		uint32_t ticket = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
+		unsigned restore_writes = 0u;
+
+		for (unsigned i = 0; i < write_count; i++) {
+			if (writes[i].address == restore_lo_addr && writes[i].value == CORE_RECORD_ADDRESS(1)) {
+				restore_writes++;
+			}
+		}
+		CHECK(ticket == 519u && !gpu_gx_lost, "ring-1 submission triggers preemption under IFPC (ticket=%u)", ticket);
+		CHECK(g8_preempt_state == G8_PREEMPT_TRIGGERED && g8_next_ring == 1u,
+		    "preemption entered TRIGGERED state targeting ring 1 (state=%d next=%u)", g8_preempt_state, g8_next_ring);
+		CHECK(*reg(preempt_ka_addr) == 1u, "PWR_COL_PREEMPT_KEEPALIVE asserted");
+		CHECK(restore_writes == 3u, "0x8c3 fenced write retried 3 times under WRITEDROPPED1 (got %u)", restore_writes);
+		CHECK(gen8_pwr_state_trans_reads == 0u && *reg(pwr_state_addr) == G8_GMU_PWR_STATE_ACTIVE,
+		    "g8_wait_for_active_transition waited through transitional state 2 to ACTIVE(0)");
+		CHECK((*reg(ctx_cntl_addr) & G8_SWITCH_STOP) != 0u, "CP_CONTEXT_SWITCH_CNTL (0x8c0) triggered");
+	}
+
+	os_atomic_store(&gen8_preempt_on, false, release);
+	g8_preempt_state = G8_PREEMPT_NONE;
+	gpu_ifpc = 0u;
+	gpu_kept = false;
+	gen8_fence_drop_reads = 0u;
+	gen8_fence_drop_mask = 0u;
+	gen8_pwr_state_trans_reads = 0u;
+	core_ring.memory = core_ring1.memory = core_scratch.memory = 0;
+	g8_core_record[0].memory = g8_core_record[1].memory = 0;
+	free(ring0_mem);
+	free(ring1_mem);
+	free(scratch_mem);
+	free(rec0_mem);
+	free(rec1_mem);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2439,6 +2872,9 @@ main(int argc, char **argv)
 		{ "gen8_gpu_kept_ttl_and_preempt_defaults", gen8_gpu_kept_ttl_and_preempt_defaults },
 		{ "space_tables_reclaim_tlbi_order", space_tables_reclaim_tlbi_order },
 		{ "gen8_ifpc_fenced_write_and_gx_on", gen8_ifpc_fenced_write_and_gx_on },
+		{ "gen8_ifpc_xoclk_regs_and_counter_setup", gen8_ifpc_xoclk_regs_and_counter_setup },
+		{ "gen8_ifpc_hfi_order", gen8_ifpc_hfi_order },
+		{ "gen8_ifpc_sub517_transitional_pwr_state_and_wake", gen8_ifpc_sub517_transitional_pwr_state_and_wake },
 	};
 
 	if (argc < 2) {

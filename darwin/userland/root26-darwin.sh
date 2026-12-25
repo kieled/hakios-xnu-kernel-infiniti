@@ -97,6 +97,10 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+# Root IPA installer daemon (components/installer/installerd.m, launchd job com.ioshyper.installerd)
+$DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
+pac_strip "$OBJ/installerd"
+"$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -111,6 +115,7 @@ cp "$OBJ/to_bench" "$T/bin/to_bench"
 cp "$OBJ/net_test" "$T/bin/net_test"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
+cp "$OBJ/installerd" "$T/bin/installerd"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
 if [ -f "$OBJ/bluetool" ]; then
 	cp "$OBJ/bluetool" "$T/bin/bluetool"
@@ -266,6 +271,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
+/hakios/lib/libhakios-tweakprefs.dylib Preferences
+/hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
@@ -461,6 +468,28 @@ done
 if [ "${WIFI_JOB:-0}" != 1 ] && [ -e "$J/com.apple.wifid.plist" ]; then
 	rm -f "$J/com.apple.wifid.plist" && echo "  no job com.apple.wifid (WIFI_JOB=0)"
 fi
+# Root IPA installer daemon job (com.ioshyper.installerd -> /hakios/bin/installerd serve)
+cat > "$J/com.ioshyper.installerd.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ioshyper.installerd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/installerd</string>
+		<string>serve</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+PLIST
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #

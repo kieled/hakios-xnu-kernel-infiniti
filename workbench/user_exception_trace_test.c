@@ -92,7 +92,7 @@ test_strlcpy(char *to, const char *from, size_t size)
 #define strlcpy test_strlcpy
 
 static char *
-strnstr(const char *haystack, const char *needle, size_t length)
+test_strnstr(const char *haystack, const char *needle, size_t length)
 {
 	size_t n = strlen(needle);
 
@@ -103,6 +103,7 @@ strnstr(const char *haystack, const char *needle, size_t length)
 	}
 	return NULL;
 }
+#define strnstr test_strnstr
 
 /* the clock (absolute time is nanoseconds here) */
 static uint64_t clock_now = 5 * NSEC_PER_SEC;

@@ -129,7 +129,7 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 void hakios_backlight_set_cap(uint32_t level) { cap = level; }
 uint32_t hakios_adreno_core_mhz(void) { return 550; }
 
-void
+void __printflike(1, 2)
 hakios_tl(const char *format, ...)
 {
 	va_list list;
@@ -849,6 +849,60 @@ scmi_guard_telemetry_matches_min(void)
 	    "guard=3 tl: h prints scmi_min-based cap L18,L22: %.300s", tl_lines);
 }
 
+/* large uint32_t SCMI limits (e.g. 0x40000000..0xFFFFFFFF) must use uint64_t math without 32-bit wrap */
+static void
+scmi_guard_large_limits_no_wrap(void)
+{
+	char want[64];
+	uint32_t expected0 = 0xFFFFFFFFu - (uint32_t)(((uint64_t)(0xFFFFFFFFu - 0x40000000u) * 5u) / 9u);
+	uint32_t expected1 = 0xE0000000u - (uint32_t)(((uint64_t)(0xE0000000u - 0x20000000u) * 5u) / 9u);
+
+	phone(500);
+	board = "phone-scmi";
+	scmi_domains = 2;
+	scmi_min[0] = 0x40000000u; scmi_found[0] = 0x80000000u; scmi_top[0] = 0xFFFFFFFFu;
+	scmi_can_scale[0] = true; scmi_level[0] = 0xFFFFFFFFu;
+	scmi_min[1] = 0x20000000u; scmi_found[1] = 0x60000000u; scmi_top[1] = 0xE0000000u;
+	scmi_can_scale[1] = true; scmi_level[1] = 0xE0000000u;
+	fake_scmi_gov_mask = 0x3u;
+	boot_args = "thermal=2 th_period_ms=100 low_power_steps=5";
+	hakios_thermal_init();
+	low_power = 1;
+	snprintf(want, sizeof(want), "limit L%u,L%u", expected0, expected1);
+	WAIT_FOR(strstr(tl_lines, want) != NULL, 2000);
+	CHECK(strstr(tl_lines, want) != NULL,
+	    "large SCMI limits compute exact 64-bit cap (%s): %.300s", want, tl_lines);
+}
+
+/* kern.hakios.low_power sysctl: validates 0/1, forces hakios_thermal_guard() >= low_power_steps,
+ * and parks/unparks prime cores when park_small=0 */
+static void
+low_power_mode(void)
+{
+	phone(500);
+	fake_cores = 8;
+	fake_small_cores = 0x3fu;               /* 6 small/mid + 2 prime cores (bits 6..7) */
+	fake_recommended_cores = 0xffu;
+	boot_args = "thermal=2 th_period_ms=100 park_small=0 low_power_steps=3";
+	hakios_thermal_init();
+	CHECK(get("low_power") == 0 && hakios_thermal_guard() == 0,
+	    "starts off: low_power=%u guard=%u", get("low_power"), hakios_thermal_guard());
+	CHECK(try_as_root("low_power", 2) == EINVAL && get("low_power") == 0,
+	    "values outside 0..1 refused: low_power=%u", get("low_power"));
+	CHECK(try_as_root("low_power", -1) == EINVAL && get("low_power") == 0,
+	    "negative value refused: low_power=%u", get("low_power"));
+	CHECK(try_as_root("low_power", 1) == 0 && get("low_power") == 1,
+	    "enabled via sysctl: low_power=%u", get("low_power"));
+	CHECK(hakios_thermal_guard() == 3, "guard raised to low_power_steps=3: %u", hakios_thermal_guard());
+	EVENTUALLY(fake_recommended_cores == 0x3fu && logged("Low Power Mode on"), 2000,
+	    "prime cores parked under low_power=1: rec=%#x log=%s", fake_recommended_cores, log_text);
+	CHECK(try_as_root("low_power", 0) == 0 && get("low_power") == 0,
+	    "disabled via sysctl: low_power=%u", get("low_power"));
+	CHECK(hakios_thermal_guard() == 0, "guard returns to 0 while cool: %u", hakios_thermal_guard());
+	EVENTUALLY(fake_recommended_cores == 0xffu && logged("Low Power Mode off"), 2000,
+	    "prime cores unparked when low_power=0 and guard=0: rec=%#x log=%s", fake_recommended_cores, log_text);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -863,6 +917,8 @@ main(int argc, char **argv)
 		{ "scmi_defers_to_governor", scmi_defers_to_governor },
 		{ "scmi_boot_at_top_still_throttles", scmi_boot_at_top_still_throttles },
 		{ "scmi_guard_telemetry_matches_min", scmi_guard_telemetry_matches_min },
+		{ "scmi_guard_large_limits_no_wrap", scmi_guard_large_limits_no_wrap },
+		{ "low_power_mode", low_power_mode },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
 	};

@@ -1345,18 +1345,24 @@
 #define G8_GMU_CX_GMU_POWER_COUNTER_SELECT_1                     0x1f842
 #define G8_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0               0x1fc40
 #define G8_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_1               0x1fc41
+/*
+ * Gen8 GMU XOCLK_0..5 counter offsets (verified from ColorOS SM8850 msm_kgsl.ko:
+ * gen8_perfcounters_gmu_xoclk @ .data+0x15e48 and gen8_power_feature_stats @ 0x5498c..0x54b00,
+ * which reads 0x1fca8 for XOCLK_4_L and 0x1fcaa for XOCLK_5_L).
+ * Legacy A6xx/Gen7 offsets were 0x1f846..0x1f84f; Gen8 relocated all six counters to 0x1fca0..0x1fcab.
+ */
 #define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_L                    0x1fca0
 #define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_H                    0x1fca1
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_L                    0x1f846
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_H                    0x1f847
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_L                    0x1f848
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_H                    0x1f849
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_L                    0x1f84a
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_H                    0x1f84b
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L                    0x1f84c
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H                    0x1f84d
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_5_L                    0x1f84e
-#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_5_H                    0x1f84f
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_L                    0x1fca2
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_H                    0x1fca3
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_L                    0x1fca4
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_H                    0x1fca5
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_L                    0x1fca6
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_H                    0x1fca7
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L                    0x1fca8
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H                    0x1fca9
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_5_L                    0x1fcaa
+#define G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_5_H                    0x1fcab
 #define G8_GMU_PWR_COL_INTER_FRAME_CTRL                          0x1f8c0
 #define G8_GMU_PWR_COL_INTER_FRAME_HYST                          0x1f8c1
 #define G8_GMU_PWR_COL_SPTPRAC_HYST                              0x1f8c2

@@ -108,9 +108,19 @@ enum {
 
 #define MINISURF_TABLE_SIZE     16384
 #define MINISURF_MAX_DIMENSION  16384
+#define MINISURF_MAX_1D_WIDTH   (16u << 20)
 #define MINISURF_MAX_ALLOC      (512u << 20)
 #define MINISURF_ROW_ALIGN      64
 #define MINISURF_MAX_BYTES_PER_ROW (MINISURF_MAX_DIMENSION * 16)   /* what methodInit says a row may be */
+
+static inline bool
+surfaceDimensionsValid(uint32_t width, uint32_t height, uint32_t eh)
+{
+	if (height == 1u && eh == 1u) {
+		return width <= MINISURF_MAX_1D_WIDTH;
+	}
+	return width <= MINISURF_MAX_DIMENSION && height <= MINISURF_MAX_DIMENSION;
+}
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
@@ -179,11 +189,15 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  * out, or by whoever asks for the memory if that comes first.
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
-#define SURFACE_KEPT            4
+#define SURFACE_PAGEABLE_FROM   (256u << 10)    /* bytes: keep large pixel buffers out of KMA_DATA_SHARED */
+#define SURFACE_KEPT            8
+#define SURFACE_KEPT_MAX        (112u << 20)    /* cap kept pool byte budget so 120 Hz + camera coexist cleanly */
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
+#define SURFACE_CLEAR_CHUNK     (1u << 20)      /* 1 MiB L2-friendly zero+writeback slices */
 
 static struct {
 	IOBufferMemoryDescriptor *      memory;
+	bool                            pageable;       /* allocated outside kernel_task KMA_DATA_SHARED */
 	bool                            clear;          /* cleared since it was last a surface's */
 	bool                            busy;           /* being cleared right now */
 	uint64_t                        since;          /* when it was kept */
@@ -194,6 +208,15 @@ static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
+/* boot-arg surf_pageable=1: large surfaces outside KMA_DATA_SHARED, mapped in the kernel only while it uses them (off by default
+ * until BoardGPU/MiniIOMobileFramebuffer pageable paths and 120 Hz cost are wired and measured) */
+static TUNABLE(uint32_t, gSurfacePageable, "surf_pageable", 0);
+
+static inline bool
+minisurf_use_pageable(uint32_t cfg_pageable, vm_size_t bytes)
+{
+	return cfg_pageable != 0u && bytes >= SURFACE_PAGEABLE_FROM;
+}
 
 /*
  * Zeroes the processor wrote are in its cache, dirty, until they are written back: the GPU then draws into the memory
@@ -203,6 +226,9 @@ static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 static void
 surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
 {
+	if (bytes == 0) {
+		return;
+	}
 	for (uintptr_t line = (uintptr_t) from & ~(uintptr_t) 63; line < (uintptr_t) from + bytes; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
@@ -223,6 +249,152 @@ surfaceMemoryClean(const void * from, vm_size_t bytes)
 		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static bool
+surfaceMemoryZeroDescriptor(IOMemoryDescriptor * memory, vm_size_t bytes)
+{
+	if (memory == NULL) {
+		return false;
+	}
+	for (vm_size_t off = 0; off < bytes; ) {
+		vm_size_t step = bytes - off;
+		if (step > SURFACE_CLEAR_CHUNK) {
+			step = SURFACE_CLEAR_CHUNK;
+		}
+		IOMemoryMap * passing = memory->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapDefaultCache, (mach_vm_size_t) off, (mach_vm_size_t) step);
+		if (passing == NULL) {
+			return false;
+		}
+		void * va = (void *) passing->getVirtualAddress();
+		bzero(va, step);
+		surfaceMemoryWriteBack(va, step);
+		passing->release();
+		off += step;
+	}
+	return true;
+}
+
+static bool
+surfaceMemoryFlushDescriptor(IOMemoryDescriptor * memory, vm_size_t offset, vm_size_t bytes)
+{
+	if (memory == NULL || bytes == 0) {
+		return true;
+	}
+	for (vm_size_t off = 0; off < bytes; ) {
+		vm_size_t step = bytes - off;
+		if (step > SURFACE_CLEAR_CHUNK) {
+			step = SURFACE_CLEAR_CHUNK;
+		}
+		IOMemoryMap * passing = memory->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapDefaultCache, (mach_vm_size_t) (offset + off), (mach_vm_size_t) step);
+		if (passing == NULL) {
+			return false;
+		}
+		surfaceMemoryWriteBack((const void *) passing->getVirtualAddress(), step);
+		passing->release();
+		off += step;
+	}
+	return true;
+}
+
+static bool
+surfaceMemoryCleanDescriptor(IOMemoryDescriptor * memory, vm_size_t offset, vm_size_t bytes)
+{
+	if (memory == NULL || bytes == 0) {
+		return true;
+	}
+	for (vm_size_t off = 0; off < bytes; ) {
+		vm_size_t step = bytes - off;
+		if (step > SURFACE_CLEAR_CHUNK) {
+			step = SURFACE_CLEAR_CHUNK;
+		}
+		IOMemoryMap * passing = memory->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapDefaultCache, (mach_vm_size_t) (offset + off), (mach_vm_size_t) step);
+		if (passing == NULL) {
+			return false;
+		}
+		surfaceMemoryClean((const void *) passing->getVirtualAddress(), step);
+		passing->release();
+		off += step;
+	}
+	return true;
+}
+
+static void
+surfaceMemoryZeroAndWriteBack(void * base, vm_size_t total)
+{
+	uint8_t * ptr = (uint8_t *) base;
+
+	for (vm_size_t off = 0; off < total; ) {
+		vm_size_t step = total - off;
+		if (step > SURFACE_CLEAR_CHUNK) {
+			step = SURFACE_CLEAR_CHUNK;
+		}
+		bzero(ptr + off, step);
+		surfaceMemoryWriteBack(ptr + off, step);
+		off += step;
+	}
+}
+
+uint8_t *
+MiniIOSurfaceMapRawPixels(MiniIOSurface * surface, IOMemoryMap ** mapOut)
+{
+	if (mapOut != NULL) {
+		*mapOut = NULL;
+	}
+	if (surface == NULL) {
+		return NULL;
+	}
+	if (surface->kpixels != NULL) {
+		return surface->kpixels;
+	}
+	if (!surface->memoryPageable || surface->memory == NULL || surface->info.allocSize == 0 || mapOut == NULL) {
+		return NULL;
+	}
+	IOMemoryMap * m = surface->memory->createMappingInTask(kernel_task, 0,
+	    kIOMapAnywhere | kIOMapDefaultCache, PAGE_SIZE, surface->info.allocSize);
+	if (m == NULL) {
+		return NULL;
+	}
+	*mapOut = m;
+	return (uint8_t *) m->getVirtualAddress();
+}
+
+static bool
+surfaceFlushPixelsInternal(MiniIOSurface * surface)
+{
+	if (surface == NULL || surface->info.allocSize == 0) {
+		return true;
+	}
+	if (surface->kpixels != NULL) {
+		surfaceMemoryWriteBack(surface->kpixels, surface->info.allocSize);
+		return true;
+	}
+	if (surface->memoryPageable && surface->client == NULL && surface->memory != NULL) {
+		return surfaceMemoryFlushDescriptor(surface->memory, PAGE_SIZE, surface->info.allocSize);
+	}
+	return true;
+}
+
+bool
+MiniIOSurfaceFlushPixels(MiniIOSurface * surface)
+{
+	return surfaceFlushPixelsInternal(surface);
+}
+
+void
+MiniIOSurfaceFlushMappedPixels(MiniIOSurface * surface, const void * mappedRaw)
+{
+	if (surface == NULL || surface->info.allocSize == 0) {
+		return;
+	}
+	if (mappedRaw != NULL) {
+		surfaceMemoryWriteBack(mappedRaw, surface->info.allocSize);
+	} else {
+		MiniIOSurfaceFlushPixels(surface);
+	}
 }
 
 /* (what it costs, for sysctl kern.hakios.gpu_memory: locks that found the GPU's drawing newer than the cache, those of
@@ -261,17 +433,22 @@ MiniIOSurfaceClearKept(void)
 	IOLockLock(gSurfaceKeptLock);
 	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
 		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
+		bool pageable = gSurfaceKept[i].pageable;
 
 		if (memory == NULL || gSurfaceKept[i].clear || gSurfaceKept[i].busy) {
 			continue;
 		}
 		gSurfaceKept[i].busy = true;
 		IOLockUnlock(gSurfaceKeptLock);
-		bzero(memory->getBytesNoCopy(), memory->getCapacity());
-		surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+		bool cleared = true;
+		if (pageable) {
+			cleared = surfaceMemoryZeroDescriptor(memory, memory->getCapacity());
+		} else {
+			surfaceMemoryZeroAndWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+		}
 		IOLockLock(gSurfaceKeptLock);
 		gSurfaceKept[i].busy = false;
-		gSurfaceKept[i].clear = true;
+		gSurfaceKept[i].clear = cleared;
 	}
 	IOLockUnlock(gSurfaceKeptLock);
 }
@@ -287,6 +464,7 @@ static uint64_t
 surfaceKeptDrainAll(void)
 {
 	IOBufferMemoryDescriptor * toRelease[SURFACE_KEPT];
+	bool toReleasePageable[SURFACE_KEPT];
 	uint32_t count = 0;
 	uint64_t freed = 0;
 
@@ -296,15 +474,21 @@ surfaceKeptDrainAll(void)
 	IOLockLock(gSurfaceKeptLock);
 	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
 		if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy) {
-			toRelease[count++] = gSurfaceKept[i].memory;
+			toRelease[count] = gSurfaceKept[i].memory;
+			toReleasePageable[count] = gSurfaceKept[i].pageable;
+			count++;
 			freed += gSurfaceKept[i].memory->getCapacity();
 			gSurfaceKept[i].memory = NULL;
+			gSurfaceKept[i].pageable = false;
 			gSurfaceKept[i].clear = false;
 			gSurfaceKept[i].since = 0;
 		}
 	}
 	IOLockUnlock(gSurfaceKeptLock);
 	for (uint32_t i = 0; i < count; i++) {
+		if (toReleasePageable[i]) {
+			toRelease[i]->complete();
+		}
 		toRelease[i]->release();
 	}
 	return freed;
@@ -395,38 +579,65 @@ hakios_lowdma_alloc(uint64_t bytes, uint64_t align)
 }
 
 static IOBufferMemoryDescriptor *
-surfaceMemory(vm_size_t bytes)
+surfaceMemory(vm_size_t bytes, bool * outPageable)
 {
 	IOBufferMemoryDescriptor * memory = NULL;
 	bool clear = false;
+	bool wantPageable = minisurf_use_pageable(gSurfacePageable, bytes);
 
 	if (bytes >= SURFACE_KEEP_FROM && gSurfaceKeptLock != NULL) {
 		IOLockLock(gSurfaceKeptLock);
 		for (int pass = 0; pass < 2 && memory == NULL; pass++) {
 			/* one that is clear already, if there is one */
 			for (unsigned i = 0; i < SURFACE_KEPT && memory == NULL; i++) {
-				if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy && (pass == 1 || gSurfaceKept[i].clear) &&
+				if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy &&
+				    gSurfaceKept[i].pageable == wantPageable && (pass == 1 || gSurfaceKept[i].clear) &&
 				    gSurfaceKept[i].memory->getCapacity() == bytes) {
 					memory = gSurfaceKept[i].memory;
 					clear = gSurfaceKept[i].clear;
 					gSurfaceKept[i].memory = NULL;
+					gSurfaceKept[i].pageable = false;
 				}
 			}
 		}
 		gSurfacesGivenAgain += memory != NULL;
 		IOLockUnlock(gSurfaceKeptLock);
 		if (memory != NULL && !clear) {
-			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
-			surfaceMemoryWriteBack(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+			if (wantPageable) {
+				if (!surfaceMemoryZeroDescriptor(memory, gSurfaceClear ? bytes : PAGE_SIZE)) {
+					memory->complete();
+					memory->release();
+					memory = NULL;
+				}
+			} else {
+				surfaceMemoryZeroAndWriteBack(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+			}
 		}
 	}
 	if (memory == NULL) {
-		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
-		    PAGE_SIZE);
-		/* (new memory is zeroed by the processor too, page by page) */
-		if (memory != NULL) {
-			surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+		if (wantPageable) {
+			memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL,
+			    kIODirectionInOut | kIOMemoryPageable | kIOMapDefaultCache, bytes, PAGE_SIZE);
+			if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
+				memory->release();
+				memory = NULL;
+			}
+			if (memory != NULL && !surfaceMemoryZeroDescriptor(memory, bytes)) {
+				memory->complete();
+				memory->release();
+				memory = NULL;
+			}
+		} else {
+			memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
+			    PAGE_SIZE);
+			/* (new memory is zeroed by the processor too, page by page) */
+			if (memory != NULL) {
+				surfaceMemoryZeroAndWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+			}
 		}
+	}
+	if (outPageable != NULL) {
+		*outPageable = (memory != NULL) && wantPageable;
 	}
 	return memory;
 }
@@ -438,38 +649,96 @@ surfaceMemory(vm_size_t bytes)
  * was kept any more -- each made afresh and freed (2 to 4 ms, and 1 to 2) instead of 0.3 and 0.05.
  */
 static void
-surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
+surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 {
-	IOBufferMemoryDescriptor * evicted = NULL;
+	IOBufferMemoryDescriptor * evicted[SURFACE_KEPT];
+	bool evictedPageable[SURFACE_KEPT];
+	uint32_t evCount = 0;
 
 	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
 		OSIncrementAtomic(&gSurfacesNotKept[0]);
 	}
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 && gSurfaceKeptLock != NULL) {
+	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 &&
+	    memory->getCapacity() <= SURFACE_KEPT_MAX && gSurfaceKeptLock != NULL) {
+		int slot = -1;
 		int oldest = -1;
+		uint64_t total = 0;
+		uint32_t sameCount = 0;
+		int oldestSame = -1;
 
 		IOLockLock(gSurfaceKeptLock);
-		for (unsigned i = 0; i < SURFACE_KEPT && memory != NULL; i++) {
+		for (unsigned i = 0; i < SURFACE_KEPT; i++) {
 			if (gSurfaceKept[i].memory == NULL) {
-				gSurfaceKept[i].memory = memory;
-				gSurfaceKept[i].clear = gSurfaceKept[i].busy = false;
-				gSurfaceKept[i].since = mach_absolute_time();
-				memory = NULL;
-			} else if (!gSurfaceKept[i].busy && (oldest < 0 || gSurfaceKept[i].since < gSurfaceKept[oldest].since)) {
-				oldest = (int) i;
+				if (slot < 0) {
+					slot = (int) i;
+				}
+				continue;
+			}
+			total += gSurfaceKept[i].memory->getCapacity();
+			if (gSurfaceKept[i].memory->getCapacity() == memory->getCapacity()) {
+				sameCount++;
+			}
+			if (!gSurfaceKept[i].busy) {
+				if (gSurfaceKept[i].memory->getCapacity() == memory->getCapacity() &&
+				    (oldestSame < 0 || gSurfaceKept[i].since < gSurfaceKept[oldestSame].since)) {
+					oldestSame = (int) i;
+				}
+				if (oldest < 0 || gSurfaceKept[i].since < gSurfaceKept[oldest].since) {
+					oldest = (int) i;
+				}
 			}
 		}
-		if (memory != NULL && oldest >= 0) {
-			evicted = gSurfaceKept[oldest].memory;
-			gSurfaceKept[oldest].memory = memory;
-			gSurfaceKept[oldest].clear = gSurfaceKept[oldest].busy = false;
-			gSurfaceKept[oldest].since = mach_absolute_time();
+		int pick = -1;
+		if (slot >= 0 && total + memory->getCapacity() <= SURFACE_KEPT_MAX && sameCount < 4u) {
+			pick = slot;
+		} else if (oldestSame >= 0 && (sameCount >= 3u || total + memory->getCapacity() > SURFACE_KEPT_MAX)) {
+			pick = oldestSame;
+		} else if (oldest >= 0) {
+			pick = oldest;
+		}
+		if (pick >= 0) {
+			if (gSurfaceKept[pick].memory != NULL) {
+				evicted[evCount] = gSurfaceKept[pick].memory;
+				evictedPageable[evCount] = gSurfaceKept[pick].pageable;
+				evCount++;
+				OSIncrementAtomic(&gSurfacesNotKept[1]);
+			}
+			gSurfaceKept[pick].memory = memory;
+			gSurfaceKept[pick].pageable = pageable;
+			gSurfaceKept[pick].clear = gSurfaceKept[pick].busy = false;
+			gSurfaceKept[pick].since = mach_absolute_time();
 			memory = NULL;
-			gSurfacesNotKept[1]++;
+		}
+		for (;;) {
+			uint64_t tot = 0;
+			int victim = -1;
+			for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+				if (gSurfaceKept[i].memory == NULL) {
+					continue;
+				}
+				tot += gSurfaceKept[i].memory->getCapacity();
+				if (!gSurfaceKept[i].busy && (int) i != pick &&
+				    (victim < 0 || gSurfaceKept[i].since < gSurfaceKept[victim].since)) {
+					victim = (int) i;
+				}
+			}
+			if (tot <= SURFACE_KEPT_MAX || victim < 0 || evCount >= SURFACE_KEPT) {
+				break;
+			}
+			evicted[evCount] = gSurfaceKept[victim].memory;
+			evictedPageable[evCount] = gSurfaceKept[victim].pageable;
+			evCount++;
+			gSurfaceKept[victim].memory = NULL;
+			gSurfaceKept[victim].pageable = false;
+			gSurfaceKept[victim].clear = gSurfaceKept[victim].busy = false;
+			gSurfaceKept[victim].since = 0;
 		}
 		IOLockUnlock(gSurfaceKeptLock);
-		if (evicted != NULL) {
-			evicted->release();
+		for (uint32_t e = 0; e < evCount; e++) {
+			if (evictedPageable[e]) {
+				evicted[e]->complete();
+			}
+			evicted[e]->release();
 		}
 		if (memory == NULL) {
 			if (gSurfaceClear) {
@@ -480,6 +749,9 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 			}
 			return;
 		}
+	}
+	if (pageable) {
+		memory->complete();
 	}
 	memory->release();
 }
@@ -511,6 +783,9 @@ MiniIOSurface::free(void)
 		client->release();
 		client = NULL;
 	}
+	/* Release stateMap BEFORE returning memory to gSurfaceKept so retainCount drops to 1. */
+	OSSafeReleaseNULL(stateMap);
+	kbase = NULL;
 	if (memory != NULL && scanoutPhys != 0) {
 		/* (back to its place, for the window server's next frame; one somebody else still holds is not given again) */
 		IOLockLock(gScanoutLock);
@@ -535,15 +810,20 @@ MiniIOSurface::free(void)
 		IOLockUnlock(gScanoutLock);
 		memory->release();
 		memory = NULL;
+		memoryPageable = false;
 	} else if (memory != NULL) {
 		IOBufferMemoryDescriptor * buf = OSDynamicCast(IOBufferMemoryDescriptor, memory);
 
 		if (buf != NULL) {
-			surfaceMemoryBack(buf);
+			surfaceMemoryBack(buf, memoryPageable);
 		} else {
+			if (memoryPageable) {
+				memory->complete();
+			}
 			memory->release();
 		}
 		memory = NULL;
+		memoryPageable = false;
 	}
 	OSObject::free();
 	OSAddAtomic64((SInt64) (mach_absolute_time() - began), (SInt64 *) &gSurfaceFreeing);
@@ -865,7 +1145,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		ew = eh = 1;
 		bpe = 4;
 	}
-	if (width > MINISURF_MAX_DIMENSION || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
+	if (!surfaceDimensionsValid(width, height, eh) || ew == 0 || eh == 0 || ew > 255 || eh > 255 || bpe > 0xffffu) {
 		return NULL;
 	}
 	if (props->getObject("IOSurfaceAddressRanges") != NULL) {
@@ -972,8 +1252,16 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		bpr = 0;
 	}
 	if (bpr == 0) {
-		bpr = planeCount ? s->planes[0].bytesPerRow
-		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
+		if (planeCount) {
+			bpr = s->planes[0].bytesPerRow;
+		} else {
+			uint64_t rowBytes = (uint64_t) ((width + ew - 1) / ew) * bpe;
+			if (rowBytes > MINISURF_MAX_ALLOC) {
+				s->release();
+				return NULL;
+			}
+			bpr = alignUp(rowBytes, MINISURF_ROW_ALIGN);
+		}
 	}
 	/*
 	 * A surface around its maker's memory gets a copy of that memory (`snapshot`, below) with four
@@ -1078,13 +1366,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	if (s->memory == NULL) {
 		vm_size_t want = (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc);
-		IOBufferMemoryDescriptor * buf = surfaceMemory(want);
+		bool memPageable = false;
+		IOBufferMemoryDescriptor * buf = surfaceMemory(want, &memPageable);
 
 		/* (none: drain idle kept surface buffers and the GPU's kept/spare buffers, then retry once) */
 		if (buf == NULL) {
 			uint64_t drained = surfaceKeptDrainAll() + hakios_gpu_trim_all();
 			if (drained != 0) {
-				buf = surfaceMemory(want);
+				buf = surfaceMemory(want, &memPageable);
 			}
 		}
 		if (buf == NULL) {
@@ -1095,10 +1384,23 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			return NULL;
 		}
 		s->memory = buf;
-		s->kbase = (uint8_t *) buf->getBytesNoCopy();
+		s->memoryPageable = memPageable;
+		if (memPageable) {
+			s->stateMap = s->memory->createMappingInTask(kernel_task, 0,
+			    kIOMapAnywhere | kIOMapDefaultCache, 0, PAGE_SIZE);
+			if (s->stateMap == NULL) {
+				IOLog("MiniIOSurface: cannot map state page for %u bytes\n", alloc);
+				s->release();
+				*error = kIOReturnNoMemory;
+				return NULL;
+			}
+			s->kbase = (uint8_t *) s->stateMap->getVirtualAddress();
+		} else {
+			s->kbase = (uint8_t *) buf->getBytesNoCopy();
+		}
 	}
 	s->values = OSDictionary::withCapacity(4);
-	s->kpixels = s->kbase + PAGE_SIZE;
+	s->kpixels = (!s->memoryPageable && wrapped == NULL) ? (s->kbase + PAGE_SIZE) : NULL;
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
@@ -1588,6 +1890,11 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn trapUnsupported(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn methodSetBridgedKeys(const uint8_t * in, size_t inSize);
 	MiniSharedEvent * copyEvent(mach_port_name_t name);
+	static MiniSharedEvent * copyEventInTask(task_t task, mach_port_name_t name);
+public:
+	static IOReturn waitSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS);
+	static IOReturn signalSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t value);
+private:
 	IOReturn mapEvent(MiniSharedEvent * event, uint64_t * address);
 	IOReturn methodEventCreate(IOExternalMethodArguments * args);
 	IOReturn methodEventMap(IOExternalMethodArguments * args);
@@ -2340,10 +2647,10 @@ IOSurfaceRootUserClient::methodSetBridgedKeys(const uint8_t * in, size_t inSize)
 	OSObject * obj;
 	OSArray * keys;
 
-	if (inSize <= 12) {
+	if (inSize <= VALUE_HEADER) {
 		return kIOReturnBadArgument;
 	}
-	obj = unserialize(in + 12, inSize - 12);
+	obj = unserialize(in + VALUE_HEADER, inSize - VALUE_HEADER);
 	keys = OSDynamicCast(OSArray, obj);
 	if (keys == NULL) {
 		OSSafeReleaseNULL(obj);
@@ -2771,12 +3078,12 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 /* IOSurfaceSharedEvent (MiniSharedEvent above) */
 
 MiniSharedEvent *
-IOSurfaceRootUserClient::copyEvent(mach_port_name_t name)
+IOSurfaceRootUserClient::copyEventInTask(task_t task, mach_port_name_t name)
 {
 	OSObject * obj = NULL;
 	MiniSharedEvent * event;
 
-	if (copyObjectForPortNameInTask(fTask, name, &obj) != kIOReturnSuccess) {
+	if (task == TASK_NULL || copyObjectForPortNameInTask(task, name, &obj) != kIOReturnSuccess) {
 		return NULL;
 	}
 	event = OSDynamicCast(IOSurfaceSendRight, obj);
@@ -2785,6 +3092,12 @@ IOSurfaceRootUserClient::copyEvent(mach_port_name_t name)
 		return NULL;
 	}
 	return event;
+}
+
+MiniSharedEvent *
+IOSurfaceRootUserClient::copyEvent(mach_port_name_t name)
+{
+	return copyEventInTask(fTask, name);
 }
 
 /* The event's page, read-only, in this client's task (kept until the client goes): its value's address there. */
@@ -3093,10 +3406,12 @@ IOSurfaceRootUserClient::forgetEventWaits(void)
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+IOSurfaceRootUserClient::signalSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t value)
 {
-	MiniSharedEvent * event = copyEvent((mach_port_name_t) (uintptr_t) p1);
-	uint64_t value = (uint64_t) p2;
+	if (gEventLock == NULL) {
+		return kIOReturnNotReady;
+	}
+	MiniSharedEvent * event = copyEventInTask(task, portName);
 
 	if (event == NULL) {
 		return kIOReturnBadArgument;
@@ -3111,16 +3426,19 @@ IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void *
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+IOSurfaceRootUserClient::waitSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS)
 {
-	MiniSharedEvent * event = copyEvent((mach_port_name_t) (uintptr_t) p1);
-	uint64_t target = (uint64_t) p2, ms = (uint64_t) p3, deadline;
+	if (gEventLock == NULL) {
+		return kIOReturnNotReady;
+	}
+	MiniSharedEvent * event = copyEventInTask(task, portName);
+	uint64_t deadline;
 	IOReturn ret = kIOReturnSuccess;
 
 	if (event == NULL) {
 		return kIOReturnBadArgument;
 	}
-	clock_interval_to_deadline((uint32_t) MIN(ms, 0xffffffffull), kMillisecondScale, &deadline);
+	clock_interval_to_deadline((uint32_t) MIN(timeoutMS, 0xffffffffull), kMillisecondScale, &deadline);
 	IOLockLock(gEventLock);
 	while (*event->ev->value < target) {
 		int r = IOLockSleepDeadline(gEventLock, (event_t) event, deadline, THREAD_ABORTSAFE);
@@ -3135,6 +3453,30 @@ IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p
 	return ret;
 }
 
+IOReturn
+MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS)
+{
+	return IOSurfaceRootUserClient::waitSharedEventInTask(task, portName, target, timeoutMS);
+}
+
+IOReturn
+MiniIOSurfaceSignalSharedEvent(task_t task, mach_port_name_t portName, uint64_t value)
+{
+	return IOSurfaceRootUserClient::signalSharedEventInTask(task, portName, value);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	return signalSharedEventInTask(fTask, (mach_port_name_t) (uintptr_t) p1, (uint64_t) p2);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	return waitSharedEventInTask(fTask, (mach_port_name_t) (uintptr_t) p1, (uint64_t) p2, (uint64_t) p3);
+}
+
 /* The bridged values off surface P1; its values seed, changed or not, to P2. */
 IOReturn
 IOSurfaceRootUserClient::trapRemoveBridgedValues(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
@@ -3146,21 +3488,29 @@ IOSurfaceRootUserClient::trapRemoveBridgedValues(void * p1, void * p2, void * p3
 
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
-	if (ref != NULL && ref->surface->values != NULL) {
+	if (ref != NULL) {
 		MiniIOSurface * s = ref->surface;
 		bool removed = false;
 
-		for (unsigned i = 0; gBridgedKeys != NULL && i < gBridgedKeys->getCount(); i++) {
-			OSString * key = OSDynamicCast(OSString, gBridgedKeys->getObject(i));
+		if (s->values != NULL) {
+			for (unsigned i = 0; gBridgedKeys != NULL && i < gBridgedKeys->getCount(); i++) {
+				OSString * key = OSDynamicCast(OSString, gBridgedKeys->getObject(i));
 
-			if (key != NULL && s->values->getObject(key) != NULL) {
-				s->values->removeObject(key);
-				removed = true;
+				if (key != NULL && s->values->getObject(key) != NULL) {
+					s->values->removeObject(key);
+					removed = true;
+				}
+			}
+			if (removed) {
+				s->updateValuesState();
 			}
 		}
-		if (removed) {
-			s->updateValuesState();
-		}
+		/*
+		 * iOS 27 24B119 _IOSurfaceClientRemoveCoreVideoBridgedValues takes trap 8 without calling
+		 * trap 9 whenever its local values cache is invalid or contains a bridged key; clear the
+		 * bulk attachments too so pooled surfaces shed stale color/YCbCr/alpha metadata on reuse.
+		 */
+		bzero(s->shared()->attachments, sizeof(s->shared()->attachments));
 		seed = s->shared()->valuesSeed;
 	}
 	IOLockUnlock(gSurfaceLock);
@@ -3278,7 +3628,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 void
 MiniIOSurfaceSyncForCPU(MiniIOSurface * s)
 {
-	if (s == NULL || s->kpixels == NULL || s->info.allocSize == 0) {
+	if (s == NULL || s->info.allocSize == 0 || (s->kpixels == NULL && !s->memoryPageable)) {
 		return;
 	}
 	const uint32_t d = os_atomic_load(&s->drawn, acquire);
@@ -3293,7 +3643,9 @@ MiniIOSurfaceSyncForCPU(MiniIOSurface * s)
 	if (!MiniIOSurfaceDrawn(s, 0)) {
 		return;
 	}
-	surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
+	if (!surfaceFlushPixelsInternal(s)) {
+		return;
+	}
 	os_atomic_store(&s->cpuSyncedRing[0], r0, release);
 	os_atomic_store(&s->cpuSyncedRing[1], r1, release);
 	os_atomic_store(&s->cpuSynced, d, release);
@@ -3333,8 +3685,8 @@ surfaceSyncWithGPU(MiniIOSurface * s)
 			return;         /* (a GPU that does not answer: the rows as they are, as before) */
 		}
 	}
-	if (s->kpixels != NULL) {
-		surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
+	if (!surfaceFlushPixelsInternal(s)) {
+		return;
 	}
 	os_atomic_store(&s->cpuSyncedRing[0], r0, release);
 	os_atomic_store(&s->cpuSyncedRing[1], r1, release);
@@ -3383,11 +3735,16 @@ IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, 
 			s = ref->surface;
 			s->retain();
 			beforeSeed = os_atomic_load(&s->shared()->seed, acquire);
-			canClean = s->kpixels != NULL && s->snapshot == NULL && s->info.allocSize != 0;
+			canClean = (s->kpixels != NULL || (s->memoryPageable && s->client == NULL && s->memory != NULL)) &&
+			    s->snapshot == NULL && s->info.allocSize != 0;
 		}
 		IOLockUnlock(gSurfaceLock);
 		if (canClean) {
-			surfaceMemoryClean(s->kpixels, (vm_size_t) s->info.allocSize);
+			if (s->kpixels != NULL) {
+				surfaceMemoryClean(s->kpixels, (vm_size_t) s->info.allocSize);
+			} else {
+				canClean = surfaceMemoryCleanDescriptor(s->memory, PAGE_SIZE, (vm_size_t) s->info.allocSize);
+			}
 		}
 		IOReturn ret = lockCommon(sid, options, seedOut, false, canClean, beforeSeed);
 		if (s != NULL) {

@@ -96,16 +96,47 @@ printed_has(const char *text)
 	return strstr(printed, text) != NULL;
 }
 
+/* Full kev_post_msg payload capture (fakekernel.c caps fake_last_event_data at 512 bytes) */
+static uint8_t captured_event_data[1024];
+static uint32_t captured_event_length;
+static uint32_t captured_dv1_length;
+static uint64_t fake_continuous_ns;
+
+uint64_t
+mach_continuous_time(void)
+{
+	return fake_continuous_ns != 0 ? fake_continuous_ns : mach_absolute_time();
+}
+
+static int
+test_kev_post_msg(struct kev_msg *message)
+{
+	captured_event_length = 0;
+	captured_dv1_length = message->dv[1].data_length;
+	for (unsigned i = 0; i < 5 && message->dv[i].data_length != 0; i++) {
+		uint32_t n = message->dv[i].data_length;
+
+		if (n > sizeof(captured_event_data) - captured_event_length) {
+			n = (uint32_t)(sizeof(captured_event_data) - captured_event_length);
+		}
+		memcpy(captured_event_data + captured_event_length, message->dv[i].data_ptr, n);
+		captured_event_length += n;
+	}
+	return kev_post_msg(message);
+}
+
 /* (the fake kernel's get and set are the sysctls' helpers; the driver has its own) */
 #include <sys/board/input.h>                  /* (before printf is the test's: they name it in a format attribute) */
 #include <sys/board/net.h>
 #define get apple80211_get
 #define set apple80211_set
 #define printf driver_printf
+#define kev_post_msg test_kev_post_msg
 #include "board/apple80211.c"
 #undef get
 #undef set
 #undef printf
+#undef kev_post_msg
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -927,6 +958,247 @@ nss_and_power_debug(void)
 	CHECK(request(false, 115, NULL, 2568, NULL) == 0, "POWER_DEBUG_INFO NULL data");
 }
 
+/*
+ * Wave 5A-1: iOS 27 EVENT_ASSOC_DONE 0x21c inline payload (offsets 0x210/0x214/0x218)
+ * and SCAN_RESULT / CURRENT_NETWORK +0x8d0 continuous-clock nanosecond timestamp.
+ */
+static void
+assoc_done_and_scan_timestamp(void)
+{
+	static const struct {
+		int status;
+		uint32_t expected;
+		const char *label;
+	} cases[] = {
+		{ 0,         1u,  "success" },
+		{ EAUTH,     21u, "bad-PMK (EAUTH)" },
+		{ ETIMEDOUT, 9u,  "timeout (ETIMEDOUT)" },
+		{ EIO,       2u,  "other error (EIO)" },
+	};
+	struct apple80211req answered;
+
+	/* 1. EVENT_ASSOC_DONE carries 0x21c-byte payload with +0x210=0, +0x214=result, +0x218=1 */
+	join_by_darwin = true;
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint32_t outcome = 0xffffffffu, result = 0xffffffffu, present = 0xffffffffu;
+		const uint8_t *payload;
+
+		memset(captured_event_data, 0xaa, sizeof(captured_event_data));
+		captured_event_length = 0;
+		captured_dv1_length = 0;
+		hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, cases[i].status);
+
+		CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE, "%s: event 9 posted", cases[i].label);
+		CHECK(captured_dv1_length == ASSOC_DONE_LENGTH && ASSOC_DONE_LENGTH == 0x21cu,
+		    "%s: dv[1] length is 0x21c (got %#x)", cases[i].label, captured_dv1_length);
+		CHECK(captured_event_length == 16u + ASSOC_DONE_LENGTH,
+		    "%s: total event length is 16 + 0x21c (got %u)", cases[i].label, captured_event_length);
+		CHECK(memcmp(captured_event_data, "en0", 4) == 0, "%s: interface name prefix en0", cases[i].label);
+
+		payload = captured_event_data + 16u;
+		for (unsigned b = 0; b < ASSOC_DONE_OFF_OUTCOME; b++) {
+			CHECK(payload[b] == 0u, "%s: byte %#x not zero (0x%02x)", cases[i].label, b, payload[b]);
+		}
+		memcpy(&outcome, payload + ASSOC_DONE_OFF_OUTCOME, sizeof(outcome));
+		memcpy(&result, payload + ASSOC_DONE_OFF_RESULT, sizeof(result));
+		memcpy(&present, payload + ASSOC_DONE_OFF_PRESENT, sizeof(present));
+		CHECK(outcome == 0u, "%s: +0x210 outcome=%u (expected 0)", cases[i].label, outcome);
+		CHECK(result == cases[i].expected, "%s: +0x214 result=%u (expected %u)", cases[i].label, result, cases[i].expected);
+		CHECK(present == 1u, "%s: +0x218 present=%u (expected 1)", cases[i].label, present);
+
+		CHECK(request(false, 21, NULL, 0, &answered) == 0 && (uint32_t)answered.req_val == cases[i].expected,
+		    "%s: ASSOCIATE_RESULT matches (%d)", cases[i].label, answered.req_val);
+	}
+
+	/* Kernel-initiated join must still NOT emit EVENT_ASSOC_DONE */
+	{
+		unsigned before = fake_events;
+
+		join_by_darwin = false;
+		hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, 0);
+		CHECK(fake_events == before, "non-Darwin join must not post EVENT_ASSOC_DONE");
+		join_by_darwin = true;
+	}
+
+	/* 2. SCAN_RESULT (11) & CURRENT_NETWORK (103): iOS 27 2280-byte buffer gets +0x8d0 continuous ns timestamp */
+	{
+		uint8_t buf27[2280];
+		uint64_t ts = 0;
+		struct hakios_sta_bss bss0 = network("home", false);
+		struct hakios_sta_bss bss1 = network("old", false);
+
+		bss0.age_ms = 2500u;
+		bss1.age_ms = 5000u;
+		heard[0] = bss0;
+		heard[1] = bss1;
+		heard_n = 2;
+
+		/* Normal case: 120s continuous uptime - 2.5s age = 117.5s in ns */
+		fake_continuous_ns = 120000000000ull;
+		memset(buf27, FILL, sizeof(buf27));
+		((struct apple80211_scan_result *)buf27)->elements_length = 1024;
+		CHECK(request(false, 11, buf27, sizeof(buf27), NULL) == 0, "2280B SCAN_RESULT given");
+		memcpy(&ts, buf27 + SCAN_RESULT_27_TIMESTAMP, sizeof(ts));
+		CHECK(ts == 120000000000ull - 2500ull * NSEC_PER_MSEC,
+		    "SCAN_RESULT +0x8d0 timestamp=%llu (expected %llu)",
+		    (unsigned long long)ts, (unsigned long long)(120000000000ull - 2500ull * NSEC_PER_MSEC));
+		CHECK(untouched(buf27, SCAN_RESULT_27_TIMESTAMP + sizeof(uint64_t), sizeof(buf27)),
+		    "bytes after +0x8d8 untouched");
+
+		/* Underflow clamp: age > continuous clock clamps cleanly to 0 */
+		fake_continuous_ns = 500000000ull;
+		memset(buf27, FILL, sizeof(buf27));
+		((struct apple80211_scan_result *)buf27)->elements_length = 1024;
+		CHECK(request(false, 11, buf27, sizeof(buf27), NULL) == 0, "2280B SCAN_RESULT old BSS given");
+		memcpy(&ts, buf27 + SCAN_RESULT_27_TIMESTAMP, sizeof(ts));
+		CHECK(ts == 0ull, "age > continuous clock must clamp to 0 (got %llu)", (unsigned long long)ts);
+
+		/* CURRENT_NETWORK (103) also populates +0x8d0 when joined */
+		state.phase = HAKIOS_STA_JOINED;
+		state.bss = bss0;
+		fake_continuous_ns = 90000000000ull;
+		memset(buf27, FILL, sizeof(buf27));
+		((struct apple80211_scan_result *)buf27)->elements_length = 1024;
+		CHECK(request(false, 103, buf27, sizeof(buf27), NULL) == 0, "2280B CURRENT_NETWORK given");
+		memcpy(&ts, buf27 + SCAN_RESULT_27_TIMESTAMP, sizeof(ts));
+		CHECK(ts == 90000000000ull - 2500ull * NSEC_PER_MSEC,
+		    "CURRENT_NETWORK +0x8d0 timestamp=%llu", (unsigned long long)ts);
+
+		/* Short buffer (< 0x8d8) must NOT write at +0x8d0 */
+		memset(buf27, FILL, sizeof(buf27));
+		((struct apple80211_scan_result *)buf27)->elements_length = 1024;
+		CHECK(request(false, 103, buf27, SCAN_RESULT_27_TIMESTAMP + 7u, NULL) == 0, "short 2263B buffer");
+		CHECK(untouched(buf27, SCAN_RESULT_27_TIMESTAMP, sizeof(buf27)),
+		    "short buffer must not touch +0x8d0");
+		fake_continuous_ns = 0;
+	}
+}
+
+/*
+ * APPLE80211_IOC_BEACON_CACHE (ioctl 390 / 0x186):
+ * Verified from iOS 27 (24B119) IO80211::_Apple80211GetBeaconCache -> helper 0x28c7b64bc:
+ * loops SIOCGA80211 type=390 with a 2280-byte buffer (elements_length=2048 pre-filled each call)
+ * one entry per call until non-zero errno (EIO), reading +0x8d0 continuous-clock ns TIMESTAMP.
+ */
+static void
+beacon_cache(void)
+{
+	uint8_t buf27[2280];
+	struct apple80211_scan_result *res = (struct apple80211_scan_result *)buf27;
+	uint64_t ts = 0;
+
+	/* 1. type_name(390) reports BEACON_CACHE */
+	CHECK(strcmp(type_name(390), "BEACON_CACHE") == 0, "type_name(390)=%s", type_name(390));
+
+	/* 2. Empty cache returns EIO and leaves cursor at 0 */
+	heard_n = 0;
+	memset(buf27, FILL, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == EIO, "empty cache returns EIO");
+	CHECK(beacon_cache_next == 0u, "empty cache leaves cursor at 0 (got %u)", beacon_cache_next);
+
+	/* 3. Populated cache: 3 BSS entries with distinct ages, SSIDs, BSSIDs, IEs */
+	heard[0] = network("alpha", false);
+	heard[0].bssid[5] = 0x11;
+	heard[0].frequency = 5180;
+	heard[0].rssi = -52;
+	heard[0].age_ms = 1200u;
+
+	heard[1] = network("beta", false);
+	heard[1].bssid[5] = 0x22;
+	heard[1].frequency = 2437;
+	heard[1].rssi = -67;
+	heard[1].age_ms = 4500u;
+
+	heard[2] = network("gamma", false);
+	heard[2].bssid[5] = 0x33;
+	heard[2].frequency = 5500;
+	heard[2].rssi = -78;
+	heard[2].age_ms = 9000u;
+	heard_n = 3;
+
+	/* First full enumeration: mirrors IO80211's bzero(2280) + elements_length=2048 loop */
+	fake_continuous_ns = 5000000000ull;     /* 5.0 s: entries 0,1 normal; entry 2 (9.0 s age) clamps to 0 */
+	for (unsigned i = 0; i < 3; i++) {
+		uint64_t age_ns = (uint64_t)heard[i].age_ms * NSEC_PER_MSEC;
+		uint64_t expected_ts = fake_continuous_ns > age_ns ? fake_continuous_ns - age_ns : 0ull;
+
+		memset(buf27, FILL, sizeof(buf27));
+		res->elements_length = 2048;    /* iOS 27 IO80211 sets *(uint16_t *)(buf + 0x8a) = 2048 */
+		CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == 0, "pass 1 entry %u returned", i);
+		CHECK(res->version == 1 && res->ssid_length == heard[i].ssid_length &&
+		    memcmp(res->ssid, heard[i].ssid, heard[i].ssid_length) == 0,
+		    "pass 1 entry %u SSID mismatch", i);
+		CHECK(memcmp(res->bssid, heard[i].bssid, 6) == 0 && res->rssi == heard[i].rssi &&
+		    res->age_ms == heard[i].age_ms && res->elements_length == heard[i].elements_length,
+		    "pass 1 entry %u metadata mismatch (rssi=%d age=%u ie=%u)", i, res->rssi, res->age_ms,
+		    res->elements_length);
+		memcpy(&ts, buf27 + SCAN_RESULT_27_TIMESTAMP, sizeof(ts));
+		CHECK(ts == expected_ts, "pass 1 entry %u +0x8d0 ts=%llu (expected %llu)", i,
+		    (unsigned long long)ts, (unsigned long long)expected_ts);
+		CHECK(untouched(buf27, SCAN_RESULT_27_TIMESTAMP + sizeof(uint64_t), sizeof(buf27)),
+		    "pass 1 entry %u bytes after +0x8d8 untouched", i);
+	}
+	/* End-of-list returns EIO and resets cursor to 0 */
+	memset(buf27, FILL, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == EIO, "pass 1 end returns EIO");
+	CHECK(beacon_cache_next == 0u, "cursor reset to 0 after EIO (got %u)", beacon_cache_next);
+
+	/* 4. Second immediate enumeration WITHOUT HAKIOS_STA_SCAN_DONE succeeds from entry 0 */
+	for (unsigned i = 0; i < 3; i++) {
+		memset(buf27, 0, sizeof(buf27));
+		res->elements_length = 2048;
+		CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == 0, "pass 2 entry %u returned", i);
+		CHECK(memcmp(res->bssid, heard[i].bssid, 6) == 0, "pass 2 entry %u BSSID matches", i);
+	}
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == EIO, "pass 2 end returns EIO");
+
+	/* 5. Cursor independence from SCAN_RESULT (11) */
+	memset(buf27, 0, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 11, buf27, sizeof(buf27), NULL) == 0 && res->bssid[5] == 0x11,
+	    "SCAN_RESULT starts at entry 0");
+	memset(buf27, 0, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == 0 && res->bssid[5] == 0x11,
+	    "BEACON_CACHE independent of SCAN_RESULT (starts at entry 0)");
+	memset(buf27, 0, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 11, buf27, sizeof(buf27), NULL) == 0 && res->bssid[5] == 0x22,
+	    "SCAN_RESULT resumes at entry 1");
+	memset(buf27, 0, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == 0 && res->bssid[5] == 0x22,
+	    "BEACON_CACHE resumes at entry 1");
+
+	/* 6. HAKIOS_STA_SCAN_DONE resets beacon_cache_next mid-iteration back to entry 0 */
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	CHECK(beacon_cache_next == 0u && result_next == 0u, "SCAN_DONE resets both cursors");
+	memset(buf27, 0, sizeof(buf27));
+	res->elements_length = 2048;
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == 0 && res->bssid[5] == 0x11,
+	    "BEACON_CACHE restarts at entry 0 after SCAN_DONE");
+
+	/* 7. Bounds safety: < 0x8d8 skips timestamp, tiny 64B buffer never overruns, NULL req_data safe */
+	memset(buf27, FILL, sizeof(buf27));
+	res->elements_length = 1024;
+	CHECK(request(false, 390, buf27, SCAN_RESULT_27_TIMESTAMP + 7u, NULL) == 0, "short 2263B buffer ok");
+	CHECK(res->bssid[5] == 0x22 && untouched(buf27, SCAN_RESULT_27_TIMESTAMP, sizeof(buf27)),
+	    "short 2263B buffer did not write +0x8d0");
+
+	memset(buf27, FILL, sizeof(buf27));
+	CHECK(request(false, 390, buf27, 64u, NULL) == 0, "tiny 64B buffer ok");
+	CHECK(res->version == 1 && untouched(buf27, 64u, sizeof(buf27)),
+	    "tiny 64B buffer did not write past req_len");
+
+	/* Cursor is now at 3 -> EIO resets to 0; then NULL req_data succeeds safely on entry 0 */
+	CHECK(request(false, 390, buf27, sizeof(buf27), NULL) == EIO, "end after bounds tests returns EIO");
+	CHECK(request(false, 390, NULL, sizeof(buf27), NULL) == 0 && beacon_cache_next == 1u,
+	    "NULL req_data handled safely without crashing");
+	fake_continuous_ns = 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -938,6 +1210,7 @@ main(int argc, char **argv)
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
 		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
 		{ "driver_name", driver_name }, { "join_ios27_abi", join_ios27_abi }, { "nss_and_power_debug", nss_and_power_debug },
+		{ "assoc_done_and_scan_timestamp", assoc_done_and_scan_timestamp }, { "beacon_cache", beacon_cache },
 	};
 
 	if (argc < 2) {

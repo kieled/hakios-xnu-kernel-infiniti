@@ -385,7 +385,11 @@ void uio_setoffset(struct uio *uio, off_t offset) { uio->offset = offset; }
 void
 uio_setresid(struct uio *uio, user_ssize_t resid)
 {
-	uio->base -= (size_t)resid - uio->resid;
+	if ((size_t)resid >= uio->resid) {
+		uio->base -= (size_t)resid - uio->resid;
+	} else {
+		uio->base += uio->resid - (size_t)resid;
+	}
 	uio->resid = (size_t)resid;
 }
 

@@ -104,7 +104,7 @@ void
 hakios_net_input(const uint8_t *frame, size_t length)
 {
 	pthread_mutex_lock(&g_mock_lock);
-	g_net_rx_count++;
+	__atomic_fetch_add(&g_net_rx_count, 1u, __ATOMIC_ACQ_REL);
 	if (length <= sizeof(g_net_last_rx)) {
 		memcpy(g_net_last_rx, frame, length);
 		g_net_last_rx_len = length;
@@ -587,6 +587,7 @@ struct sim_chip {
 	bool                scan_started;
 	bool                scan_skip_started;
 	bool                scan_inject_stale_first;
+	uint32_t            start_scan_count;
 	uint32_t            scan_done_ev_type;
 	uint32_t            scan_done_reason;
 	uint32_t            last_scan_id;
@@ -1403,6 +1404,7 @@ sim_handle_wmi(struct sim_chip *s, const uint8_t *pay, uint32_t len)
 		} else if (c && sz >= 4u) {
 			scan_id = wmi_get(c, 0u);
 		}
+		__atomic_fetch_add(&s->start_scan_count, 1u, __ATOMIC_ACQ_REL);
 		__atomic_store_n(&s->scan_started, true, __ATOMIC_RELEASE);
 
 		if (s->scan_inject_stale_first && scan_id > 1u) {
@@ -1866,7 +1868,7 @@ sim_process_dp_tcl(struct sim_chip *s)
 			}
 		} else {
 			sim_post_tx_comp(s, cookie, iova);
-			s->data_tx_count++;
+			__atomic_fetch_add(&s->data_tx_count, 1u, __ATOMIC_ACQ_REL);
 			if (len <= sizeof(s->last_tx_frame)) {
 				memcpy(s->last_tx_frame, frame, len);
 				s->last_tx_len = len;
@@ -3266,6 +3268,197 @@ scenario_sn4_idle_and_activity_scaling(void)
 	sim_teardown();
 }
 
+/* ---- Scenario 12: Post-join scan grace, associated scan WMI params, & TX drain during active scan */
+
+struct assoc_scan_thr_arg {
+	struct hakios_sta_scan scan;
+	int                    rc;
+};
+
+static void *
+assoc_scan_worker(void *arg)
+{
+	struct assoc_scan_thr_arg *a = (struct assoc_scan_thr_arg *)arg;
+
+	a->rc = g_sta_ops->scan(&a->scan);
+	return NULL;
+}
+
+static void
+count_heard_cb(const struct hakios_sta_bss *bss __unused, void *ctx)
+{
+	uint32_t *n = (uint32_t *)ctx;
+
+	(*n)++;
+}
+
+static void
+sim_release_held_scan(struct sim_chip *s)
+{
+	struct peach_wmi_writer wr;
+	uint8_t *evbuf = s->wmi_ev_scratch;
+	uint8_t *ev;
+
+	pthread_mutex_lock(&s->lock);
+	wmi_begin(&wr, evbuf, sizeof(s->wmi_ev_scratch), PEACH_WMI_EVT_SCAN);
+	ev = wmi_struct(&wr, PEACH_WMI_TAG_SCAN_EVENT, 6u);
+	wmi_put(ev, 0u, PEACH_WMI_SCAN_EV_COMPLETED);
+	wmi_put(ev, 1u, PEACH_WMI_SCAN_REASON_COMPLETED);
+	wmi_put(ev, 4u, s->last_scan_id);
+	sim_send_wmi(s, evbuf, wmi_end(&wr), 0u);
+	pthread_mutex_unlock(&s->lock);
+}
+
+static void
+scenario_assoc_scan_tx_drain_and_grace(void)
+{
+	struct hakios_pcie_ep ep;
+	struct hakios_sta_scan scan;
+	struct hakios_sta_join join;
+	uint32_t scans_before, heard_cnt = 0u;
+
+	sim_setup();
+	memset(&ep, 0, sizeof(ep));
+	g_sim->echo_data_rx = true;
+
+	peach_wifi_attach_early_en0();
+	CHECK(peach_wifi_start(&ep, false), "peach_wifi_start(full) failed");
+
+	/* Initial unassociated scan populates fresh 2.4 GHz + 5 GHz scan cache */
+	memset(&scan, 0, sizeof(scan));
+	scan.passive = false;
+	CHECK(g_sta_ops->scan(&scan) == 0, "initial unassociated scan failed");
+	CHECK(g_sim->last_scan_min_rest == 20u && g_sim->last_scan_max_rest == 40u,
+	    "unassociated scan rest times wrong (%u/%u)",
+	    g_sim->last_scan_min_rest, g_sim->last_scan_max_rest);
+
+	/* Join PeachOpen5G (5180 MHz) */
+	memset(&join, 0, sizeof(join));
+	memcpy(join.ssid, "PeachOpen5G", 11u);
+	join.ssid_length = 11u;
+	join.security = HAKIOS_STA_OPEN;
+	CHECK(g_sta_ops->join(&join) == 0, "open join failed");
+	CHECK(g_st->joined && g_st->joined_us > 0ULL, "joined_us not recorded on join");
+
+	/* 12a. Post-join grace: non-directed background scan within 5 s returns cached BSSes without WMI_START_SCAN */
+	scans_before = __atomic_load_n(&g_sim->start_scan_count, __ATOMIC_ACQUIRE);
+	memset(&scan, 0, sizeof(scan));
+	scan.passive = false;
+	scan.frequencies[0] = 5180u;
+	scan.frequencies[1] = 5200u;
+	scan.frequency_count = 2u;
+	CHECK(g_sta_ops->scan(&scan) == 0, "post-join grace scan failed");
+	CHECK(__atomic_load_n(&g_sim->start_scan_count, __ATOMIC_ACQUIRE) == scans_before,
+	    "post-join grace must skip WMI_START_SCAN (before=%u after=%u)",
+	    scans_before, __atomic_load_n(&g_sim->start_scan_count, __ATOMIC_ACQUIRE));
+	CHECK(logged("peach: scan grace rc=0"), "missing concise scan grace log");
+	g_sta_ops->heard(count_heard_cb, &heard_cnt);
+	CHECK(heard_cnt == 3u, "cached BSSes not preserved during grace (heard=%u)", heard_cnt);
+
+	/* 12b. Directed scan (ssid_length > 0) MUST bypass grace & use associated WMI params + dwell cap */
+	memset(&scan, 0, sizeof(scan));
+	scan.passive = false;
+	scan.dwell_ms = 120u;
+	memcpy(scan.ssid, "HiddenNet", 9u);
+	scan.ssid_length = 9u;
+	CHECK(g_sta_ops->scan(&scan) == 0, "directed associated scan failed");
+	CHECK(__atomic_load_n(&g_sim->start_scan_count, __ATOMIC_ACQUIRE) == scans_before + 1u,
+	    "directed scan must bypass post-join grace");
+	CHECK(g_sim->last_scan_min_rest == 50u && g_sim->last_scan_max_rest == 250u &&
+	    g_sim->last_scan_dwell_active == PEACH_STA_ASSOC_ACTIVE_DWELL_MS,
+	    "associated active scan WMI params wrong (min_rest=%u max_rest=%u dwell=%u)",
+	    g_sim->last_scan_min_rest, g_sim->last_scan_max_rest, g_sim->last_scan_dwell_active);
+
+	/* 12c. Non-directed scan for an uncached frequency MUST bypass grace */
+	memset(&scan, 0, sizeof(scan));
+	scan.passive = false;
+	scan.frequencies[0] = 5745u;
+	scan.frequency_count = 1u;
+	CHECK(g_sta_ops->scan(&scan) == 0, "uncached-freq associated scan failed");
+	CHECK(__atomic_load_n(&g_sim->start_scan_count, __ATOMIC_ACQUIRE) == scans_before + 2u,
+	    "uncached frequency scan must bypass post-join grace");
+
+	/* 12d. Past 5 s grace window: non-directed passive scan runs on HW with capped dwell & assoc rest times */
+	g_st->joined_us -= (PEACH_STA_POST_JOIN_GRACE_US + 1000000ULL);
+	memset(&scan, 0, sizeof(scan));
+	scan.passive = true;
+	scan.dwell_ms = 200u;
+	CHECK(g_sta_ops->scan(&scan) == 0, "post-grace passive associated scan failed");
+	CHECK(__atomic_load_n(&g_sim->start_scan_count, __ATOMIC_ACQUIRE) == scans_before + 3u,
+	    "post-grace scan must execute on hardware");
+	CHECK(g_sim->last_scan_min_rest == 50u && g_sim->last_scan_max_rest == 250u &&
+	    g_sim->last_scan_dwell_passive == PEACH_STA_ASSOC_PASSIVE_DWELL_MS,
+	    "associated passive scan WMI params wrong (min_rest=%u max_rest=%u pass_dwell=%u)",
+	    g_sim->last_scan_min_rest, g_sim->last_scan_max_rest, g_sim->last_scan_dwell_passive);
+
+	/* 12e. TX queue MUST drain & RX MUST deliver DURING an active blocking peach_sta_do_scan() wait loop */
+	{
+		struct assoc_scan_thr_arg arg;
+		pthread_t t_scan;
+		uint32_t tx_before, rx_before, i;
+
+		memset(&arg, 0, sizeof(arg));
+		arg.scan.passive = false;
+		arg.scan.dwell_ms = 80u;
+		arg.rc = -1;
+
+		__atomic_store_n(&g_sim->scan_started, false, __ATOMIC_RELEASE);
+		g_sim->hold_scan_done = true;
+
+		CHECK(pthread_create(&t_scan, NULL, assoc_scan_worker, &arg) == 0,
+		    "spawn blocking associated scan");
+		WAIT_FOR(__atomic_load_n(&g_sim->scan_started, __ATOMIC_ACQUIRE), 2000);
+		CHECK(__atomic_load_n(&g_sim->scan_started, __ATOMIC_ACQUIRE),
+		    "blocking associated scan did not start");
+
+		tx_before = __atomic_load_n(&g_sim->data_tx_count, __ATOMIC_ACQUIRE);
+		rx_before = __atomic_load_n(&g_net_rx_count, __ATOMIC_ACQUIRE);
+
+		/* Enqueue 4 en0 frames (e.g. DHCPDISCOVER/DHCPREQUEST/ARP) while scan is blocked */
+		for (i = 0u; i < 4u; i++) {
+			uint8_t pkt[64];
+			struct fake_mbuf mbuf;
+
+			memset(pkt, 0, sizeof(pkt));
+			memcpy(pkt + 0u, g_sim->aps[0].bssid, 6u);
+			memcpy(pkt + 6u, g_net_link->address, 6u);
+			pkt[12] = 0x08u;
+			pkt[13] = 0x00u;
+			pkt[14] = (uint8_t)(0x40u + i);
+			mbuf.data = pkt;
+			mbuf.length = sizeof(pkt);
+			CHECK(g_net_link->transmit(&mbuf, sizeof(pkt)),
+			    "en0 transmit %u during active scan failed", i);
+		}
+
+		/* Packets MUST be transmitted AND echoed back to en0 BEFORE scan completion is injected! */
+		WAIT_FOR(__atomic_load_n(&g_sim->data_tx_count, __ATOMIC_ACQUIRE) >= tx_before + 4u &&
+		    __atomic_load_n(&g_net_rx_count, __ATOMIC_ACQUIRE) >= rx_before + 4u, 1500);
+		CHECK(__atomic_load_n(&g_sim->data_tx_count, __ATOMIC_ACQUIRE) == tx_before + 4u &&
+		    __atomic_load_n(&g_net_rx_count, __ATOMIC_ACQUIRE) == rx_before + 4u,
+		    "TX/RX starved during active associated scan (tx=%u/%u rx=%u/%u)",
+		    __atomic_load_n(&g_sim->data_tx_count, __ATOMIC_ACQUIRE) - tx_before, 4u,
+		    __atomic_load_n(&g_net_rx_count, __ATOMIC_ACQUIRE) - rx_before, 4u);
+		CHECK(!g_st->ev_scan_done, "scan completed unexpectedly before release");
+
+		/* Now complete the held scan cleanly */
+		sim_release_held_scan(g_sim);
+		pthread_join(t_scan, NULL);
+		g_sim->hold_scan_done = false;
+		CHECK(arg.rc == 0, "held associated scan did not finish with rc=0 (got %d)", arg.rc);
+		CHECK(g_sim->last_scan_min_rest == 50u && g_sim->last_scan_max_rest == 250u &&
+		    g_sim->last_scan_dwell_active == PEACH_STA_ASSOC_ACTIVE_DWELL_MS,
+		    "held associated scan WMI params wrong");
+	}
+
+	/* Verify teardown clears joined_us */
+	CHECK(g_sta_ops->leave() == 0, "leave failed");
+	CHECK(!g_st->joined && g_st->joined_us == 0ULL, "joined_us not cleared on leave");
+
+	peach_wifi_stop();
+	sim_teardown();
+}
+
 /* ---- Scenario runner ------------------------------------------------------------------------------ */
 
 int
@@ -3286,6 +3479,7 @@ main(int argc, char **argv)
 		{ "stage8_rollback_and_teardown_safety", scenario_stage8_rollback_and_teardown_safety },
 		{ "join_path_regressions",              scenario_join_path_regressions },
 		{ "sn4_idle_and_activity_scaling",      scenario_sn4_idle_and_activity_scaling },
+		{ "assoc_scan_tx_drain_and_grace",      scenario_assoc_scan_tx_drain_and_grace },
 	};
 	const size_t n = sizeof(scenarios) / sizeof(scenarios[0]);
 

@@ -2493,7 +2493,7 @@ static struct hakios_qrtr_port qrtr_ports[16];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
-} qrtr_servers[64];
+} qrtr_servers[256];
 static uint32_t qrtr_peer;                      /* the DSP's node; 0: it has not said */
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos;
 static thread_t link_thread_is;

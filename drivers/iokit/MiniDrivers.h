@@ -4,6 +4,7 @@
  * (GenericARMPE) starts them once the registry is up.
  *
  *   MiniIOSurface.cpp              IOSurface: pixel buffers shared between processes
+ *   MiniM2Scaler.cpp               AppleM2ScalerCSCDriver: IOSurface crop/scale/rotate/CSC
  *   MiniIOMobileFramebuffer.cpp    IOMobileFramebuffer: the display (the boot framebuffer)
  *   MiniAppleKeyStore.cpp          AppleKeyStore: the keybag of a device without a passcode
  *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
@@ -15,6 +16,7 @@
 #include <IOKit/IOService.h>
 
 void MiniIOSurfaceStart(IOService * provider);
+void MiniM2ScalerStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
 void MiniAppleKeyStoreStart(void);
 void MiniIONetworkStackStart(void);

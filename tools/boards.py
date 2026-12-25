@@ -1120,7 +1120,8 @@ def load(problems=None):
                          '" are drivers of different GPU generations: a board has one, list the one it has')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
-        if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
+        shift = data.get('screen', {}).get('statusbar_leading_shift', 0)
+        if type(shift) is int and abs(signed_cell(shift)) > 200:
             problems.add(f'{rel} [screen]', 'statusbar_leading_shift is in points: some tens, not hundreds')
         for argument in data.get('boot', {}).get('bootargs', []):
             if not re.fullmatch(r'[A-Za-z0-9_-]+(=\S*)?', argument):
@@ -1624,6 +1625,11 @@ def platforms_text(socs, boards):
     return '\n'.join(out)
 
 
+def signed_cell(value):
+    """Interpret a 32-bit DTS cell value as signed two's-complement int32 (e.g. 0xfffffff1 -> -15)."""
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
 def user_boards_text(socs, boards):
     """user_boards.h: what the libraries injected into Darwin's processes know of each board."""
     out = ['/*',
@@ -1636,13 +1642,14 @@ def user_boards_text(socs, boards):
            '',
            'struct hakios_user_board {',
            '\tconst char *name;',
-           '\tint statusbar_leading_shift;    /* points the status bar\'s leading items move right, past a camera there */',
+           '\tint statusbar_leading_shift;    /* signed points the status bar\'s leading items shift right (+), or outward/left (-) */',
            '};',
            '',
            'static const struct hakios_user_board hakios_user_boards[] = {']
     for name in sorted(boards):
         screen = boards[name].get('screen', {})
-        out.append(f'\t{{ {c_string(name)}, {screen.get("statusbar_leading_shift", 0)} }},')
+        shift = signed_cell(screen.get('statusbar_leading_shift', 0))
+        out.append(f'\t{{ {c_string(name)}, {shift} }},')
     out += ['};',
             '',
             '#endif /* _HAKIOS_BOARDS_H */',

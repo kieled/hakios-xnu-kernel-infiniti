@@ -86,6 +86,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#include "mtlb_llvm35_upgrade.h"
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -519,6 +520,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 /* _MTLDevice answers this one itself (it sends the source to MTLCompilerService); the SDK's headers do not say so */
 @interface _MTLDevice (HakiosMetalSource)
+- (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error;
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error;
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
 @end
 
@@ -2284,7 +2288,9 @@ hm_m2v_missing(const char *class, const char *selector)
  * for a moment, then the lock screen kept only its empty glass container (owner, 12-10). */
 /* (2026-12-12) Weather: on the boot line's metal_procs=Weather since 12-08 (its animated backgrounds); built in here at the
  * owner's word ("it should be built into the image"), the boot line drops it. */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather," HM_POSTERS
+/* (2026-12-25) WidgetRenderer_Default: Home Screen / Lock Screen widget renderer; enabled by default so widgets
+ * render on Metal GPU (metal_not=WidgetRenderer_Default takes it out again). */
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,WidgetRenderer_Default," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
@@ -2496,8 +2502,9 @@ struct hmd_queue {
 	uint32_t pool, max, entries, waiting, consumed, released, other;
 };
 
-/* the layer's pool and its image queue's entries (24A437: CAMetalLayer._priv +0x80 drawables, +0x84/+0x88 maxima, +0x10 the
- * _CAImageQueue: +0x28 entries, +0x30 -> +0x18 the shared header, entries at +0x1e0 of 0xa0 bytes: +0x44 in use, +0x3c mark) */
+/* the layer's pool and its image queue's entries (24A437 & 24B119 binary-verified via dyld_shared_cache QuartzCore:
+ * CAMetalLayer._priv +0x80 drawables, +0x84/+0x88 maxima, +0x10 the _CAImageQueue: +0x28 entries, +0x30 -> +0x18 the
+ * shared header, entries at +0x1e0 of 0xa0 bytes: +0x44 in use, +0x3c mark) */
 static struct hmd_queue
 hmd_queue_of(void *layer)
 {
@@ -2634,8 +2641,19 @@ hmd_store_fixed(MTLRenderPassDescriptor *d)
 	return c;
 }
 
-static void hmd_late_color(id self, SEL cmd, MTLStoreAction a, NSUInteger i) { (void)self; (void)cmd; (void)a; (void)i; atomic_fetch_add(&hmd_late_stores, 1); }
-static void hmd_late_one(id self, SEL cmd, MTLStoreAction a) { (void)self; (void)cmd; (void)a; atomic_fetch_add(&hmd_late_stores, 1); }
+static IMP hmd_orig_late_color, hmd_orig_late_depth, hmd_orig_late_stencil;
+static void hmd_late_color(id self, SEL cmd, MTLStoreAction a, NSUInteger i) {
+	atomic_fetch_add(&hmd_late_stores, 1);
+	if (hmd_orig_late_color != NULL) ((void (*)(id, SEL, MTLStoreAction, NSUInteger))hmd_orig_late_color)(self, cmd, a, i);
+}
+static void hmd_late_depth(id self, SEL cmd, MTLStoreAction a) {
+	atomic_fetch_add(&hmd_late_stores, 1);
+	if (hmd_orig_late_depth != NULL) ((void (*)(id, SEL, MTLStoreAction))hmd_orig_late_depth)(self, cmd, a);
+}
+static void hmd_late_stencil(id self, SEL cmd, MTLStoreAction a) {
+	atomic_fetch_add(&hmd_late_stores, 1);
+	if (hmd_orig_late_stencil != NULL) ((void (*)(id, SEL, MTLStoreAction))hmd_orig_late_stencil)(self, cmd, a);
+}
 static void hmd_late_options(id self, SEL cmd, MTLStoreActionOptions o, NSUInteger i) { (void)self; (void)cmd; (void)o; (void)i; }
 static void hmd_late_options_one(id self, SEL cmd, MTLStoreActionOptions o) { (void)self; (void)cmd; (void)o; }
 
@@ -2788,7 +2806,7 @@ static void hmd_present(id self, SEL cmd) { hmd_presenting(self); ((void (*)(id,
 static void hmd_present_at(id self, SEL cmd, CFTimeInterval t) { hmd_presenting(self); ((void (*)(id, SEL, CFTimeInterval))hmd_orig_present_at)(self, cmd, t); }
 static void hmd_present_after(id self, SEL cmd, CFTimeInterval t) { hmd_presenting(self); ((void (*)(id, SEL, CFTimeInterval))hmd_orig_present_after)(self, cmd, t); }
 
-/* (24A437: CAMetalDrawable._priv +0 the private's count: 2 while the image queue still holds it, 1 when this was the last) */
+/* (24A437 & 24B119: CAMetalDrawable._priv +0 the private's count: 2 while the image queue still holds it, 1 when this was the last) */
 static void
 hmd_dealloc(id self, SEL cmd)
 {
@@ -2905,7 +2923,8 @@ hmd_install(void)
 
 	if (done || layer == Nil || drawable == Nil) return;
 	done = true;
-	hmd_known_build = sysctlbyname("kern.osversion", build, &size, NULL, 0) == 0 && strcmp(build, "24A437") == 0;
+	hmd_known_build = sysctlbyname("kern.osversion", build, &size, NULL, 0) == 0 &&
+	    (strcmp(build, "24A437") == 0 || strcmp(build, "24B119") == 0);
 	hmd_unstick_on = hmd_known_build && !hm_boot_arg_set("m2v_unstick=0");
 	{
 		Ivar a = class_getInstanceVariable(layer, "_priv"), b = class_getInstanceVariable(drawable, "_priv");
@@ -2937,22 +2956,35 @@ hmd_install(void)
 		hm_print("drawables: writes watched (passes %s, blits %s/%s)\n", hmd_orig_rce ? "yes" : "no", hmd_orig_blit_tt ? "yes" : "no",
 		    hmd_orig_blit_bt ? "yes" : "no");
 	}
-	/* (third round) Unknown store actions made stores in hmd_rce; the late setters answered (and counted) instead of forwarded */
+	/* (third round) Unknown store actions made stores in hmd_rce; wrap native NBRenderEncoder late setters when present
+	 * (AdrenoMetal bfb49d4+), or add fallback implementations on older frontends that lack them. */
 	{
 		Class re = objc_getClass("NBRenderEncoder");
-		bool added = false;
+		const char *late_state = "NOT added";
 
 		hmd_store_fix = !hm_boot_arg_set("m2v_unknown_store=0");
 		if (re != Nil) {
-			added = class_addMethod(re, @selector(setColorStoreAction:atIndex:), (IMP)hmd_late_color, "v@:QQ");
-			class_addMethod(re, @selector(setDepthStoreAction:), (IMP)hmd_late_one, "v@:Q");
-			class_addMethod(re, @selector(setStencilStoreAction:), (IMP)hmd_late_one, "v@:Q");
-			class_addMethod(re, @selector(setColorStoreActionOptions:atIndex:), (IMP)hmd_late_options, "v@:QQ");
-			class_addMethod(re, @selector(setDepthStoreActionOptions:), (IMP)hmd_late_options_one, "v@:Q");
-			class_addMethod(re, @selector(setStencilStoreActionOptions:), (IMP)hmd_late_options_one, "v@:Q");
+			Method mc = class_getInstanceMethod(re, @selector(setColorStoreAction:atIndex:));
+
+			if (mc != NULL) {
+				Method md = class_getInstanceMethod(re, @selector(setDepthStoreAction:));
+				Method ms = class_getInstanceMethod(re, @selector(setStencilStoreAction:));
+
+				hmd_orig_late_color = method_setImplementation(mc, (IMP)hmd_late_color);
+				if (md != NULL) hmd_orig_late_depth = method_setImplementation(md, (IMP)hmd_late_depth);
+				if (ms != NULL) hmd_orig_late_stencil = method_setImplementation(ms, (IMP)hmd_late_stencil);
+				late_state = "native (wrapped)";
+			} else if (class_addMethod(re, @selector(setColorStoreAction:atIndex:), (IMP)hmd_late_color, "v@:QQ")) {
+				class_addMethod(re, @selector(setDepthStoreAction:), (IMP)hmd_late_depth, "v@:Q");
+				class_addMethod(re, @selector(setStencilStoreAction:), (IMP)hmd_late_stencil, "v@:Q");
+				class_addMethod(re, @selector(setColorStoreActionOptions:atIndex:), (IMP)hmd_late_options, "v@:QQ");
+				class_addMethod(re, @selector(setDepthStoreActionOptions:), (IMP)hmd_late_options_one, "v@:Q");
+				class_addMethod(re, @selector(setStencilStoreActionOptions:), (IMP)hmd_late_options_one, "v@:Q");
+				late_state = "answered here";
+			}
 		}
 		hm_print("drawables: Unknown store actions %s (m2v_unknown_store=0: not); late setters %s\n",
-		    hmd_store_fix && hmd_orig_rce ? "made stores" : "left as they are", added ? "answered here" : "NOT added");
+		    hmd_store_fix && hmd_orig_rce ? "made stores" : "left as they are", late_state);
 	}
 	{
 		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -4830,6 +4862,77 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
  * takes function by function (bitcodeData). Without the service -- a program run before launchd -- there is no library,
  * and the base's NSError says so. */
+/*
+ * Upgrade legacy LLVM 3.5 / MTLB v2.1-v2.2 containers in-memory before Apple's
+ * Metal parser or our compiler inspects them (fixes older Metal apps with
+ * black-screen/audio-only symptoms). Zero on-disk modification; modern MTLBs
+ * return 0 immediately from the header check.
+ */
+static dispatch_data_t
+hm_maybe_upgrade_metallib_bytes(const void *bytes, size_t size)
+{
+	uint8_t *up_buf = NULL;
+	size_t up_len = 0;
+	if (bytes == NULL || size < 16) {
+		return nil;
+	}
+	if (mtlb_upgrade_llvm35((const uint8_t *)bytes, size, &up_buf, &up_len) == 1 && up_buf != NULL) {
+		static _Atomic unsigned upgraded_logged;
+		if (atomic_fetch_add(&upgraded_logged, 1) < 6) {
+			hm_print("mtlb-compat: upgraded legacy LLVM 3.5 metallib in memory (%zu -> %zu bytes)\n", size, up_len);
+		}
+		dispatch_data_t dd = dispatch_data_create(up_buf, up_len, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+		if (dd == NULL) {
+			free(up_buf);
+		}
+		return dd;
+	}
+	return nil;
+}
+
+- (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error
+{
+	if (data != nil) {
+		const void *bytes = NULL;
+		size_t size = 0;
+		dispatch_data_t map = dispatch_data_create_map(data, &bytes, &size);
+		dispatch_data_t upgraded = hm_maybe_upgrade_metallib_bytes(bytes, size);
+		if (map != nil) {
+			dispatch_release(map);
+		}
+		if (upgraded != nil) {
+			id lib = [super newLibraryWithData:upgraded error:error];
+			dispatch_release(upgraded);
+			return lib;
+		}
+	}
+	return [super newLibraryWithData:data error:error];
+}
+
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error
+{
+	if (url != nil && [url isFileURL]) {
+		NSData *raw = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:NULL];
+		if (raw != nil) {
+			dispatch_data_t upgraded = hm_maybe_upgrade_metallib_bytes([raw bytes], [raw length]);
+			if (upgraded != nil) {
+				id lib = [super newLibraryWithData:upgraded error:error];
+				dispatch_release(upgraded);
+				return lib;
+			}
+		}
+	}
+	return [super newLibraryWithURL:url error:error];
+}
+
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error
+{
+	if (filepath != nil) {
+		return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
+	}
+	return [super newLibraryWithFile:filepath error:error];
+}
+
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error
 {
 	NSError *mine = nil;

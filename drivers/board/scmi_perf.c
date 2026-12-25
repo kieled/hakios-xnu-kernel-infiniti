@@ -193,7 +193,9 @@ static int scmi_set_clamped(unsigned domain, uint32_t level, uint32_t lower);
 static int scmi_set(unsigned domain, uint32_t level);
 static int scmi_apply_limits(unsigned domain, uint32_t max_level);
 #if defined(FAKEKERNEL_H)
+#ifndef HAKIOS_TEST_THERMAL_GUARD
 static inline uint32_t hakios_thermal_guard(void) { return 0; }
+#endif
 #else
 extern uint32_t hakios_thermal_guard(void);
 #endif
@@ -253,6 +255,31 @@ hakios_scmi_perf_init(void)
 		have_limits = scmi_query(SCMI_PERF_LIMITS_GET, &domain, 1, limits, 2, &words) == 0 && words >= 2;
 		if (have_limits) {
 			hakios_say("scmi-perf: domain %u limits %u..%u\n", domain, limits[1], limits[0]);
+		}
+		/*
+		 * SM8850 warm-boot firmware quirk: LIMITS_GET can return degenerate/inverted bounds
+		 * (e.g. 0..0 on domain 1 with current level 8, sustained 26) or an out-of-range sentinel
+		 * ceiling (e.g. 0..255 on a 27-OPP indexed domain). Sanitize bogus limits to safe OPP
+		 * bounds so domain 1 is preserved and out-of-range ceilings are never requested.
+		 */
+		if (have_level && have_limits) {
+			if ((limits[0] < limits[1] || (limits[0] == limits[1] && (limits[0] < level || limits[0] == 0))) &&
+			    (sustained > 0 || level > 0)) {
+				uint32_t safe_max = MAX(sustained, level);
+				uint32_t safe_min = 0;
+
+				hakios_say("scmi-perf: domain %u bogus limits %u..%u (level %u, sustained %u), "
+				    "falling back to %u..%u\n", domain, limits[1], limits[0], level, sustained,
+				    safe_min, safe_max);
+				limits[0] = safe_max;
+				limits[1] = safe_min;
+			} else if (indexed && sustained > 0 && level <= sustained && limits[1] <= sustained &&
+			    (uint64_t)limits[0] > (uint64_t)sustained * 2u) {
+				hakios_say("scmi-perf: domain %u bogus limits %u..%u (level %u, sustained %u), "
+				    "falling back to %u..%u\n", domain, limits[1], limits[0], level, sustained,
+				    limits[1], sustained);
+				limits[0] = sustained;
+			}
 		}
 		/* only a prefix of domains that answered both is handed on: a gap would shift the numbering */
 		if (!have_level || !have_limits || domain != scmi_domains || limits[0] < level) {
@@ -679,9 +706,9 @@ hakios_scmi_perf_gov_set(unsigned domain, uint32_t level)
 	}
 	guard = hakios_thermal_guard();
 	if (guard != 0 && scmi_top[domain] > scmi_min[domain]) {
-		uint32_t span = scmi_top[domain] - scmi_min[domain];
-		uint32_t drop = span * MIN(guard, 9u) / 9u;
-		uint32_t cap = scmi_top[domain] > scmi_min[domain] + drop ? scmi_top[domain] - drop : scmi_min[domain];
+		uint64_t span = (uint64_t)(scmi_top[domain] - scmi_min[domain]);
+		uint32_t drop = (uint32_t)((span * (uint64_t)MIN(guard, 9u)) / 9u);
+		uint32_t cap = scmi_top[domain] - drop;
 
 		if (level > cap) {
 			level = cap;

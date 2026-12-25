@@ -115,7 +115,9 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOMemoryDescriptor *            memory;         /* one page of shared state, then the pixels */
+	IOMemoryDescriptor *            memory;         /* one page of shared state, then the pixels (or state page alone when memoryPageable) */
+	bool                            memoryPageable; /* pixel buffer backed by pageable descriptor (out of KMA_DATA_SHARED) */
+	IOMemoryMap *                   stateMap;       /* permanent 1-page mapping of shared state when memoryPageable */
 	uint8_t *                       kbase;          /* the same, in the kernel */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
@@ -196,7 +198,7 @@ public:
 	uint8_t *
 	pixels(void) const
 	{
-		return kpixels + info.offset;
+		return kpixels != NULL ? kpixels + info.offset : NULL;
 	}
 	/*
 	 * Whether LENGTH bytes from byte AT of the pixels (from pixels()) lie in the surface's memory, which is allocSize bytes
@@ -239,6 +241,25 @@ void            MiniIOSurfaceClearKept(void);
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 /* Clean+invalidate CPU cache lines for a surface's pixels after MiniIOSurfaceDrawn() confirmed GPU completion. */
 void            MiniIOSurfaceSyncForCPU(MiniIOSurface * surface);
+bool            MiniIOSurfaceFlushPixels(MiniIOSurface * surface);
+void            MiniIOSurfaceFlushMappedPixels(MiniIOSurface * surface, const void * mappedRaw);
+uint8_t *       MiniIOSurfaceMapRawPixels(MiniIOSurface * surface, IOMemoryMap ** mapOut);
+static inline uint8_t *
+MiniIOSurfaceMapPixels(MiniIOSurface * surface, IOMemoryMap ** mapOut)
+{
+	uint8_t * raw = MiniIOSurfaceMapRawPixels(surface, mapOut);
+	if (raw == NULL) {
+		return NULL;
+	}
+	if (surface->info.offset > surface->info.allocSize) {
+		if (mapOut != NULL && *mapOut != NULL) {
+			(*mapOut)->release();
+			*mapOut = NULL;
+		}
+		return NULL;
+	}
+	return raw + surface->info.offset;
+}
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*
@@ -251,6 +272,9 @@ unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
+/* Kernel-side IOSurfaceSharedEvent fence helpers for MiniM2Scaler (AppleM2ScalerCSCDriver). */
+IOReturn        MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS);
+IOReturn        MiniIOSurfaceSignalSharedEvent(task_t task, mach_port_name_t portName, uint64_t value);
 
 
 /* Carve physically contiguous memory below 4 GB from the loader's lowdma= pool (0 if unavailable). */

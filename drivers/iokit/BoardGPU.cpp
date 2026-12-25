@@ -261,8 +261,9 @@ gpuRefusalSaid(void)
 }
 #define GPU_SUBMIT_BOS          8192
 #define GPU_SHOWN_WAIT_MS       30              /* a submission waits for the display's copy of its surface this long at most */
-#define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
-                                                 * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
+#define GPU_SUBMIT_BO_TRACK     0x8000u         /* read-only/residency IOSurface BO (Turnip darwin transport): keeps b->fence pinned
+                                                 * and participates in cross-ring drawnRing waits and seed-gated cache maintenance,
+                                                 * without waiting on shownReading or stamping surface->drawn/drawnRing */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_STUCK_MS            3000            /* core has made zero progress across short waits (e.g. Turnip 100 ms polls) */
 #define GPU_SPIN_US             40              /* adaptive micro-spin before sleep wait (defixoff/hakios-onyx) */
@@ -778,11 +779,15 @@ gpuMakeMemory(uint64_t size)
 	}
 	if (memory != NULL) {
 		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
-		if (passing != NULL) {
-			bzero((void *) passing->getVirtualAddress(), (size_t) size);
-			hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
-			passing->release();
+		if (passing == NULL) {
+			IOLog("HakiosGPU: failed to map %llu-byte buffer for zeroing\n", size);
+			memory->complete();
+			memory->release();
+			return NULL;
 		}
+		bzero((void *) passing->getVirtualAddress(), (size_t) size);
+		hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
+		passing->release();
 	}
 	return memory;
 }
@@ -1852,8 +1857,9 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	}
 	hakios_gpu_mapped();
 	if (!mapped) {
-		(void)hakios_gpu_unmap(b->address, size);
-		hakios_gpu_address_free(b->address, size);
+		if (hakios_gpu_unmap(b->address, size)) {
+			hakios_gpu_address_free(b->address, size);
+		}
 		IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
 	}
@@ -2362,8 +2368,8 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		MiniIOSurfaceDrop(s);
 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
-		b->flushSize = size;
+		b->kernel = s->kpixels;
+		b->flushSize = s->kpixels != NULL ? size : 0;
 		b->surface = s;
 		gGPUStat.surfaces++;
 	}
@@ -2611,6 +2617,40 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
+/*
+ * Flush a pageable IOSurface's CPU cache lines on GPU submit when CPU writes happened without
+ * IOSurfaceUnlock cleaning them (flushedSeed != seed). Runs under gGPULock; MiniIOSurfaceFlushPixels()
+ * maps/unmaps chunks via kernel_task without acquiring gSurfaceLock or gGPULock.
+ */
+static bool
+gpuFlushPageableSurface(MiniIOSurface * s, uint32_t seed, bool updateFlushedSeed)
+{
+	if (s == NULL || !s->memoryPageable || os_atomic_load(&s->flushedSeed, acquire) == seed) {
+		return false;
+	}
+	const uint32_t d = os_atomic_load(&s->drawn, acquire);
+	const uint32_t r0 = os_atomic_load(&s->drawnRing[0], acquire);
+	const uint32_t r1 = os_atomic_load(&s->drawnRing[1], acquire);
+
+	if (!MiniIOSurfaceFlushPixels(s)) {
+		return false;
+	}
+	gGPUStat.flushed += s->info.allocSize;
+	if (updateFlushedSeed && os_atomic_load(&s->shared()->seed, acquire) == seed) {
+		os_atomic_store(&s->flushedSeed, seed, release);
+	}
+	if ((r0 == 0 || hakios_gpu_done(r0)) && (r1 == 0 || hakios_gpu_done(r1)) &&
+	    (d == 0 || hakios_gpu_done(d)) &&
+	    os_atomic_load(&s->drawnRing[0], acquire) == r0 &&
+	    os_atomic_load(&s->drawnRing[1], acquire) == r1 &&
+	    os_atomic_load(&s->drawn, acquire) == d) {
+		os_atomic_store(&s->cpuSyncedRing[0], r0, release);
+		os_atomic_store(&s->cpuSyncedRing[1], r1, release);
+		os_atomic_store(&s->cpuSynced, d, release);
+	}
+	return true;
+}
+
 IOReturn
 HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
@@ -2655,10 +2695,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			uint32_t flags = bos[i].flags;
 
 			/*
-			 * Exclude GPU_SUBMIT_BO_TRACK: Turnip attaches every live imported IOSurface,
-			 * including the currently scanning-out fFrontSurface, with GPU_SUBMIT_BO_TRACK
-			 * only so surface->drawn gets stamped; waiting on it with fb_scan=1 deadlocks
-			 * every frame for the full GPU_SHOWN_WAIT_MS.
+			 * Exclude GPU_SUBMIT_BO_TRACK: residency-only keep-alive BOs (e.g. currently
+			 * scanning-out fFrontSurface kept resident in Turnip's BO list) are not written
+			 * by this submission; waiting on them with fb_scan=1 would stall every frame
+			 * for the full GPU_SHOWN_WAIT_MS.
 			 */
 			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
 			    (flags & GPU_SUBMIT_BO_TRACK) == 0 &&
@@ -2687,6 +2727,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (gGPUPreempt) {
 		uint32_t waitOther = 0;
 
+		/*
+		 * Inspect all referenced IOSurface BOs, including GPU_SUBMIT_BO_TRACK: Turnip Wave 5A-3
+		 * emits read-only/sampled IOSurfaces from rw.surfs[] with MSM_SUBMIT_BO_READ |
+		 * GPU_SUBMIT_BO_TRACK, while genuinely-written BOs omit GPU_SUBMIT_BO_TRACK. Because
+		 * drawnRing[myRing] is stamped only on genuine writers, inspecting GPU_SUBMIT_BO_TRACK
+		 * here ensures ring 0 (backboardd) waits for ring 1 app writes before compositing their
+		 * IOSurfaces, without causing false stalls on read-only or keep-alive references.
+		 */
 		for (uint32_t i = 0; i < request->nr_bos; i++) {
 			struct gpu_buffer * b = buffer(bos[i].handle);
 
@@ -2752,14 +2800,21 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			} else if (os_atomic_load(&s->flushedSeed, acquire) == seed) {
 				continue;
 			} else {
-				b->seed = seed;
-				b->pushed = began;
 				updateFlushedSeed = true;
 			}
 			if (b->kernel == NULL) {
+				if (gpuFlushPageableSurface(s, seed, updateFlushedSeed)) {
+					b->flushed = fFlushes;
+					b->seed = seed;
+					b->pushed = began;
+				}
 				continue;
 			}
 			b->flushed = fFlushes;
+			if (updateFlushedSeed) {
+				b->seed = seed;
+				b->pushed = began;
+			}
 			hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
 			gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
 			if (updateFlushedSeed && os_atomic_load(&s->shared()->seed, acquire) == seed) {
@@ -2787,11 +2842,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			    (s->scanoutPhys != 0 || began - b->pushed < again)) {
 				continue;
 			} else {
-				b->seed = seed;
-				b->pushed = began;
 				if (s->snapshot == NULL) {
 					surfaceFlushSeed = seed;
 					updateFlushedSeed = true;
+				}
+				if (b->kernel != NULL) {
+					b->seed = seed;
+					b->pushed = began;
 				}
 			}
 		} else if (b->client) {
@@ -2813,6 +2870,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			continue;               /* (a kHakiosHost buffer is the program's cached memory: pushed out every time) */
 		}
 		if (b->kernel == NULL) {
+			if (b->surface != NULL && updateFlushedSeed) {
+				if (gpuFlushPageableSurface(b->surface, surfaceFlushSeed, true) ||
+				    os_atomic_load(&b->surface->flushedSeed, acquire) == surfaceFlushSeed) {
+					b->seed = surfaceFlushSeed;
+					b->pushed = began;
+				}
+			}
 			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
 		}
 		hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
@@ -2892,15 +2956,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		request->fence_fd = -1;
 	}
 	/*
-	 * The surfaces named are being drawn into, or read, until this submission is done: the
-	 * display's driver waits for that before it puts one on the panel (MiniIOSurfaceDrawn()).
-	 * A surface's "drawn" mark is the last submission that WRITES it, where the client says
-	 * which (hakios-metal does: an attachment or a copy's destination is written, a texture read).
-	 * Marked by a read too, a surface that a later submission only read looked drawn again when
-	 * it was swapped before its own frame's submission had come (show() waits for a newer mark
-	 * only when there is none), and the panel showed a picture some frames old: a dismissed alert
-	 * back for one frame. freedreno names every buffer for reading and writing alike, and a buffer
-	 * with neither flag is taken as written, as before.
+	 * Keep every referenced BO (including GPU_SUBMIT_BO_TRACK residency-only keep-alive BOs)
+	 * pinned until request->fence completes.
+	 *
+	 * A surface's "drawn" / "drawnRing" marks record only the last submission that WRITES it
+	 * (MSM_SUBMIT_BO_WRITE without GPU_SUBMIT_BO_TRACK, or legacy unflagged BOs with neither
+	 * READ nor WRITE). Read-only IOSurfaces (MSM_SUBMIT_BO_READ without WRITE) and residency-only
+	 * keep-alive BOs (GPU_SUBMIT_BO_TRACK) must NOT overwrite drawn/drawnRing, so display scanout
+	 * and cross-ring producer sync never false-wait on or mis-stamp untouched surfaces.
 	 */
 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
@@ -2908,8 +2971,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 		if (b != NULL) {
 			b->fence = request->fence;
-			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
-			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+			if (b->surface != NULL && (flags & GPU_SUBMIT_BO_TRACK) == 0 &&
+			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 ||
+			     (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
 				os_atomic_store(&b->surface->drawnRing[myRing], request->fence, release);
 				os_atomic_store(&b->surface->drawn, request->fence, release);
 			}

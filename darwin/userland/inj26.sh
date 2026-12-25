@@ -135,6 +135,14 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-nobt.dylib \
 # CoreAudio BT HAL plug-in redirector -> /hakios/lib/HAL/BTAudioHALPlugin.driver (components/audio/audio_bt_loader.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-audio-bt.dylib \
 	-o "$O/libhakios-audio-bt.dylib" "$RN/../components/audio/audio_bt_loader.c"
+# Settings tweaks root row + Battery Health UI (components/settings/tweak_prefs.m + components/power/battery_health.m)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib \
+	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/power/battery_health.m"
+# SpringBoard Home Screen IPA installer UI (components/installer/sb_installer.m; daemon /hakios/bin/installerd in root26-darwin.sh)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib \
+	-framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc \
+	-o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
 # Standalone bluetool / btkick executable (components/bluetooth/bluetool.c)
 $DYN -fblocks -framework CoreFoundation -framework IOKit \
 	-o "$O/bluetool" "$RN/../components/bluetooth/bluetool.c"

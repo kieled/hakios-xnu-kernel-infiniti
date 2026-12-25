@@ -512,8 +512,8 @@ mock_fw_send_wmi_service_ready(struct mock_fw *fw)
 	wmi_put(ev, 20u, 0x7861u);    /* board_id */
 	wmi_put(ev, 29u, fw->bogus_chain_mask ? fw->bogus_chain_mask : 0x3u); /* ev[29] */
 
-	bmap = wmi_tlv(&wr, PEACH_WMI_TAG_ARRAY_UINT32, 32u * 4u);
-	wmi_put(bmap, PEACH_WMI_SVC_11AX / 4u, 1u << (PEACH_WMI_SVC_11AX % 4u));
+	bmap = wmi_tlv(&wr, PEACH_WMI_TAG_ARRAY_UINT32, 4u * 4u);
+	wmi_put(bmap, PEACH_WMI_SVC_11AX / 32u, 1u << (PEACH_WMI_SVC_11AX % 32u));
 
 	if (fw->all_mem_req_bits) {
 		/* Five HOST_MEM_REQ entries testing bits 0, 1, 2, 3 (units=0) and 3 (units=3) */
@@ -2500,10 +2500,12 @@ test_wave4b_harmless_wmi_events(void)
 		{ PEACH_WMI_EVT_UPDATE_FW_MEM_DUMP,       16u },
 		{ PEACH_WMI_EVT_CHAN_AVOID_INDICATION,    16u },
 		{ PEACH_WMI_EVT_MISC_INIT_INFO,           80u },
+		{ PEACH_WMI_EVT_MISC_ROAM_INFO,           56u },
 	};
 	uint8_t msg[96];
 
 	assert(wmi != NULL);
+	assert(PEACH_WMI_EVT_MISC_ROAM_INFO == 0x0001d013u);
 	for (uint32_t i = 0u; i < (uint32_t)(sizeof(harmless) / sizeof(harmless[0])); i++) {
 		memset(msg, 0, sizeof(msg));
 		peach_wr32(msg, harmless[i].evt_id);
@@ -2525,6 +2527,63 @@ test_wave4b_harmless_wmi_events(void)
 	free(wmi);
 }
 
+/*
+ * Verify WMI_SERVICE_READY_EVENT 11ax (bit 98 = word 3, bit 2) bitmap decoding:
+ * 32 bits per uint32_t word, exact byte-length bounds check, and wrong bits rejected.
+ */
+static void
+test_service_ready_11ax_bitmap(void)
+{
+	struct peach_wmi *wmi = (struct peach_wmi *)calloc(1u, sizeof(*wmi));
+	uint8_t buf[512];
+	struct peach_wmi_writer wr;
+	uint8_t *ev, *bmap;
+
+	assert(wmi != NULL);
+	assert(PEACH_WMI_SVC_11AX == 98u);
+	assert(PEACH_WMI_SVC_11AX / 32u == 3u && PEACH_WMI_SVC_11AX % 32u == 2u);
+
+	/* 1. Exact 4-word (16-byte) bitmap with word 3 bit 2 set -> he_supported=true */
+	memset(wmi, 0, sizeof(*wmi));
+	wmi_begin(&wr, buf, sizeof(buf), PEACH_WMI_EVT_SERVICE_READY);
+	ev = wmi_struct(&wr, PEACH_WMI_TAG_SERVICE_READY_EVENT, 20u);
+	assert(ev != NULL);
+	bmap = wmi_tlv(&wr, PEACH_WMI_TAG_ARRAY_UINT32, 4u * 4u);
+	assert(bmap != NULL);
+	wmi_put(bmap, 3u, 1u << 2u);
+	peach_wmi_rx_event(wmi, buf, wmi_end(&wr));
+	assert(wmi->svc_ready_seen && wmi->he_supported);
+
+	/* 2. Wrong bits (neighboring bits in word 3, or legacy buggy word 24 bit 2) -> he_supported=false */
+	memset(wmi, 0, sizeof(*wmi));
+	wmi_begin(&wr, buf, sizeof(buf), PEACH_WMI_EVT_SERVICE_READY);
+	ev = wmi_struct(&wr, PEACH_WMI_TAG_SERVICE_READY_EVENT, 20u);
+	assert(ev != NULL);
+	bmap = wmi_tlv(&wr, PEACH_WMI_TAG_ARRAY_UINT32, 32u * 4u);
+	assert(bmap != NULL);
+	wmi_put(bmap, 2u, 1u << 2u);
+	wmi_put(bmap, 3u, (1u << 1u) | (1u << 3u));
+	wmi_put(bmap, 24u, 1u << 2u);
+	peach_wmi_rx_event(wmi, buf, wmi_end(&wr));
+	assert(wmi->svc_ready_seen && !wmi->he_supported);
+
+	/* 3. Short bitmap (3 words = 12 bytes < 16 bytes needed for word 3) -> he_supported=false, no OOB */
+	memset(wmi, 0, sizeof(*wmi));
+	wmi_begin(&wr, buf, sizeof(buf), PEACH_WMI_EVT_SERVICE_READY);
+	ev = wmi_struct(&wr, PEACH_WMI_TAG_SERVICE_READY_EVENT, 20u);
+	assert(ev != NULL);
+	bmap = wmi_tlv(&wr, PEACH_WMI_TAG_ARRAY_UINT32, 3u * 4u);
+	assert(bmap != NULL);
+	wmi_put(bmap, 0u, 0xffffffffu);
+	wmi_put(bmap, 1u, 0xffffffffu);
+	wmi_put(bmap, 2u, 0xffffffffu);
+	peach_wmi_rx_event(wmi, buf, wmi_end(&wr));
+	assert(wmi->svc_ready_seen && !wmi->he_supported);
+
+	printf("peach_wmi_test (service_ready_11ax_bitmap): PASS\n");
+	free(wmi);
+}
+
 int
 main(void)
 {
@@ -2538,6 +2597,7 @@ main(void)
 	test_update_stats_db2dbm();
 	test_coloros_wire_abi();
 	test_wave4b_harmless_wmi_events();
+	test_service_ready_11ax_bitmap();
 	printf("ALL peach_wmi_test scenarios PASSED.\n");
 	return 0;
 }

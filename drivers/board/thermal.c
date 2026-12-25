@@ -206,9 +206,9 @@ tell_look(int32_t t, unsigned which)
 			uint32_t cap = row_now[d];
 
 			if (g != 0 && top_row[d] > scmi_min_row[d]) {
-				uint32_t span = top_row[d] - scmi_min_row[d];
-				uint32_t drop = span * MIN(g, 9u) / 9u;
-				uint32_t gcap = top_row[d] > scmi_min_row[d] + drop ? top_row[d] - drop : scmi_min_row[d];
+				uint64_t span = (uint64_t)(top_row[d] - scmi_min_row[d]);
+				uint32_t drop = (uint32_t)((span * (uint64_t)MIN(g, 9u)) / 9u);
+				uint32_t gcap = top_row[d] - drop;
 
 				if (gcap < cap) {
 					cap = gcap;
@@ -311,14 +311,7 @@ static uint32_t low_power_steps = 3;            /* boot-arg low_power_steps (def
 static volatile uint32_t low_power;
 static bool low_power_was;
 
-#if !defined(FAKEKERNEL_H)
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
-#else
-static inline void
-sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores __unused)
-{
-}
-#endif
 
 /* how far the guard (or Low Power Mode) holds back now: 0 (not at all) to 9 */
 uint32_t hakios_thermal_guard(void);

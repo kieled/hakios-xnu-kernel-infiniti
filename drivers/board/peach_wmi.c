@@ -19,6 +19,13 @@
 #include <string.h>
 #endif
 
+/*
+ * WMI_GRP_MISC (0x1d) + 0x13: roam/handoff telemetry event emitted by WCN7861 AMSS during
+ * STA join/roam (56-byte payload observed in live logs). Unhandled in ColorOS qca_cld3_peach_v2.ko
+ * as well (0 event-table entries for 0x0001d013); classify quietly so it does not emit unknown-event noise.
+ */
+#define PEACH_WMI_EVT_MISC_ROAM_INFO            0x0001d013u
+
 /* ---- WMI TLV writer & reader ---------------------------------------------------------------------- */
 
 struct peach_wmi_writer {
@@ -226,11 +233,15 @@ wmi_handle_service_ready(struct peach_wmi *w, const uint8_t *payload, uint32_t l
 	if (size >= 30u * 4u)
 		w->chain_mask = wmi_get(ev, 29u);
 
-	/* Service bitmap encodes 4 service bits per uint32 word */
+	/* Service bitmap encodes 32 service bits per uint32 word (bits 0..127 -> 4 words) */
 	bmap = wmi_find(payload, len, PEACH_WMI_TAG_ARRAY_UINT32, &bmap_size);
-	if (bmap && bmap_size >= 32u * 4u) {
-		w->he_supported = ((wmi_get(bmap, PEACH_WMI_SVC_11AX / 4u) >>
-		    (PEACH_WMI_SVC_11AX % 4u)) & 1u) != 0u;
+	{
+		uint32_t word = PEACH_WMI_SVC_11AX / 32u;
+		uint32_t bit = PEACH_WMI_SVC_11AX % 32u;
+
+		if (bmap && bmap_size >= (word + 1u) * 4u) {
+			w->he_supported = ((wmi_get(bmap, word) >> bit) & 1u) != 0u;
+		}
 	}
 
 	/* Parse optional host memory requests inside ARRAY_STRUCT */
@@ -700,6 +711,7 @@ peach_wmi_rx_event(struct peach_wmi *w, const uint8_t *payload, uint32_t len)
 	case PEACH_WMI_EVT_CHAN_AVOID_INDICATION:
 	case PEACH_WMI_EVT_DIAG:
 	case PEACH_WMI_EVT_MISC_INIT_INFO:
+	case PEACH_WMI_EVT_MISC_ROAM_INFO:
 		break;
 
 	default:

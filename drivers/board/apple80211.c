@@ -31,6 +31,7 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -82,7 +83,7 @@ type_name(int32_t type)
 		/* (iOS 27's, read out of IO80211's gAppleIoucIndexToString) */
 		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 353, "NSS" },
 		{ 365, "DISPLAY_STATE" },
-		{ 383, "SET_PROPERTY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" },
+		{ 383, "SET_PROPERTY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" }, { 390, "BEACON_CACHE" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" },
 		{ 481, "HEARTBEAT" }, { 483, "EXTERNAL_POWER_STATE" }, { 485, "APP_STATE" }, { 512, "INFRA_ENUMERATED" },
 		{ 552, "DEVICE_TYPE_IN_DHCP_ALLOW" }, { 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" },
 		{ 564, "FILTER_MONITOR_EVENTS" }, { 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" },
@@ -163,6 +164,9 @@ struct apple80211_scan_result {
 	uint8_t elements[1024];
 };
 
+#define SCAN_RESULT_27_TIMESTAMP        0x8d0u  /* iOS 27's 2280-byte result: "TIMESTAMP", 8 bytes (continuous ns) */
+extern uint64_t mach_continuous_time(void);
+
 /* ASSOCIATE (20): 592 bytes (classic Darwin 16.5/26 layout); of what follows the key nothing is used */
 struct apple80211_assoc {
 	uint32_t version;
@@ -202,6 +206,18 @@ struct apple80211_assoc_v27 {
 	uint8_t  ad_pmk[32];                            /* 0x1dc */
 	uint8_t  _tail[0x290 - 0x1fc];                  /* 0x1fc..0x28f */
 };
+
+/*
+ * What iOS 27 reads of event 9 (EVENT_ASSOC_DONE): ten 0x34-byte candidate records (0x000..0x207),
+ * then at 0x210 the driver outcome (0), at 0x214 the Apple80211 association result (1=ok, 21=invalid PMK,
+ * 9=timeout, 2=other), and at 0x218 a nonzero flag indicating the result is present inline.
+ * IO80211 _dispatchAsyncAssocEvent reads these offsets unconditionally; sending a 0-byte payload left
+ * stale bytes in the receiver buffer and caused Settings to report false "Failed to connect" on success.
+ */
+#define ASSOC_DONE_LENGTH               0x21cu
+#define ASSOC_DONE_OFF_OUTCOME          0x210u
+#define ASSOC_DONE_OFF_RESULT           0x214u
+#define ASSOC_DONE_OFF_PRESENT          0x218u
 
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
@@ -329,6 +345,7 @@ static const char interface_name[16] = "en0";   /* (drivers/net/board/net.c make
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+static unsigned beacon_cache_next;              /* which cached BSS a BEACON_CACHE (390) request gets next; resets to 0 at end */
 static uint32_t join_result;                    /* of the last join Darwin asked for: 0 while it runs, then Apple80211's number */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
@@ -428,6 +445,19 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	}
 	error = give(request, result, sizeof(*result));
 	kfree_data(result, sizeof(*result));
+	/*
+	 * iOS 27's SCAN_RESULT buffer is 2280 bytes; IO80211 _addScanResultToList reads an 8-byte
+	 * continuous-clock nanosecond timestamp at offset 0x8d0 ("TIMESTAMP"). Leaving it zero causes
+	 * CoreWiFi to treat every BSS as heard at boot and reject the driver scan cache as stale.
+	 */
+	if (error == 0 && request->req_data != USER_ADDR_NULL &&
+	    request->req_len >= SCAN_RESULT_27_TIMESTAMP + sizeof(uint64_t)) {
+		uint64_t heard = 0, age = (uint64_t)bss->age_ms * NSEC_PER_MSEC;
+
+		absolutetime_to_nanoseconds(mach_continuous_time(), &heard);
+		heard = heard > age ? heard - age : 0;
+		error = copyout(&heard, request->req_data + SCAN_RESULT_27_TIMESTAMP, sizeof(heard));
+	}
 	return error;
 }
 
@@ -574,6 +604,32 @@ get(struct apple80211req *request)
 		lck_mtx_unlock(&apple80211_lock);
 		there = hakios_sta_heard(index, bss);
 		error = there ? give_network(request, bss) : EIO;
+		kfree_data(bss, sizeof(*bss));
+		return error;
+	}
+	case 390: {                             /* BEACON_CACHE: iOS 27 IO80211::_Apple80211GetBeaconCache loops 1 entry/call */
+		struct hakios_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
+		unsigned index;
+		bool there;
+
+		if (bss == NULL) {
+			return ENOMEM;
+		}
+		lck_mtx_lock(&apple80211_lock);
+		index = beacon_cache_next++;
+		lck_mtx_unlock(&apple80211_lock);
+		there = hakios_sta_heard(index, bss);
+		if (!there) {
+			/* Reset cursor on end-of-list so repeated wifid GetBeaconCache() calls without a new scan start at 0. */
+			lck_mtx_lock(&apple80211_lock);
+			if (beacon_cache_next == index + 1) {
+				beacon_cache_next = 0;
+			}
+			lck_mtx_unlock(&apple80211_lock);
+			kfree_data(bss, sizeof(*bss));
+			return EIO;
+		}
+		error = give_network(request, bss);
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
@@ -992,11 +1048,13 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	case HAKIOS_STA_SCAN_DONE:
 		lck_mtx_lock(&apple80211_lock);
 		result_next = 0;
+		beacon_cache_next = 0;
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
 	case HAKIOS_STA_JOIN_DONE: {
-		uint32_t res;
+		uint32_t res, outcome = 0, present = 1;
+		uint8_t *done;
 
 		/*
 		 * Only the end of a join Darwin asked for is its outcome: one the kernel asked for itself (its own network, as
@@ -1011,7 +1069,17 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		join_result = res;
 		lck_mtx_unlock(&apple80211_lock);
 		hakios_say("apple80211: EVENT_ASSOC_DONE result=%u (status=%d)\n", res, status);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		/* Heap-allocated (stack-safe and race-free across concurrent callers). */
+		done = kalloc_data(ASSOC_DONE_LENGTH, Z_WAITOK | Z_ZERO);
+		if (done != NULL) {
+			memcpy(done + ASSOC_DONE_OFF_OUTCOME, &outcome, sizeof(outcome));
+			memcpy(done + ASSOC_DONE_OFF_RESULT, &res, sizeof(res));
+			memcpy(done + ASSOC_DONE_OFF_PRESENT, &present, sizeof(present));
+			post(EVENT_ASSOC_DONE, done, ASSOC_DONE_LENGTH);
+			kfree_data(done, ASSOC_DONE_LENGTH);
+		} else {
+			post(EVENT_ASSOC_DONE, NULL, 0);
+		}
 		break;
 	}
 	case HAKIOS_STA_LINK: {

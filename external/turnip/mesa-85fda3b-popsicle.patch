@@ -712,7 +712,7 @@ index 0000000..74e97e6
 +extern "C" VkResult tu_validate_builtin_shader_pack(VkDevice device, size_t size, const void *data);
 +#endif
 diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
-index 47a2fc6..1d33085 100644
+index 47a2fc6..5108b83 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.cc
 +++ b/src/freedreno/vulkan/tu_clear_blit.cc
 @@ -981,33 +981,39 @@ static void
@@ -784,8 +784,109 @@ index 47a2fc6..1d33085 100644
  }
  
  enum r3d_type {
+@@ -2725,6 +2733,9 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_image(cmd, dst_image);
++#endif
+ 
+    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
+       /* can't blit both depth and stencil at once with D32_S8
+@@ -2897,6 +2908,9 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyBufferToImageInfo->dstImage);
+    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_image(cmd, dst_image);
++#endif
+ 
+    trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
+ 
+@@ -3104,6 +3118,9 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageToBufferInfo->srcImage);
+    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_buffer(cmd, dst_buffer);
++#endif
+ 
+    trace_start_copy_image_to_buffer(&cmd->trace, &cmd->cs, cmd, src_image->vk.format);
+ 
+@@ -3467,6 +3484,9 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_image(cmd, dst_image);
++#endif
+ 
+    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
+                           dst_image->vk.format);
+@@ -3740,6 +3760,9 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
+    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_buffer(cmd, dst_buffer);
++#endif
+ 
+    trace_start_copy_buffer(&cmd->trace, &cmd->cs, cmd);
+ 
+@@ -3790,6 +3813,9 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_buffer(cmd, buffer);
++#endif
+ 
+    struct tu_cs_memory tmp;
+    VkResult result = tu_cs_alloc(&cmd->sub_cs, DIV_ROUND_UP(dataSize, 64), 64 / 4, &tmp);
+@@ -3885,6 +3911,10 @@ tu_CmdFillBuffer(VkCommandBuffer commandBuffer,
+                  uint32_t data)
+ {
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
++#ifdef TU_HAS_DARWIN
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   tu_cmd_note_write_buffer(cmd, buffer);
++#endif
+ 
+    fillSize = vk_buffer_range(&buffer->vk, dstOffset, fillSize);
+ 
+@@ -3902,6 +3932,9 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pResolveImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_image(cmd, dst_image);
++#endif
+    const struct blit_ops *ops = &r2d_ops<CHIP>;
+    struct tu_cs *cs = &cmd->cs;
+ 
+@@ -4297,6 +4330,9 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, image, image_h);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_image(cmd, image);
++#endif
+ 
+    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
+ 
+@@ -4339,6 +4375,9 @@ tu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, image, image_h);
++#ifdef TU_HAS_DARWIN
++   tu_cmd_note_write_image(cmd, image);
++#endif
+ 
+    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,
+                                          image->vk.format);
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 60ad3a8..b2a6c8f 100644
+index 60ad3a8..6cac98c 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -4039,6 +4039,72 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
@@ -877,7 +978,27 @@ index 60ad3a8..b2a6c8f 100644
  }
  
  static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
-@@ -5595,6 +5664,11 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+@@ -4217,6 +4286,9 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
+    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
++#ifdef TU_HAS_DARWIN
++   util_dynarray_fini(&cmd_buffer->darwin_write_bos);
++#endif
+ 
+    vk_command_buffer_finish(&cmd_buffer->vk);
+    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
+@@ -4316,6 +4388,9 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+ 
+    util_dynarray_clear(&cmd_buffer->vis_stream_bos);
+    util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
++#ifdef TU_HAS_DARWIN
++   util_dynarray_clear(&cmd_buffer->darwin_write_bos);
++#endif
+ }
+ 
+ const struct vk_command_buffer_ops tu_cmd_buffer_ops = {
+@@ -5595,6 +5670,11 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
        cmd->state.dirty |= TU_CMD_DIRTY_FEEDBACK_LOOPS | TU_CMD_DIRTY_LRZ;
     }
  
@@ -889,7 +1010,95 @@ index 60ad3a8..b2a6c8f 100644
     if (pipeline->program.writes_shading_rate !=
            cmd->state.pipeline_writes_shading_rate ||
         pipeline->program.reads_shading_rate !=
-@@ -8390,7 +8464,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -6294,6 +6374,12 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       VK_FROM_HANDLE(tu_cmd_buffer, secondary, pCmdBuffers[i]);
+ 
++#ifdef TU_HAS_DARWIN
++      util_dynarray_foreach (&secondary->darwin_write_bos, uint32_t, h) {
++         tu_cmd_note_write_handle(cmd, *h);
++      }
++#endif
++
+       if (secondary->usage_flags &
+           VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) {
+          assert(tu_cs_is_empty(&secondary->cs));
+@@ -6968,6 +7054,12 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+       cmd->state.attachments[i] = pAttachmentInfo ?
+          tu_image_view_from_handle(pAttachmentInfo->pAttachments[i]) :
+          cmd->state.framebuffer->attachments[i];
++#ifdef TU_HAS_DARWIN
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (cmd->state.attachments[i] &&
++          (att->store || att->store_stencil || att->resolve_views || att->clear_mask))
++         tu_cmd_note_write_image(cmd, cmd->state.attachments[i]->image);
++#endif
+    }
+ 
+    for (unsigned i = 0; i < pass->attachment_count - pass->user_attachment_count; i++) {
+@@ -7067,6 +7159,10 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       VK_FROM_HANDLE(tu_image_view, view,
+                      pRenderingInfo->pColorAttachments[i].imageView);
+       cmd->state.attachments[a] = view;
++#ifdef TU_HAS_DARWIN
++      if (pRenderingInfo->pColorAttachments[i].storeOp != VK_ATTACHMENT_STORE_OP_NONE)
++         tu_cmd_note_write_image(cmd, view->image);
++#endif
+ 
+       if (cmd->dynamic_pass.subpass_count > 1) {
+          a = cmd->dynamic_subpasses[1].color_attachments[i].attachment;
+@@ -7078,6 +7174,10 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+          VK_FROM_HANDLE(tu_image_view, resolve_view,
+                         pRenderingInfo->pColorAttachments[i].resolveImageView);
+          cmd->state.attachments[a] = resolve_view;
++#ifdef TU_HAS_DARWIN
++         if (resolve_view)
++            tu_cmd_note_write_image(cmd, resolve_view->image);
++#endif
+       }
+    }
+ 
+@@ -7090,6 +7190,17 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+          pRenderingInfo->pStencilAttachment;
+       if (common_info && common_info->imageView != VK_NULL_HANDLE) {
+          VK_FROM_HANDLE(tu_image_view, view, common_info->imageView);
++#ifdef TU_HAS_DARWIN
++         bool ds_write =
++            (pRenderingInfo->pDepthAttachment &&
++             pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
++             pRenderingInfo->pDepthAttachment->storeOp != VK_ATTACHMENT_STORE_OP_NONE) ||
++            (pRenderingInfo->pStencilAttachment &&
++             pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE &&
++             pRenderingInfo->pStencilAttachment->storeOp != VK_ATTACHMENT_STORE_OP_NONE);
++         if (ds_write)
++            tu_cmd_note_write_image(cmd, view->image);
++#endif
+          if (pRenderingInfo->pDepthAttachment) {
+             cmd->state.clear_values[a].depthStencil.depth =
+                pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+@@ -7114,6 +7225,10 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                            common_info->resolveImageView);
+             a = cmd->dynamic_subpasses[0].resolve_attachments[cmd->dynamic_subpasses[0].color_count].attachment;
+             cmd->state.attachments[a] = resolve_view;
++#ifdef TU_HAS_DARWIN
++            if (resolve_view)
++               tu_cmd_note_write_image(cmd, resolve_view->image);
++#endif
+          }
+ 
+          if (cmd->dynamic_pass.subpass_count > 1) {
+@@ -7122,6 +7237,10 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                VK_FROM_HANDLE(tu_image_view, resolve_view,
+                               common_info->resolveImageView);
+                cmd->state.attachments[a] = resolve_view;
++#ifdef TU_HAS_DARWIN
++               if (resolve_view)
++                  tu_cmd_note_write_image(cmd, resolve_view->image);
++#endif
+             }
+          }
+       }
+@@ -8390,7 +8509,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
  
     /* Early exit if there is nothing to emit, saves CPU cycles */
     uint32_t dirty = cmd->state.dirty;
@@ -900,7 +1109,7 @@ index 60ad3a8..b2a6c8f 100644
        return VK_SUCCESS;
  
     struct tu_tess_params *tess_params = &cmd->state.tess_params;
-@@ -8468,10 +8544,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8468,10 +8589,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
     }
  
@@ -916,7 +1125,7 @@ index 60ad3a8..b2a6c8f 100644
           perf_debug(
              cmd->device,
              "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
-@@ -8479,6 +8556,29 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8479,6 +8601,29 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
           cmd->state.rp.gmem_disable_reason =
              "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
        }
@@ -946,7 +1155,7 @@ index 60ad3a8..b2a6c8f 100644
     }
  
     if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
-@@ -8560,7 +8660,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8560,7 +8705,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
           ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
           ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
           (dirty_fs_params ? 1 : 0) +
@@ -956,7 +1165,7 @@ index 60ad3a8..b2a6c8f 100644
  
        if (draw_state_count > 0)
           tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
-@@ -8584,6 +8685,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8584,6 +8730,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        if (dirty_lrz) {
           tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
        }
@@ -966,6 +1175,102 @@ index 60ad3a8..b2a6c8f 100644
     }
  
     tu_cs_sanity_check(cs);
+@@ -9866,6 +10015,13 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+          const VkBufferMemoryBarrier2 *barrier =
+             &dep_info->pBufferMemoryBarriers[i];
+          VK_FROM_HANDLE(tu_buffer, buffer, barrier->buffer);
++#ifdef TU_HAS_DARWIN
++         if (barrier->dstAccessMask &
++             (VK_ACCESS_2_SHADER_WRITE_BIT |
++              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++              VK_ACCESS_2_TRANSFER_WRITE_BIT))
++            tu_cmd_note_write_buffer(cmd, buffer);
++#endif
+          bool sparse_aliasing =
+             buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+          VkPipelineStageFlags2 sanitized_src_stage =
+@@ -9895,6 +10051,15 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+          const VkImageMemoryBarrier2 *barrier =
+             &dep_info->pImageMemoryBarriers[i];
+          VK_FROM_HANDLE(tu_image, image, barrier->image);
++#ifdef TU_HAS_DARWIN
++         if (barrier->dstAccessMask &
++             (VK_ACCESS_2_SHADER_WRITE_BIT |
++              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++              VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
++              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
++              VK_ACCESS_2_TRANSFER_WRITE_BIT))
++            tu_cmd_note_write_image(cmd, image);
++#endif
+ 
+          VkImageLayout old_layout = barrier->oldLayout;
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 17bebeb..2958558 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -12,6 +12,7 @@
+ 
+ #include "tu_common.h"
+ 
++#include "tu_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_descriptor_set.h"
+ #include "tu_device.h"
+@@ -673,6 +674,10 @@ struct tu_cmd_buffer
+    struct util_dynarray vis_stream_patchpoints;
+    struct util_dynarray vis_stream_bos;
+    struct util_dynarray vis_stream_cs_bos;
++#ifdef TU_HAS_DARWIN
++   /* Deduplicated darwin kernel BO handles written by commands in this command buffer. */
++   struct util_dynarray darwin_write_bos;
++#endif
+ 
+    struct util_dynarray cb_control_points;
+ 
+@@ -1015,4 +1020,42 @@ tu_fdm_num_layers(const struct tu_cmd_buffer *cmd)
+       (cmd->state.fdm_per_layer ? cmd->state.framebuffer->layers : 1);
+ }
+ 
++#ifdef TU_HAS_DARWIN
++static inline void
++tu_cmd_note_write_handle(struct tu_cmd_buffer *cmd, uint32_t handle)
++{
++   if (!handle)
++      return;
++   util_dynarray_foreach (&cmd->darwin_write_bos, uint32_t, h) {
++      if (*h == handle)
++         return;
++   }
++   util_dynarray_append(&cmd->darwin_write_bos, handle);
++}
++
++static inline void
++tu_cmd_note_write_bo(struct tu_cmd_buffer *cmd, const struct tu_bo *bo)
++{
++   if (!bo || !bo->darwin_handle)
++      return;
++   tu_cmd_note_write_handle(cmd, (uint32_t)bo->darwin_handle);
++}
++
++static inline void
++tu_cmd_note_write_image(struct tu_cmd_buffer *cmd, const struct tu_image *image)
++{
++   if (!image || (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) || !image->mem)
++      return;
++   tu_cmd_note_write_bo(cmd, image->mem->bo);
++}
++
++static inline void
++tu_cmd_note_write_buffer(struct tu_cmd_buffer *cmd, const struct tu_buffer *buffer)
++{
++   if (!buffer || (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
++      return;
++   tu_cmd_note_write_bo(cmd, buffer->bo);
++}
++#endif
++
+ #endif /* TU_CMD_BUFFER_H */
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 index 82efb07..1062f49 100644
 --- a/src/freedreno/vulkan/tu_device.cc
@@ -1291,7 +1596,7 @@ index ab27798..2a6c835 100644
     return VK_ERROR_INCOMPATIBLE_DRIVER;
  #endif
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
-index 4c2bf6a..b7eee73 100644
+index 4c2bf6a..d1e55e1 100644
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
 @@ -58,6 +58,13 @@ struct tu_bo {
@@ -1320,7 +1625,18 @@ index 4c2bf6a..b7eee73 100644
     int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
     VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
     VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
-@@ -221,6 +233,10 @@ tu_bo_init_dmabuf(struct tu_device *dev,
+@@ -154,6 +166,10 @@ struct tu_knl {
+    void (*submit_add_entries)(struct tu_device *device, void *_submit,
+                               struct tu_cs_entry *entries,
+                               unsigned num_entries);
++#ifdef TU_HAS_DARWIN
++   void (*submit_add_write_bos)(struct tu_device *device, void *_submit,
++                                const uint32_t *handles, unsigned count);
++#endif
+    void (*submit_add_bind)(struct tu_device *device,
+                            void *_submit,
+                            struct tu_sparse_vma *vma, uint64_t vma_offset,
+@@ -221,6 +237,10 @@ tu_bo_init_dmabuf(struct tu_device *dev,
  int
  tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
  
@@ -1331,7 +1647,7 @@ index 4c2bf6a..b7eee73 100644
  void
  tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);
  
-@@ -262,6 +278,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+@@ -262,6 +282,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
@@ -1341,10 +1657,10 @@ index 4c2bf6a..b7eee73 100644
  VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 new file mode 100644
-index 0000000..dd06bac
+index 0000000..d295814
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -0,0 +1,1224 @@
+@@ -0,0 +1,1255 @@
 +/*
 + * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
 + * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
@@ -2054,7 +2370,8 @@ index 0000000..dd06bac
 +/* ---- submissions ---- */
 +
 +struct tu_darwin_queue_submit {
-+   struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
++   struct util_dynarray commands;  /* NativeAdrenoAbiSubmitBuffer */
++   struct util_dynarray write_bos; /* uint32_t darwin_handle (deduplicated) */
 +};
 +
 +static void *
@@ -2069,6 +2386,7 @@ index 0000000..dd06bac
 +{
 +   struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
 +   util_dynarray_fini(&submit->commands);
++   util_dynarray_fini(&submit->write_bos);
 +   vk_free(&device->vk.alloc, submit);
 +}
 +
@@ -2085,6 +2403,27 @@ index 0000000..dd06bac
 +         .iova = entries[i].bo->iova + entries[i].offset,
 +         .bytes = entries[i].size,
 +      };
++   }
++}
++
++static void
++darwin_submit_add_write_bos(struct tu_device *device, void *_submit,
++                            const uint32_t *handles, unsigned count)
++{
++   struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
++   for (unsigned i = 0; i < count; i++) {
++      uint32_t handle = handles[i];
++      if (!handle)
++         continue;
++      bool seen = false;
++      util_dynarray_foreach (&submit->write_bos, uint32_t, existing) {
++         if (*existing == handle) {
++            seen = true;
++            break;
++         }
++      }
++      if (!seen)
++         util_dynarray_append(&submit->write_bos, handle);
 +   }
 +}
 +
@@ -2280,7 +2619,8 @@ index 0000000..dd06bac
 + * are taken. */
 +static VkResult
 +darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *entries,
-+                    unsigned count, uint32_t *fence)
++                    unsigned count, const uint32_t *write_bos, unsigned write_bo_count,
++                    uint32_t *fence)
 +{
 +   struct tu_device *dev = queue->device;
 +   NativeAdrenoAbiSubmit req = {};
@@ -2291,7 +2631,9 @@ index 0000000..dd06bac
 +
 +   for (unsigned attempt = 0; attempt < 64; attempt++) {
 +      NativeAdrenoAbiSubmitReply reply = {};
-+      kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
++      kern_return_t kr = dw.redwood
++         ? rw_submit(&req, write_bos, write_bo_count, &reply)
++         : dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
 +      if (kr == KERN_SUCCESS) {
 +         *fence = (uint32_t)reply.fence;
 +         return VK_SUCCESS;
@@ -2329,13 +2671,17 @@ index 0000000..dd06bac
 +
 +   uint32_t fence = 0;
 +   const unsigned total = util_dynarray_num_elements(&submit->commands, NativeAdrenoAbiSubmitBuffer);
++   const unsigned write_bo_count = util_dynarray_num_elements(&submit->write_bos, uint32_t);
++   const uint32_t *write_bos = write_bo_count
++      ? util_dynarray_element(&submit->write_bos, uint32_t, 0)
++      : NULL;
 +   if (total) {
 +      const NativeAdrenoAbiSubmitBuffer *all =
 +         util_dynarray_element(&submit->commands, NativeAdrenoAbiSubmitBuffer, 0);
 +      for (unsigned at = 0; at < total; at += NativeAdrenoAbiMaxBuffers) {
 +         unsigned count = MIN2(total - at, (unsigned)NativeAdrenoAbiMaxBuffers);
 +         uint32_t chunk_fence = 0;
-+         VkResult result = darwin_submit_chunk(queue, all + at, count, &chunk_fence);
++         VkResult result = darwin_submit_chunk(queue, all + at, count, write_bos, write_bo_count, &chunk_fence);
 +         if (result != VK_SUCCESS)
 +            return result;
 +         pthread_mutex_lock(&dw.lock);
@@ -2480,6 +2826,7 @@ index 0000000..dd06bac
 +   .submit_create = darwin_submit_create,
 +   .submit_finish = darwin_submit_finish,
 +   .submit_add_entries = darwin_submit_add_entries,
++   .submit_add_write_bos = darwin_submit_add_write_bos,
 +   .submit_add_bind = darwin_submit_add_bind,
 +   .queue_submit = darwin_queue_submit,
 +   .queue_wait_fence = darwin_queue_wait_fence,
@@ -2571,10 +2918,10 @@ index 0000000..dd06bac
 +}
 diff --git a/src/freedreno/vulkan/tu_knl_darwin_redwood.h b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
 new file mode 100644
-index 0000000..e23f55c
+index 0000000..e9ed80e
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,898 @@
 +/*
 + * dada (Xiaomi 15, Adreno 830, iOS 26): the NativeAdreno ABI carried over the kernel's RedwoodGPU service, which speaks Linux's msm DRM
 + * interface as IOKit calls (selector = the ioctl's low byte; the structures as Linux's; a buffer's CPU mapping is the client memory of
@@ -3109,6 +3456,146 @@ index 0000000..e23f55c
 +}
 +
 +static kern_return_t
++rw_submit_inner(const NativeAdrenoAbiSubmit *s, const uint32_t *write_bos,
++                unsigned write_bo_count, NativeAdrenoAbiSubmitReply *r)
++{
++   if (!s->buffer_count || s->buffer_count > NativeAdrenoAbiMaxBuffers)
++      return kIOReturnBadArgument;
++   const size_t base_cap = NativeAdrenoAbiMaxBuffers + ARRAY_SIZE(rw.hosts) + ARRAY_SIZE(rw.surfs);
++   size_t bos_cap = base_cap + write_bo_count;
++   if (bos_cap > 8192u)
++      bos_cap = 8192u;
++   struct drm_msm_gem_submit_bo bos_stack[NativeAdrenoAbiMaxBuffers + ARRAY_SIZE(rw.hosts) + ARRAY_SIZE(rw.surfs) + 192];
++   struct drm_msm_gem_submit_bo *bos = bos_stack;
++   if (bos_cap > ARRAY_SIZE(bos_stack)) {
++      bos = (struct drm_msm_gem_submit_bo *)malloc(bos_cap * sizeof(*bos));
++      if (!bos)
++         return kIOReturnNoMemory;
++   }
++   struct drm_msm_gem_submit_cmd cmds[NativeAdrenoAbiMaxBuffers];
++   unsigned nbos = 0;
++   /* Pin every handle referenced by this submit under rw.lock so a concurrent BoFree defers
++    * RW_GEM_CLOSE until WaitFence and DRM_MSM_GEM_SUBMIT complete. */
++   pthread_mutex_lock(&rw.lock);
++   for (unsigned i = 0; i < s->buffer_count; i++) {
++      const NativeAdrenoAbiSubmitBuffer *b = &s->buffers[i];
++      struct rw_bo *bo = rw_bo_slot((uint32_t)b->handle, false);
++      uint64_t base = (bo && bo->handle == (uint32_t)b->handle && !bo->closing) ? bo->iova : 0;
++      if (!base || b->iova < base) {
++         for (unsigned j = 0; j < nbos; j++) {
++            struct rw_bo *prev = rw_bo_slot(bos[j].handle, false);
++            if (prev && prev->handle == bos[j].handle && prev->in_flight)
++               prev->in_flight--;
++         }
++         pthread_mutex_unlock(&rw.lock);
++         if (bos != bos_stack)
++            free(bos);
++         return kIOReturnBadArgument;
++      }
++      unsigned at = 0;
++      while (at < nbos && bos[at].handle != (uint32_t)b->handle)
++         at++;
++      if (at == nbos) {
++         bo->in_flight++;
++         bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ, .handle = (uint32_t)b->handle, .presumed = base};
++      }
++      cmds[i] = (struct drm_msm_gem_submit_cmd){.type = MSM_SUBMIT_CMD_BUF, .submit_idx = at,
++                                                .submit_offset = (uint32_t)(b->iova - base), .size = (uint32_t)b->bytes};
++   }
++   /* BOs actually written by this submission (render/resolve attachments, blit/copy/clear destinations,
++    * storage-write barriers) carry genuine MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE WITHOUT
++    * GPU_SUBMIT_BO_TRACK (0x8000) so BoardGPU synchronizes scanout (shownReading), cache maintenance,
++    * cross-ring ordering, and drawn fences for real writers. */
++   for (unsigned w = 0; w < write_bo_count; w++) {
++      uint32_t handle = write_bos[w];
++      if (!handle)
++         continue;
++      unsigned at = 0;
++      while (at < nbos && bos[at].handle != handle)
++         at++;
++      if (at < nbos) {
++         bos[at].flags = (bos[at].flags & ~0x8000u) | MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE;
++         continue;
++      }
++      struct rw_bo *wb = rw_bo_slot(handle, false);
++      if (!wb || wb->handle != handle || wb->closing)
++         continue;
++      if (nbos >= bos_cap)
++         continue;
++      wb->in_flight++;
++      bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE,
++                                                   .handle = handle, .presumed = wb->iova};
++   }
++   /* the caller's own pages (RW_HOST) in every submission: the kernel pushes them out of the cache for the GPU to read */
++   for (unsigned h = 0; h < rw.host_count; h++) {
++      unsigned at = 0;
++      while (at < nbos && bos[at].handle != rw.hosts[h])
++         at++;
++      if (at == nbos) {
++         struct rw_bo *hb = rw_bo_slot(rw.hosts[h], false);
++         if (!hb || hb->handle != rw.hosts[h] || hb->closing)
++            continue;
++         if (nbos >= bos_cap)
++            continue;
++         hb->in_flight++;
++         bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ, .handle = rw.hosts[h],
++                                                      .presumed = hb->iova};
++      }
++   }
++   /* Untouched live IOSurface imports not already in bos[]: residency / drawn tracking only
++    * (MSM_SUBMIT_BO_READ | GPU_SUBMIT_BO_TRACK, NO MSM_SUBMIT_BO_WRITE) so BoardGPU does not stall
++    * on shownReading for live scanout surfaces that this submission does not write. */
++   for (unsigned h = 0; h < rw.surf_count; h++) {
++      unsigned at = 0;
++      while (at < nbos && bos[at].handle != rw.surfs[h])
++         at++;
++      if (at == nbos) {
++         struct rw_bo *sb = rw_bo_slot(rw.surfs[h], false);
++         if (!sb || sb->handle != rw.surfs[h] || sb->closing)
++            continue;
++         if (nbos >= bos_cap)
++            continue;
++         sb->in_flight++;
++         bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ | 0x8000, .handle = rw.surfs[h],
++                                                      .presumed = sb->iova};
++      }
++   }
++   pthread_mutex_unlock(&rw.lock);
++   if (s->wait_fence) {
++      NativeAdrenoAbiWaitFence w = {.fence = s->wait_fence, .timeout_ns = s->wait_timeout_ns};
++      kern_return_t kr = rw_call(NativeAdrenoMethodWaitFence, &w, sizeof(w), NULL, 0);
++      if (kr != KERN_SUCCESS) {
++         rw_submit_release_bos(bos, nbos);
++         if (bos != bos_stack)
++            free(bos);
++         return kr;
++      }
++   }
++   struct drm_msm_gem_submit req = {.flags = MSM_PIPE_3D0, .nr_bos = nbos, .nr_cmds = s->buffer_count,
++                                    .bos = (uint64_t)(uintptr_t)bos, .cmds = (uint64_t)(uintptr_t)cmds,
++                                    .queueid = rw.queue};
++   kern_return_t kr = rw_raw(RW_SEL(DRM_MSM_GEM_SUBMIT), &req, sizeof(req));
++   rw_submit_release_bos(bos, nbos);
++   if (bos != bos_stack)
++      free(bos);
++   if (kr == KERN_SUCCESS)
++      r->fence = req.fence;
++   return kr;
++}
++
++static kern_return_t
++rw_submit(const NativeAdrenoAbiSubmit *s, const uint32_t *write_bos,
++          unsigned write_bo_count, NativeAdrenoAbiSubmitReply *r)
++{
++   uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++   kern_return_t kr = rw_submit_inner(s, write_bos, write_bo_count, r);
++   rw_time(NativeAdrenoMethodSubmit, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started);
++   if (kr != KERN_SUCCESS)
++      rw_log("method %u: 0x%x", (unsigned)NativeAdrenoMethodSubmit, kr);
++   return kr;
++}
++
++static kern_return_t
 +rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size)
 +{
 +   switch (method) {
@@ -3253,83 +3740,7 @@ index 0000000..e23f55c
 +   case NativeAdrenoMethodSubmit: {
 +      const NativeAdrenoAbiSubmit *s = (const NativeAdrenoAbiSubmit *)in;
 +      NativeAdrenoAbiSubmitReply *r = (NativeAdrenoAbiSubmitReply *)out;
-+      if (!s->buffer_count || s->buffer_count > NativeAdrenoAbiMaxBuffers)
-+         return kIOReturnBadArgument;
-+      struct drm_msm_gem_submit_bo bos[NativeAdrenoAbiMaxBuffers + ARRAY_SIZE(rw.hosts) + ARRAY_SIZE(rw.surfs)];
-+      struct drm_msm_gem_submit_cmd cmds[NativeAdrenoAbiMaxBuffers];
-+      unsigned nbos = 0;
-+      /* Pin every handle referenced by this submit under rw.lock so a concurrent BoFree defers
-+       * RW_GEM_CLOSE until WaitFence and DRM_MSM_GEM_SUBMIT complete. */
-+      pthread_mutex_lock(&rw.lock);
-+      for (unsigned i = 0; i < s->buffer_count; i++) {
-+         const NativeAdrenoAbiSubmitBuffer *b = &s->buffers[i];
-+         struct rw_bo *bo = rw_bo_slot((uint32_t)b->handle, false);
-+         uint64_t base = (bo && bo->handle == (uint32_t)b->handle && !bo->closing) ? bo->iova : 0;
-+         if (!base || b->iova < base) {
-+            for (unsigned j = 0; j < nbos; j++) {
-+               struct rw_bo *prev = rw_bo_slot(bos[j].handle, false);
-+               if (prev && prev->handle == bos[j].handle && prev->in_flight)
-+                  prev->in_flight--;
-+            }
-+            pthread_mutex_unlock(&rw.lock);
-+            return kIOReturnBadArgument;
-+         }
-+         unsigned at = 0;
-+         while (at < nbos && bos[at].handle != (uint32_t)b->handle)
-+            at++;
-+         if (at == nbos) {
-+            bo->in_flight++;
-+            bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ, .handle = (uint32_t)b->handle, .presumed = base};
-+         }
-+         cmds[i] = (struct drm_msm_gem_submit_cmd){.type = MSM_SUBMIT_CMD_BUF, .submit_idx = at,
-+                                                   .submit_offset = (uint32_t)(b->iova - base), .size = (uint32_t)b->bytes};
-+      }
-+      /* the caller's own pages (RW_HOST) in every submission: the kernel pushes them out of the cache for the GPU to read */
-+      for (unsigned h = 0; h < rw.host_count; h++) {
-+         unsigned at = 0;
-+         while (at < nbos && bos[at].handle != rw.hosts[h])
-+            at++;
-+         if (at == nbos) {
-+            struct rw_bo *hb = rw_bo_slot(rw.hosts[h], false);
-+            if (!hb || hb->handle != rw.hosts[h] || hb->closing)
-+               continue;
-+            hb->in_flight++;
-+            bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ, .handle = rw.hosts[h],
-+                                                         .presumed = hb->iova};
-+         }
-+      }
-+      for (unsigned h = 0; h < rw.surf_count; h++) {
-+         unsigned at = 0;
-+         while (at < nbos && bos[at].handle != rw.surfs[h])
-+            at++;
-+         if (at == nbos) {
-+            struct rw_bo *sb = rw_bo_slot(rw.surfs[h], false);
-+            if (!sb || sb->handle != rw.surfs[h] || sb->closing)
-+               continue;
-+            sb->in_flight++;
-+            /* (0x8000, RedwoodGPU's GPU_SUBMIT_BO_TRACK: named for the "drawn" mark only, no cache push -- the plugin pushes
-+             * the surfaces a command uses itself, and a push of every surface of the process at every submission would cost) */
-+            bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | 0x8000, .handle = rw.surfs[h],
-+                                                         .presumed = sb->iova};
-+         }
-+      }
-+      pthread_mutex_unlock(&rw.lock);
-+      if (s->wait_fence) {
-+         NativeAdrenoAbiWaitFence w = {.fence = s->wait_fence, .timeout_ns = s->wait_timeout_ns};
-+         kern_return_t kr = rw_call(NativeAdrenoMethodWaitFence, &w, sizeof(w), NULL, 0);
-+         if (kr != KERN_SUCCESS) {
-+            rw_submit_release_bos(bos, nbos);
-+            return kr;
-+         }
-+      }
-+      struct drm_msm_gem_submit req = {.flags = MSM_PIPE_3D0, .nr_bos = nbos, .nr_cmds = s->buffer_count,
-+                                       .bos = (uint64_t)(uintptr_t)bos, .cmds = (uint64_t)(uintptr_t)cmds,
-+                                       .queueid = rw.queue};
-+      kern_return_t kr = rw_raw(RW_SEL(DRM_MSM_GEM_SUBMIT), &req, sizeof(req));
-+      rw_submit_release_bos(bos, nbos);
-+      if (kr == KERN_SUCCESS)
-+         r->fence = req.fence;
-+      return kr;
++      return rw_submit_inner(s, NULL, 0, r);
 +   }
 +   case NativeAdrenoMethodWaitFence: {
 +      const NativeAdrenoAbiWaitFence *w = (const NativeAdrenoAbiWaitFence *)in;
@@ -3453,6 +3864,30 @@ index dba43f9..8b010ed 100644
     tu_cs_emit_pkt4(cs, GRAS_SC_SCREEN_SCISSOR_TL(CHIP, 0).reg, vp->scissor_count * 2);
  
     for (uint32_t i = 0; i < vp->scissor_count; i++) {
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index e06cd57..dbfa8f8 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -488,6 +488,19 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+       submit_add_entries(device, submit, &dump_cmds, cs->entries,
+                          cs->entry_count);
+ 
++#ifdef TU_HAS_DARWIN
++      if (device->instance->knl->submit_add_write_bos) {
++         unsigned nwrite =
++            util_dynarray_num_elements(&cmd_buffer->darwin_write_bos, uint32_t);
++         if (nwrite) {
++            device->instance->knl->submit_add_write_bos(
++               device, submit,
++               util_dynarray_element(&cmd_buffer->darwin_write_bos, uint32_t, 0),
++               nwrite);
++         }
++      }
++#endif
++
+       if (u_trace_submission_data &&
+           u_trace_submission_data->timestamp_copy_data) {
+          struct tu_cs *cs = &u_trace_submission_data->timestamp_copy_data->cs;
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
 index 8c228e9..d99d55c 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
