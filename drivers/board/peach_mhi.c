@@ -72,10 +72,10 @@ _Static_assert((PEACH_SMMU_SCTLR_ON & PEACH_SMMU_SCTLR_CFCFG) == 0u,
 #define PEACH_PTE_NC_OS             (0x3ULL | (0ULL << 2) | (1ULL << 6) | (2ULL << 8) | (1ULL << 10) | (1ULL << 11))
 
 /* 32-bit IOVA arena [0x20000000..0x2fffffff] = 256 MiB -> 128 L3 tables (2 MiB each) */
-#define PEACH_IOVA_BASE             0x20000000u
+#define PEACH_IOVA_START             0x20000000u
 #define PEACH_IOVA_SIZE             0x10000000u
-#define PEACH_IOVA_END              (PEACH_IOVA_BASE + PEACH_IOVA_SIZE)
-#define PEACH_L2_BASE_IDX           (PEACH_IOVA_BASE >> 21) /* 256 */
+#define PEACH_IOVA_END              (PEACH_IOVA_START + PEACH_IOVA_SIZE)
+#define PEACH_L2_BASE_IDX           (PEACH_IOVA_START >> 21) /* 256 */
 #define PEACH_L3_SLOTS              (PEACH_IOVA_SIZE >> 21) /* 128 */
 #define PEACH_MIN_DMA_ALIGN         4096u
 #define PEACH_MAX_DMA_ALIGN         (2u * 1024u * 1024u)
@@ -634,7 +634,7 @@ peach_smmu_translate(uint32_t iova)
 	if (g_peach.pt_l1_va == 0 || g_peach.pt_l2_va == 0) {
 		return 0;
 	}
-	if (iova < PEACH_IOVA_BASE || iova >= PEACH_IOVA_END) {
+	if (iova < PEACH_IOVA_START || iova >= PEACH_IOVA_END) {
 		return 0;
 	}
 	l1 = (uint64_t *)g_peach.pt_l1_va;
@@ -1052,7 +1052,7 @@ peach_smmu_init(const struct hakios_pcie_ep *ep)
 	}
 
 	g_peach.smmu_active = true;
-	g_peach.iova_cursor = PEACH_IOVA_BASE;
+	g_peach.iova_cursor = PEACH_IOVA_START;
 	ok = true;
 	hakios_pcie_say("peach_mhi: apps_smmu active (SMR[%u]=%#x CB=%u OAS=%u/%ub SCTLR=%#x L1=%#llx)\n",
 	    smr_idx, smr_val, chosen_cb, oas, g_peach.smmu_pa_bits, sctlr_rd, (unsigned long long)l1_pa);
@@ -1080,7 +1080,7 @@ peach_smmu_map_range(uint32_t iova, vm_offset_t va, uint32_t map_size)
 	uint32_t first_slot = PEACH_L3_SLOTS, last_slot = 0;
 
 	if (l2 == NULL || (iova & 0xfffu) != 0u || (map_size & 0xfffu) != 0u ||
-	    iova < PEACH_IOVA_BASE || map_size > PEACH_IOVA_END - iova) {
+	    iova < PEACH_IOVA_START || map_size > PEACH_IOVA_END - iova) {
 		return false;
 	}
 

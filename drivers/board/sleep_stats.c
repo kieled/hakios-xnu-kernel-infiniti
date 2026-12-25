@@ -28,22 +28,10 @@
 #include "mmio.h"
 #include "smem.h"
 
-#define AOP_STATS_BASE          0x0c3f0000u     /* OnePlus 15 dumps/phone.dts: rpmh-stats-v4@c3f0000 */
-#define AOP_STATS_OFFSET_OFF    0x0004u         /* 0x0c3f0004: offset word to aosd/cxsd/ddr records */
+#define AOP_STATS_OFFSET_OFF    0x0004u         /* offset word to aosd/cxsd/ddr records within rpmh-stats-v4 */
 #define AOP_STATS_SIZE          0x1000u
 #define RECORD_SIZE             32u
 #define TICKS_PER_MS            19200u
-
-static bool
-is_sm8850_stats_capable(void)
-{
-	const struct hakios_board *board = hakios_board();
-
-	if (board == NULL || board->soc == NULL) {
-		return false;
-	}
-	return strcmp(board->soc, "sm8850") == 0 || strcmp(board->soc, "kaanapali") == 0;
-}
 
 static size_t
 record_print(char *out, size_t size, const char *name, const uint32_t w[8])
@@ -75,11 +63,11 @@ sysctl_sleep_stats SYSCTL_HANDLER_ARGS
 	uint32_t offset, rec_off = 0, w[8];
 	bool aop_ok = false;
 
-	if (!is_sm8850_stats_capable()) {
+	if (board == NULL || (board->ipc.aop_stats == 0 && board->ipc.smem == 0)) {
 		return ENOTSUP;
 	}
-	if (aop_page == 0) {
-		aop_page = ml_io_map(AOP_STATS_BASE, AOP_STATS_SIZE);
+	if (aop_page == 0 && board->ipc.aop_stats != 0) {
+		aop_page = ml_io_map(board->ipc.aop_stats, AOP_STATS_SIZE);
 	}
 	at = (size_t)scnprintf(text, sizeof(text), "since the start: %llu ms\n",
 	    __builtin_arm_rsr64("CNTVCT_EL0") / TICKS_PER_MS);

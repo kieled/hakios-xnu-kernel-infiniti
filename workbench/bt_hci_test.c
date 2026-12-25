@@ -319,7 +319,7 @@ sanitize_0c6d_and_qca_le(void)
 	for (unsigned i = 0; i < sizeof(qca_le_ops) / sizeof(qca_le_ops[0]); i++) {
 		uint8_t cmd[] = { 1, (uint8_t)qca_le_ops[i], (uint8_t)(qca_le_ops[i] >> 8), 0 };
 		CHECK(bt_answer_here(cmd, sizeof(cmd), BT_Q_DEFAULT, event, sizeof(event)) == 0,
-		    "WCN7861 native LE opcode %#04x must pass to controller", qca_le_ops[i]);
+		    "WCN7861 native LE opcode 0x%02x must pass to controller", qca_le_ops[i]);
 	}
 }
 

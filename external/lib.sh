@@ -60,6 +60,7 @@ export PYTHONHASHSEED=0
 
 ext_die() { echo "${0##*/}: $*" >&2; exit 1; }
 
+# shellcheck disable=SC2120
 ext_sha256() {
 	if command -v sha256sum > /dev/null 2>&1; then
 		sha256sum "$@"

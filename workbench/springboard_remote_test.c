@@ -42,7 +42,9 @@ typedef bool BOOL;
 #define YES true
 #define NO false
 #define nil NULL
+#ifndef __unused
 #define __unused __attribute__((unused))
+#endif
 
 struct test_method {
 	const char *name, *types;
@@ -157,6 +159,14 @@ __asm__(".text\n.globl test_msgSend\n.type test_msgSend, @function\ntest_msgSend
 	"movdqu 64(%rsp), %xmm4\nmovdqu 80(%rsp), %xmm5\nmovdqu 96(%rsp), %xmm6\nmovdqu 112(%rsp), %xmm7\n"
 	"add $128, %rsp\npop %r9\npop %r8\npop %rcx\npop %rdx\npop %rsi\npop %rdi\npop %rbp\njmp *%r11\n"
 	".size test_msgSend, .-test_msgSend\n");
+#elif defined(__aarch64__) && defined(__APPLE__)
+__asm__(".text\n.globl _test_msgSend\n_test_msgSend:\n"
+	"stp x29, x30, [sp, #-224]!\nmov x29, sp\nstp x0, x1, [sp, #16]\nstp x2, x3, [sp, #32]\nstp x4, x5, [sp, #48]\n"
+	"stp x6, x7, [sp, #64]\nstr x8, [sp, #80]\nstp q0, q1, [sp, #96]\nstp q2, q3, [sp, #128]\nstp q4, q5, [sp, #160]\n"
+	"stp q6, q7, [sp, #192]\nbl _test_imp_of\nmov x16, x0\n"
+	"ldp x0, x1, [sp, #16]\nldp x2, x3, [sp, #32]\nldp x4, x5, [sp, #48]\nldp x6, x7, [sp, #64]\nldr x8, [sp, #80]\n"
+	"ldp q0, q1, [sp, #96]\nldp q2, q3, [sp, #128]\nldp q4, q5, [sp, #160]\nldp q6, q7, [sp, #192]\n"
+	"ldp x29, x30, [sp], #224\nbr x16\n");
 #elif defined(__aarch64__)
 __asm__(".text\n.globl test_msgSend\n.type test_msgSend, %function\ntest_msgSend:\n"
 	"stp x29, x30, [sp, #-224]!\nmov x29, sp\nstp x0, x1, [sp, #16]\nstp x2, x3, [sp, #32]\nstp x4, x5, [sp, #48]\n"
@@ -258,9 +268,15 @@ static int sysctlbyname(const char *name, void *old, size_t *old_size, void *new
 }
 #define RTLD_DEFAULT NULL
 static void *dlsym(void *handle, const char *name) { (void)handle, (void)name; return NULL; }
-static bool replace_method(const char *c, const char *s, uintptr_t expected, IMP replacement, IMP *original_out)
+__attribute__((unused)) static bool replace_method(const char *c, const char *s, uintptr_t expected, IMP replacement, IMP *original_out)
 {
 	(void)c, (void)s, (void)expected, (void)replacement, (void)original_out;
+	return false;
+}
+__attribute__((unused)) static bool replace_method_typed(const char *class_name, const char *selector, const char *expected_types,
+    IMP replacement, IMP *original_out)
+{
+	(void)class_name, (void)selector, (void)expected_types, (void)replacement, (void)original_out;
 	return false;
 }
 

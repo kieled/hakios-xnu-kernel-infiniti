@@ -118,7 +118,7 @@ SOC_SCHEMA = {
     'pcie': {'parf': (int, True), 'phy': (int, True), 'tcsr_clkref': (int, True), 'dbi': (int, True),
              'atu': (int, True), 'cfg': (int, True), 'mem32': (int, True), 'mem32_size': (int, True)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
-            'smem_lock': (int, True)},
+            'smem_lock': (int, True), 'aop_stats': (int, False)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True)},
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
@@ -1353,8 +1353,9 @@ def table_text(socs, boards):
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams}{fastrpc_extra} }},')
         ipc = soc.get('ipc')
         if ipc:
+            aop_stats = f', .aop_stats = {ipc["aop_stats"]:#010x}' if 'aop_stats' in ipc else ''
             out.append(f'\t\t.ipc = {{ .aoss = {ipc["aoss"]:#010x}, .ipcc = {ipc["ipcc"]:#010x}, .smem = {ipc["smem"]:#010x}, '
-                       f'.smem_size = {ipc["smem_size"]:#x}, .smem_lock = {ipc["smem_lock"]:#010x} }},')
+                       f'.smem_size = {ipc["smem_size"]:#x}, .smem_lock = {ipc["smem_lock"]:#010x}{aop_stats} }},')
         rpmh = soc.get('rpmh')
         if rpmh:
             out.append(f'\t\t.rpmh = {{ .cmd_db = {rpmh["cmd_db"]:#010x}, .cmd_db_size = {rpmh["cmd_db_size"]:#x}, '

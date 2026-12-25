@@ -690,7 +690,7 @@ swr2_dump_diag(const char *why)
 			uint32_t st = (slv_st >> (2u * d)) & 3u;
 
 			if (id != 0 || st != 0) {
-				say("mic_wcd9395: DIAG[%s] swr2 dev %u: ID=%#014llx status=%u\n", why, d, id, st);
+				say("mic_wcd9395: DIAG[%s] swr2 dev %u: ID=0x%012llx status=%u\n", why, d, id, st);
 			}
 		}
 	}
@@ -740,7 +740,7 @@ probe_readonly(void)
 		uint32_t st = (slv_st >> (2u * d)) & 3u;
 
 		if (id != 0 || st != 0) {
-			say("mic_wcd9395: RO swr2 dev %u: ID=%#014llx status=%u%s\n",
+			say("mic_wcd9395: RO swr2 dev %u: ID=0x%012llx status=%u%s\n",
 			    d, id, st, id == WCD9395_TX_SLAVE_ID ? " (WCD9395-TX)" : "");
 			found++;
 		}
@@ -1132,7 +1132,7 @@ stage_m22_enum_and_scp_id(void)
 	/* Guarded reset: pulse TLMM GPIO 161 ONLY if WCD9395 TX slave is not already attached. */
 	dev = swr2_find_wcd9395_tx(&st);
 	if (dev != 0) {
-		say("mic_wcd9395: WCD9395 TX slave %#014llx already attached as dev %u (status=%u); skipping gpio%u reset\n",
+		say("mic_wcd9395: WCD9395 TX slave 0x%012llx already attached as dev %u (status=%u); skipping gpio%u reset\n",
 		    WCD9395_TX_SLAVE_ID, dev, st, reset_pin);
 	} else {
 		if (!codec_reset_pulse()) {
@@ -1157,7 +1157,7 @@ stage_m22_enum_and_scp_id(void)
 	if (dev == 0) {
 		uint32_t slv_st = block_rd(&blk_swr2, SWRM_MCP_SLV_STATUS);
 
-		say("mic_wcd9395: WCD9395 TX slave %#014llx did not attach (MCP_SLV_STATUS=%#x)\n",
+		say("mic_wcd9395: WCD9395 TX slave 0x%012llx did not attach (MCP_SLV_STATUS=%#x)\n",
 		    WCD9395_TX_SLAVE_ID, slv_st);
 		swr2_dump_diag("slave_not_attached");
 		if ((slv_st & 3u) == 1u) {
@@ -1178,7 +1178,7 @@ stage_m22_enum_and_scp_id(void)
 		}
 		return false;
 	}
-	say("mic_wcd9395: WCD9395 TX slave attached as dev %u (ID=%#014llx status=%u)\n",
+	say("mic_wcd9395: WCD9395 TX slave attached as dev %u (ID=0x%012llx status=%u)\n",
 	    dev, WCD9395_TX_SLAVE_ID, st);
 	codec_dev = dev;
 

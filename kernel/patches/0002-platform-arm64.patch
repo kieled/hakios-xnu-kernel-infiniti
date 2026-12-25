@@ -765,7 +765,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -4512,21 +4519,21 @@ pmap_remove_options(
+@@ -4510,7 +4517,7 @@ pmap_remove_options(
  	while (va < end) {
  		vm_map_address_t l;
  
@@ -774,11 +774,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  		/* rdar://84856940 */
  		unsigned int const BATCH_SIZE = 128 * pt_attr_leaf_size(pt_attr);
  
- 		l = va + BATCH_SIZE;
- 
- 		vm_map_address_t const l_twig = l & ~pt_attr_twig_offmask(pt_attr);
- 
- 		if (l_twig > (va & ~pt_attr_twig_offmask(pt_attr))) {
+@@ -4522,9 +4529,9 @@ pmap_remove_options(
  			// We're not allowed to cross an L2 boundary.
  			l = l_twig;
  		}

@@ -356,7 +356,9 @@ tags yet, so the current work is one section.
   crashed it -- writes far out of bounds, numbers from the file used as pointers, unbounded recursion on types, counts
   never checked, quadratic time. Every count is now bounded by the bits left, forward references and metadata ids are
   checked, recursive and too-deep types are refused, layouts are cached, and `.metallib` offsets are checked. A new
+<!-- paths of the old layout -->
   sanitizer check, `components/metal/tools/air/readercheck.sh`, reads the 35 good modules and refuses 70 bad ones;
+<!-- end -->
   ten minutes of fuzzing each copy afterwards found nothing. Over the 41146 shader modules of Darwin 27's own
   `.metallib` files the reader prints the same as before for every module it read before, and refuses none it read.
 - Wi-Fi's WPA2 handshake (`kernel/lx`): a forged message 1 from anyone in range between the access point's messages 1

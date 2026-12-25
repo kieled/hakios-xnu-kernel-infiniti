@@ -47,7 +47,7 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 | The plug-in | `components/metal/plugin/plugin/HakiosMetalCA.m` | the `MTLDevice` and its objects as Metal's private base classes want them, over the driver; the one that serves CoreAnimation |
 | Mesa for the phone | `components/metal/plugin/tools/mk-mesa.sh` | Mesa 25.0.7's compiler archives, cross-built arm64e |
 | Mesa for this machine | `components/metal/plugin/tools/mk-mesa-host.sh` | the same with the front end, for `make test MESA=1` and `make sweep MESA=1` |
-| The bundle | `darwin/userland/metal.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
+| The bundle | `darwin/userland/metal27.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
 | The images | `darwin/userland/root26-darwin.sh`, `darwin/tools/mkimage26.py --metal` | the bundle in the small image (`/hakios/lib/HakiosMetal.bundle`); in the system image the link `/System/Library/Extensions/HakiosMetal.bundle` to it, and the system's `.metallib` files |
 
 Only the window server is shown the device (the plug-in's default). `metal_all=1` shows it to every process.
@@ -57,7 +57,7 @@ Only the window server is shown the device (the plug-in's default). `metal_all=1
 On top of the iOS 27 steps in `Documentation/darwin26-boot.md`, with the kernel built:
 
 ```sh
-bash darwin/userland/metal.sh            # Mesa's compiler, the driver, the plug-in: $OBJ/HakiosMetal
+bash darwin/userland/metal27.sh          # Mesa's compiler, the driver, the plug-in: $OBJ/HakiosMetal
 bash darwin/userland/root26-darwin.sh       # the small image, with lib/HakiosMetal.bundle
 LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree-prune" \
     python3 darwin/tools/mkimage26.py --prune --metal "$IOS/system27-metal.apfs"
@@ -164,7 +164,7 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   scanning the surface out itself, scaled by its own scaler, with no copy. (`bench screenshot` reads the panel's
   memory while a copy writes it, so a screenshot in motion holds rows of two frames; the recording does not.)
 - **Compiled stages across boots.** `/private/var` starts empty at every boot of iOS 27 here. The stages a run
-  compiled are taken off the phone over SSH (`darwin/tools/metal-cache-pull.sh`) into the next small image, where
+  compiled are taken off the phone over SSH (`darwin/tools/arcturus-cache-pull.sh`) into the next small image, where
   the plug-in reads them after its own cache (`/hakios/share/hakios-metal-cache`).
 - **Other processes.** The window server, iconservicesagent, Weather and Maps are shown the device (`metal_procs=NAME,NAME`
   shows it to others). Weather draws its skies with VFX on Metal and, without a device, ends at launch.
@@ -187,6 +187,8 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
 
 ## The first generation
 
+<!-- paths of the old layout -->
 `components/metal/src/metal_driver.m` and `components/metal/tools/mesa/air` are the Gallium-based plug-in and its front end
 of the iOS 16/26 work. That plug-in found most of what iOS 26 asks (items 1, 2 and 4 above came from it). Neither
 is built for iOS 27. The glass validation tools are with them: `components/metal/tools/air/glassref.m`, `glasscase.c`.
+<!-- end -->

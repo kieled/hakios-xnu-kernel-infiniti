@@ -50,7 +50,7 @@ tr '\0' '\n' < "$list" | grep -i "hac[k]ios" | while read -r f; do echo "old nam
 # the bitcode of its own kernels (graphics/arcturus/tools/kernels/*.ll, made by graphics/arcturus/Makefile), not someone else's
 for f in $(scan -lIE "0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x"); do
 	n=$(grep -cE "0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x[0-9a-f]{2}, 0x" "$f")
-	case "$f" in ./graphics/arcturus/validation/fixtures/*_bc.hpp) continue ;; esac
+	case "$f" in ./graphics/arcturus/validation/fixtures/*_bc.hpp|./components/metal/plugin/tests/fixtures/*_bc.hpp) continue ;; esac
 	[ "$n" -gt 64 ] && say "byte array ($n rows): $f"
 done
 [ $bad = 0 ] && echo "nothing found"

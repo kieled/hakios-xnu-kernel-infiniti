@@ -30,6 +30,7 @@ F:	drivers/board/sound.c
 F:	drivers/board/speaker.c
 F:	drivers/board/speaker_tfa9865.c
 F:	drivers/board/mic.c
+F:	drivers/board/mic_wcd9395.c
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
 F:	components/audio/
@@ -41,18 +42,21 @@ T:	workbench/sound_driver_test.c
 T:	workbench/speaker_driver_test.c
 T:	workbench/speaker_tfa9865_test.c
 T:	workbench/mic_driver_test.c
+T:	workbench/mic_wcd9395_test.c
 T:	workbench/adsp_driver_test.c
 T:	workbench/guard_test.c
 D:	Documentation/drivers.md
-K:	speaker-aw88261, speaker-tfa9865, mic-wcd938x, adsp; sound=, adsp=
+K:	speaker-aw88261, speaker-tfa9865, mic-wcd938x, mic-wcd9395, adsp; sound=, adsp=
 
 BACKLIGHT AND BRIGHTNESS
 F:	drivers/board/backlight.c
 F:	drivers/board/backlight_core.h
+F:	drivers/board/colour_core.h
 F:	components/brightness/
 T:	workbench/backlight_driver_test.c
 T:	workbench/backlight_test.c
 T:	workbench/brightness_slider_test.c
+T:	workbench/colour_test.c
 D:	Documentation/backlight.md
 K:	backlight { }; backlight=
 
@@ -60,10 +64,18 @@ BATTERY
 F:	drivers/board/battery.c
 F:	drivers/board/battery_core.h
 F:	drivers/board/plug_watch_core.h
+F:	drivers/board/soccp_batt.c
+F:	drivers/board/soccp_batt_core.h
+F:	drivers/board/vbat.c
+F:	drivers/board/vbat_core.h
 F:	drivers/iokit/BoardBattery.cpp
+F:	components/power/
 T:	workbench/battery_driver_test.c
+T:	workbench/battery_health_test.c
 T:	workbench/plug_watch_test.c
-K:	battery-uefi; battery=
+T:	workbench/soccp_batt_test.c
+T:	workbench/vbat_test.c
+K:	battery-uefi; battery=, soccp_batt=, vbat=
 
 BLUETOOTH
 F:	drivers/board/bt_uart.c
@@ -142,10 +154,12 @@ F:	userland/
 F:	init/
 F:	lib/
 F:	components/apple-id/
+F:	components/installer/
 F:	tools/sapd/
 F:	components/location/
 F:	components/statusbar/
 F:	components/tweaks/
+F:	components/video/
 F:	components/wallpaper/
 F:	components/upstream.dts
 T:	workbench/qemu_post_test.sh (with a kernel: make qemu)
@@ -156,6 +170,8 @@ T:	workbench/init_test.c
 T:	workbench/backboard_input_test.c
 T:	workbench/backboard_input16_test.c
 T:	workbench/springboard_remote_test.c
+T:	workbench/vtparavirt_test.c
+T:	workbench/zipread_test.c
 D:	darwin/README.md
 D:	Documentation/darwin26-boot.md
 D:	Documentation/darwin27-ubuntu.ru.md
@@ -172,18 +188,21 @@ D:	Documentation/boot-args.md
 GPU AND METAL
 F:	drivers/board/adreno.c
 F:	drivers/board/adreno_profile.h
+F:	drivers/board/dpu13_scanout.h
 F:	drivers/board/gen8_regs.h
 F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
+F:	drivers/iokit/MiniM2Scaler.cpp
 F:	components/metal/
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
+T:	workbench/dpu13_scanout_test.c
 T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
-K:	gpu-a660; gpu=, metal=
+K:	gpu-a660, gpu-gen8; gpu=, metal=
 
 HAPTICS
 F:	drivers/board/haptic.c
@@ -261,6 +280,7 @@ F:	drivers/board/scmi_perf.c
 F:	drivers/board/ddr.c
 F:	drivers/board/bench.c
 F:	drivers/board/cputop.c
+F:	drivers/board/sleep_stats.c
 F:	drivers/iokit/MiniIOReport.cpp
 T:	workbench/cpufreq_driver_test.c
 T:	workbench/scmi_perf_test.c
@@ -424,6 +444,8 @@ F:	tools/analyze-userland.sh
 F:	tools/recording.py
 F:	tools/mk-focaltech-fw.py
 F:	tools/mk-libdeflate.sh
+F:	tools/opencore.sh
+F:	tools/package.py
 F:	scripts/
 F:	workbench/run.sh
 F:	workbench/mutate.sh
@@ -473,7 +495,9 @@ F:	drivers/board/peach_wlfw.c
 F:	drivers/board/peach_ce.c
 F:	drivers/board/peach_wmi.c
 F:	drivers/board/peach_dp.c
+F:	drivers/board/peach_dp.h
 F:	drivers/board/peach_wpa.c
+F:	drivers/board/peach_wpa.h
 F:	drivers/board/peach_sta.c
 F:	drivers/board/wlfw.c
 F:	drivers/board/lx.c
@@ -491,6 +515,10 @@ F:	kernel/lx/src/lx_wpa.h
 T:	workbench/wifi_driver_test.c
 T:	workbench/pcie_test.c
 T:	workbench/peach_mhi_test.c
+T:	workbench/peach_wmi_test.c
+T:	workbench/peach_dp_test.c
+T:	workbench/peach_wpa_test.c
+T:	workbench/peach_sta_test.c
 T:	workbench/apple80211_test.c
 T:	workbench/station_test.c
 T:	workbench/lx_test.c

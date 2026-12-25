@@ -156,6 +156,7 @@
 		smem-size = <0x200000>;         // ... and its size
 		smem-lock = <0x01f43000>;       // the lock on it: hwlocks = <&tcsr_mutex N> of the qcom,smem node, which is
 		                                // N x 0x1000 into the qcom,tcsr-mutex block (0x1f40000 + 3 x 0x1000)
+		aop-stats = <0x0c3f0000>;       // optional: AOP rpmh-stats-v4 MMIO base (for kern.hakios.sleep_stats)
 	};
 
 	// RPMh: for the features "ddr-rpmh", "adsp" and "gpu-a660", and for the part drivers that ask it for a

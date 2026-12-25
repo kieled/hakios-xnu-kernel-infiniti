@@ -33,7 +33,7 @@ mkdir -p "$B"
 cd "$B"
 
 hash256() {
-	if [ "$(uname -s)" = Darwin ]; then shasum -a 256 "$@"; else sha256sum "$@"; fi
+	if [ "$(uname -s)" = Darwin ]; then shasum -a 256; else sha256sum; fi
 }
 check_hash256() {
 	if [ "$(uname -s)" = Darwin ]; then shasum -a 256 -c -s; else sha256sum -c --quiet; fi

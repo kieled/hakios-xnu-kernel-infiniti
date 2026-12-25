@@ -97,7 +97,7 @@ class Arm64e(unittest.TestCase):
 
 class Pruned(unittest.TestCase):
     def test_what_a_pruned_image_leaves_out(self):
-        for rel in ('Applications/Setup.app/Setup', 'Applications/CollectionsPosterApp.app/x',
+        for rel in ('Applications/Bridge.app/Bridge', 'Applications/CollectionsPosterApp.app/x',
                     'System/Library/Isp/fw.bin', 'System/Library/Fonts/AppFonts/a.ttf',
                     'System/Library/CoreImage/PortraitFilters.cifilter/x.metallib',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Assets.car'):
@@ -105,6 +105,7 @@ class Pruned(unittest.TestCase):
 
     def test_what_it_keeps(self):
         for rel in ('Applications/Preferences.app/Preferences', 'Applications/Maps.app/Maps', 'Applications/MapsLike.app/x',
+                    'Applications/Setup.app/Setup',
                     'System/Library/CoreImage/PortraitFilters.cifilter/Info.plist',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Info.plist',
                     'System/Library/Fonts/Core/SFUI.ttf', 'usr/lib/dyld'):

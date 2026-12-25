@@ -2,7 +2,7 @@
 
 Each recipe fetches one upstream project at a pinned commit or SHA-256-verified tarball, applies the
 checked-in patch beside the recipe, and builds strictly out of tree inside `$EXT` (default:
-`$XNUDEPS/build/turnip-m2v`, i.e. `/Users/kield/Projects/hakios-op15/xnu-12377-hakios-deps/build/turnip-m2v`).
+`$XNUDEPS/build/turnip-m2v`).
 No upstream tarballs, clones, or build outputs are ever stored inside `hakios-xnu-kernel/`.
 
 ## Build Order

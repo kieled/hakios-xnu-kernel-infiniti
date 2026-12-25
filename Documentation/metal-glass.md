@@ -42,6 +42,7 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 
 ## The pieces
 
+<!-- paths of the old layout -->
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Adreno 642 bring-up, Renoir profile (chip 0x06060010, 285–490 MHz, zap shader via TrustZone) | `drivers/board/adreno.c`; the profile is `gpu { }` of the renoir package's board file (`renoir/board.dts` on the `devices` branch) | `gpu=1` started it on 2026-11-07: GPU clock measured at 490,001,684 Hz |
@@ -523,3 +524,4 @@ one under QEMU, on softpipe, which is the phone's path with the CPU in place of 
    `sample_every=10` with `userland/tools/samples.py --profile` says where a process spends its time in it.
 4. Before that, on the build machine, what the phone's compiler makes of a library: `components/metal/tools/air/ir3sweep.sh`
    (and `-p` for a vertex and fragment pair), and `components/metal/tools/air/memcheck.sh` for the same under memcheck.
+<!-- end -->

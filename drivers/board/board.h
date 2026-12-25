@@ -233,6 +233,7 @@ struct hakios_board {
 		uint32_t ipcc;                  /* the block the processors ring each other through */
 		uint32_t smem, smem_size;       /* the memory they share, as the boot loader laid it out */
 		uint32_t smem_lock;             /* the hardware lock that guards its allocations */
+		uint32_t aop_stats;             /* optional AOP rpmh-stats-v4 MMIO base (sleep_stats); 0: none */
 	} ipc;
 
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */

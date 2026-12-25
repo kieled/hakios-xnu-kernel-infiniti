@@ -90,7 +90,12 @@ done
 # (each copy's first comment may say where it is used, and its #ifdef KERNEL part is the kernel's own; the rest is
 # what a program sees, and is the kernel's word for word)
 seen_by_programs() {
-	sed '1,/^ \*\/$/d' "$1" | awk '/^#ifdef KERNEL$/ { skip = 1; next } skip && /^#endif/ { skip = 0; next } !skip'
+	sed '1,/^ \*\/$/d' "$1" | awk '
+		!skip && /^#ifdef KERNEL$/ { skip = 1; depth = 1; next }
+		skip && /^#if/ { depth++; next }
+		skip && /^#endif/ { if (--depth == 0) skip = 0; next }
+		!skip
+	'
 }
 for copy in userland/userland/src/board/*.h; do
 	kernel=include/board/$(basename "$copy")

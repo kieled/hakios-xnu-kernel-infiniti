@@ -27,6 +27,7 @@
 #include <kern/startup.h>
 #include <kern/simple_lock.h>
 #include <kern/percpu.h>
+#include <os/atomic_private.h>
 #include <machine/machine_routines.h>
 #include <libkern/crypto/register_crypto.h>
 #include <libkern/crypto/rand.h>
