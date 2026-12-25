@@ -1012,7 +1012,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,145 @@ bad:
+@@ -6724,16 +7016,150 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1083,12 +1083,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +}
 +
 +/*
-+ * Boot-arg exec_deny=NAME[,NAME...] (default "PerfPowerServices"): programs of those file names are not started
-+ * (EPERM). Darwin 26's power log spun one core at 100 % from boot to the end of every run, saying nothing, with the cores at
-+ * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
-+ * is refused here. exec_deny= (empty): nothing refused.
++ * Boot-arg exec_deny=NAME[,NAME...] (default "PerfPowerServices,FinHealthXPCServices,BackgroundShortcutRunner,IntelligencePlatformComputeService,ScreenTimeWidgetExtension,mobileassetd,ValidUpdater,STExtractionService,com.apple.StreamingUnzipService"):
++ * programs of those file names are not started (EPERM). Darwin 26's power log spun one core at 100 % from boot to
++ * the end of every run, saying nothing, with the cores at 102-105 C; launchd starts it on demand for a Mach service,
++ * from a definition outside the image's job list (g2k48), so it is refused here. The additional defaults prevent
++ * crash/CPU loops and stop MobileAsset downloads/extraction (mobileassetd, ValidUpdater, STExtractionService,
++ * com.apple.StreamingUnzipService) from filling /private/var ramfs to ENOSPC on RAM boots. exec_deny= (empty) or exec_deny=none: nothing refused.
 + */
-+static TUNABLE_STR(exec_deny_names, 512, "exec_deny", "PerfPowerServices");
++static TUNABLE_STR(exec_deny_names, 512, "exec_deny",
++    "PerfPowerServices,FinHealthXPCServices,BackgroundShortcutRunner,"
++    "IntelligencePlatformComputeService,ScreenTimeWidgetExtension,"
++    "mobileassetd,ValidUpdater,STExtractionService,com.apple.StreamingUnzipService");
 +
 +static bool
 +exec_denied(struct image_params *imgp)
@@ -1116,7 +1121,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL ? imgp->ip_ndp->ni_cnd.cn_pnbuf : "(no path)");
 +		}
 +	}
-+	if (*p == 0) {
++	if (*p == 0 || strcmp(p, "none") == 0) {
 +		return false;
 +	}
 +	while (*p != 0) {
@@ -1158,7 +1163,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,119 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7323,119 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1278,7 +1283,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8323,33 @@ handle_mac_transition:
+@@ -7789,11 +8328,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1317,7 +1322,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9323,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9328,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

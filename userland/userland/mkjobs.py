@@ -255,7 +255,10 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             # spaceattributiond 28x 10s respawn loop on RAM /var; icloudmailagent SIGTRAP on pruned CoreML weight.bin;
             # finhealthd FinHealthXPCServices SIGABRT loop. financed is kept because passd synchronously depends on
             # com.apple.financed.service.coredatastore and SIGTRAPs if it is pruned.)
-            'safetyalertsd', 'spaceattributiond', 'icloudmailagent', 'finhealthd')
+            'safetyalertsd', 'spaceattributiond', 'icloudmailagent', 'finhealthd',
+            # (Background asset downloads over Wi-Fi fill /private/var ramfs to 65536/65536 pages / ENOSPC,
+            # triggering interactive SpringBoard restart loops and vm-compressor-space-shortage Jetsam kills.)
+            'mobileassetd', 'ValidUpdater')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

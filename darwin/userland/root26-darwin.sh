@@ -448,6 +448,9 @@ PRUNE_JOBS=(
 	com.apple.spaceattributiond
 	com.apple.icloudmailagent
 	com.apple.finhealthd
+	# Background asset downloads over Wi-Fi fill /private/var ramfs to 65536/65536 (ENOSPC / SpringBoard restart loop)
+	com.apple.mobileassetd
+	com.apple.ValidUpdater
 	# Apple Intelligence / Generative / ML catalog & model managers
 	com.apple.intelligenceplatformd
 	com.apple.intelligencecontextd
