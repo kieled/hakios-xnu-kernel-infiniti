@@ -243,9 +243,10 @@ struct hakios_board {
 
 	/* the keys on the PMICs (board: buttons { }); a peripheral is slave << 8 | the high byte of its registers */
 	struct {
-		uint16_t pon;                   /* the power-on block: power, and volume down on its RESIN_N */
-		uint16_t volume_up;             /* the GPIO volume up pulls low */
-		const char *pon_name, *volume_up_name;  /* for the log: "GPIO6 of the PM8350" */
+		uint16_t pon;                   /* the power-on block: power on KPDPWR_N, and the other volume key on RESIN_N */
+		uint16_t volume_up;             /* the GPIO volume up pulls low (0 when volume_down is on GPIO instead) */
+		uint16_t volume_down;           /* the GPIO volume down pulls low (0 when volume_up is on GPIO, the default) */
+		const char *pon_name, *volume_up_name, *volume_down_name;       /* for the log: "GPIO6 of the PM8350" */
 	} buttons;
 
 	/* the PMIC's real-time clock (board: rtc { }); a peripheral as in buttons { }. 0: the board names none, nothing is read */
@@ -523,6 +524,7 @@ void hakios_bt_host_quiesce(void);
 void hakios_pcie_init(void);
 void hakios_pcie_stop(void);
 void hakios_pcie_quiesce(void);
+void hakios_pcie_sn4_set_active(bool active);
 
 /* Unpack Apple 'l10r' (MTLPixelFormatBGR10A2Unorm: B10[9:0], G10[19:10], R10[29:20], A2[31:30]) to 8-bit BGRA. */
 static inline uint32_t

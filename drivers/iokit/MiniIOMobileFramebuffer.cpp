@@ -60,13 +60,21 @@ enum {
 	kFBMethodGetID                  = 7,
 	kFBMethodGetDisplaySize         = 8,
 	kFBMethodRequestPowerChange     = 12,
+	kFBMethodSetDebugFlags          = 15,
+	kFBMethodSetGammaTable          = 17,
+	kFBMethodIsMainDisplay          = 18,
 	kFBMethodSwapSignal             = 20,
+	kFBMethodSetDisplayDevice       = 22,
 	kFBMethodGetDigitalOutState     = 25,
+	kFBMethodGetGammaTable          = 27,
 	kFBMethodGetDotPitch            = 28,
 	kFBMethodGetDisplayArea         = 29,
+	kFBMethodSetVideoPowerSavings   = 33,
+	kFBMethodSetBrightnessCorrection = 50,
 	kFBMethodSwapCancel             = 52,
 	kFBMethodSetMatrix              = 55,
 	kFBMethodGetColorRemapMode      = 57,
+	kFBMethodSetParameter           = 68,
 	kFBMethodNotifications          = 72,
 	kFBMethodChangeFrameInfo        = 73,
 	kFBMethodSupportedFrameInfo     = 74,
@@ -74,6 +82,8 @@ enum {
 	kFBMethodGetBlock               = 79,
 	kFBMethodSwapCancelAll          = 81,
 	kFBMethodGetProtectionOptions   = 82,
+	kFBMethodSetContrast            = 84,
+	kFBMethodBindDisplay            = 88,
 };
 
 /* The swap request (IOMobileFramebufferSwapEnd): 0x46c bytes, of which we read these. */
@@ -293,7 +303,8 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
-extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" */
+extern "C" void hakios_cpufreq_frame_hint(uint32_t gap_ms);
+extern "C" bool hakios_cpufreq_touch_recent(uint32_t window_ms);
 extern "C" void hakios_gpu_boost(void) __attribute__((weak));
 #define CTL_INTF_FLUSH          0x110
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
@@ -595,7 +606,8 @@ public:
 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
 	uint64_t        fSwapTime;              /* when the last swap was handed over */
-	uint64_t        fLastHintSwap;          /* when show() last ran, to gate cpufreq hints to active motion */
+	uint64_t        fLastHintSwap;          /* when show() last ran, to gate cpufreq/GPU hints to active motion */
+	uint32_t        fFastSwapStreak;        /* consecutive swaps with gap < 25 ms (>= 40 fps animation) */
 	uint32_t        fStatSwapsLate;         /* swaps that came more than a refresh and a quarter after the one before (and no pause) */
 	/*
 	 * The same three for IOReport (MiniIOReport.cpp), as a phone's display driver has them: a channel group
@@ -2544,9 +2556,10 @@ IOMobileFramebuffer::copyBackBuffer(void)
 static void
 outside(MiniIOSurface * s, const char * what, bool quiescing)
 {
-	static unsigned told;
+	static uint32_t told;
 
-	if (!quiescing && ml_get_interrupts_enabled() && told++ < 8) {
+	if (!quiescing && ml_get_interrupts_enabled() &&
+	    os_atomic_load(&told, relaxed) < 8 && os_atomic_inc_orig(&told, relaxed) < 8) {
 		IOLog("MiniIOMobileFramebuffer: %s of surface %u (%ux%u, %u bytes a row, at %u of %u bytes) would be read past its "
 		    "memory: not drawn\n", what, s->sid, s->info.width, s->info.height, s->info.bytesPerRow, s->info.offset,
 		    s->info.allocSize);
@@ -2951,16 +2964,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool report;
 
 	/*
-	 * Hint the CPU governor only while frames are arriving at active-motion cadence (< 45 ms apart, >= ~22 fps).
-	 * Periodic idle updates (e.g. Home Screen Clock icon ticks at 1-10 Hz) must not hold moving == true forever;
-	 * touch input already calls hakios_cpufreq_hint() immediately on first finger contact (board/input.c).
+	 * Hint the CPU governor and GPU only while swaps are genuinely high-rate (>= 3 consecutive swaps
+	 * with gap < 25 ms, i.e. >= 40 fps animation) or while touch input was recently active (< 500 ms).
+	 * Background 22-30 fps wallpaper/spinner swaps must not pin CPU/GPU clocks; touch input already
+	 * calls hakios_cpufreq_hint() immediately on first finger contact (board/input.c).
 	 */
 	if (fLastHintSwap != 0) {
 		uint64_t gapNs = 0;
 
 		absolutetime_to_nanoseconds(began - fLastHintSwap, &gapNs);
-		if (gapNs < 45ull * NSEC_PER_MSEC) {
-			hakios_cpufreq_hint();
+		uint32_t gapMs = gapNs >= (uint64_t)UINT32_MAX * NSEC_PER_MSEC ? UINT32_MAX : (uint32_t)(gapNs / NSEC_PER_MSEC);
+		if (gapMs < 25u) {
+			if (fFastSwapStreak < UINT32_MAX) {
+				fFastSwapStreak++;
+			}
+		} else {
+			fFastSwapStreak = 0;
+		}
+		if (fFastSwapStreak >= 3u || (gapMs < 45u && hakios_cpufreq_touch_recent(500u))) {
+			hakios_cpufreq_frame_hint(gapMs);
 			if (hakios_gpu_boost) {
 				hakios_gpu_boost();
 			}
@@ -3854,6 +3876,54 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		out[0] = mach_absolute_time();
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
+
+	case kFBMethodIsMainDisplay:                    /* IOMobileFramebufferIsMainDisplay: out: 1 (disp0 is main) */
+		if (args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		out[0] = 1;
+		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+
+	case kFBMethodGetDigitalOutState:               /* IOMobileFramebufferGetDigitalOutState: out: 0 (internal panel) */
+	case kFBMethodGetColorRemapMode:                /* IOMobileFramebufferGetColorRemapMode: out: 0 (normal) */
+		if (args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		out[0] = 0;
+		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+
+	case kFBMethodSetDebugFlags:                    /* IOMobileFramebufferSetDebugFlags: in: mask, value; out: prev (0) */
+		if (args->scalarInputCount < 2) {
+			return kIOReturnBadArgument;
+		}
+		if (args->scalarOutputCount >= 1) {
+			out[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+
+	case kFBMethodSetDisplayDevice:                 /* IOMobileFramebufferSetDisplayDevice: in: device (0 = primary) */
+	case kFBMethodSetVideoPowerSavings:             /* IOMobileFramebufferEnableDisableVideoPowerSavings: in: enable */
+	case kFBMethodBindDisplay:                      /* IOMobileFramebufferOpenByName: in: displayID */
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		return kIOReturnSuccess;
+
+	case kFBMethodSetBrightnessCorrection:          /* IOMobileFramebufferSetBrightnessCorrection: in: correction, displayID */
+		if (args->scalarInputCount < 2) {
+			return kIOReturnBadArgument;
+		}
+		return kIOReturnSuccess;
+
+	case kFBMethodSetGammaTable:                    /* 3084-byte hardware LUT: unsupported */
+	case kFBMethodGetGammaTable:                    /* 3084-byte hardware LUT: unsupported (caller frees buffer on error) */
+	case kFBMethodGetDisplayArea:                   /* 8-byte struct output: unsupported rather than guessing layout */
+	case kFBMethodSetParameter:                     /* Tritium/VRR/panel calibration parameters: unsupported */
+	case kFBMethodSetContrast:                      /* 4-byte float contrast LUT helper: unsupported */
+		return kIOReturnUnsupported;
 
 	default:
 		break;

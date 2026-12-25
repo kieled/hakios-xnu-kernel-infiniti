@@ -52,6 +52,7 @@
 #define PEACH_STA_UNMAP_Q_SIZE          8u
 #define PEACH_STA_LISTEN_INTERVAL       10u
 #define PEACH_STA_DEFAULT_DWELL_MS      110u
+#define PEACH_STA_SN4_IDLE_US           500000ULL       /* >= 500 ms zero TX/RX -> drop SN4 to 50 MB/s idle floor */
 
 /* 802.11 HT / VHT capability bits */
 #define PEACH_HT_CAP_LDPC               (1u << 0)
@@ -311,6 +312,10 @@ struct peach_sta_ctx {
 	uint64_t                 last_alive_us;
 	uint32_t                 rekey_count;
 	uint32_t                 addba_count;
+
+	/* Dynamic PCIe0 SN4 BCM scaling (active during bring-up/scan/assoc/TX/RX, idle floor after >= 500 ms quiet) */
+	bool                     sn4_active;
+	uint64_t                 last_sn4_activity_us;
 };
 
 /* ---- Global state --------------------------------------------------------------------------------- */
@@ -1468,12 +1473,23 @@ peach_sta_on_vdev_stats(void *ctx, const struct peach_wmi_stats_snap *snap)
 }
 
 static void
+peach_sta_sn4_touch(struct peach_sta_ctx *st)
+{
+	st->last_sn4_activity_us = peach_sta_now_us(st);
+	if (!st->sn4_active) {
+		st->sn4_active = true;
+		hakios_pcie_sn4_set_active(true);
+	}
+}
+
+static void
 peach_sta_on_eth_rx(void *ctx, const uint8_t *frame, uint32_t len)
 {
 	struct peach_sta_ctx *st = (struct peach_sta_ctx *)ctx;
 
 	if (!st || !st->joined || !frame || len < 14u || len > HAKIOS_NET_FRAME_MAX)
 		return;
+	peach_sta_sn4_touch(st);
 	if (g_en0_attached)
 		hakios_net_input(frame, len);
 }
@@ -1486,6 +1502,7 @@ peach_sta_on_eapol_rx(void *ctx, const uint8_t *frame, uint32_t len)
 
 	if (!st || !frame || len <= 14u || len > PEACH_STA_EAPOL_MAX_FRAME)
 		return;
+	peach_sta_sn4_touch(st);
 	if ((st->eapol_q_in - st->eapol_q_out) >= PEACH_STA_EAPOL_Q_SIZE)
 		return;
 	slot = &st->eapol_q[st->eapol_q_in % PEACH_STA_EAPOL_Q_SIZE];
@@ -1674,6 +1691,7 @@ peach_sta_process_one_eapol(struct peach_sta_ctx *st, bool is_rekey, bool *autho
 		st->eapol_tx_frame[12] = 0x88u;
 		st->eapol_tx_frame[13] = 0x8eu;
 		memcpy(st->eapol_tx_frame + 14u, reply_body, reply_len);
+		peach_sta_sn4_touch(st);
 		if (!peach_dp_tx(&st->dp, st->eapol_tx_frame, total, true))
 			return EIO;
 		if (!is_rekey) {
@@ -2713,10 +2731,11 @@ peach_sta_do_power(struct peach_sta_ctx *st, bool on)
 
 /* ---- Single-Owner peach-wifi Kernel Thread -------------------------------------------------------- */
 
-static void
+static uint32_t
 peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
 {
 	uint32_t budget = 32u;
+	uint32_t sent = 0u;
 
 	while (budget-- > 0u) {
 		uint16_t len = 0u;
@@ -2731,6 +2750,9 @@ peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
 		bytes = st->tx_q[st->tx_out % PEACH_STA_TX_QUEUE].bytes;
 		lck_mtx_unlock(&peach_sta_lock);
 
+		/* Raise PCIe0 SN4 to active bandwidth before pushing TX packets to DP TCL1. */
+		peach_sta_sn4_touch(st);
+
 		/* Slot stays ours until tx_out advances (only peach-wifi mutates tx_out).
 		 * If the TX ring/buffer pool is momentarily full while joined, stop draining
 		 * so the packet is retried on the next tick rather than silently dropped. */
@@ -2741,7 +2763,9 @@ peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
 		if (st->tx_out != st->tx_in)
 			st->tx_out++;
 		lck_mtx_unlock(&peach_sta_lock);
+		sent++;
 	}
+	return sent;
 }
 
 static void
@@ -2781,11 +2805,15 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 				rc = peach_sta_do_power(st, power_on);
 				break;
 			case PEACH_CMD_SCAN:
+				peach_sta_sn4_touch(st);
 				rc = peach_sta_do_scan(st, &st->cmd_scan);
+				peach_sta_sn4_touch(st);
 				break;
 			case PEACH_CMD_JOIN:
+				peach_sta_sn4_touch(st);
 				rc = peach_sta_do_join(st, &st->cmd_join);
 				bzero(&st->cmd_join, sizeof(st->cmd_join));
+				peach_sta_sn4_touch(st);
 				break;
 			case PEACH_CMD_LEAVE:
 				peach_sta_teardown_assoc(st, st->joined);
@@ -2821,7 +2849,7 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 
 		/* 2. Drain en0 TX queue into DP TCL1 */
 		if (st->joined)
-			peach_sta_drain_tx_queue(st);
+			work += peach_sta_drain_tx_queue(st);
 
 		/* 3. Poll HTC/WMI/HTT + DP TX completions / RX frames / BA */
 		work += peach_sta_pump(st);
@@ -2859,6 +2887,17 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 
 		if (peach_sta_stopping(st))
 			break;
+
+		/* 5b. Scale PCIe0 SN4 down to 50 MB/s idle floor after >= 500 ms with zero TX/RX activity */
+		if (st->sn4_active) {
+			uint64_t now = peach_sta_now_us(st);
+
+			if (now >= st->last_sn4_activity_us &&
+			    (now - st->last_sn4_activity_us) >= PEACH_STA_SN4_IDLE_US) {
+				st->sn4_active = false;
+				hakios_pcie_sn4_set_active(false);
+			}
+		}
 
 		/* 6. Wait for TX / command wakeup (2 ms tick while joined, 10 ms while idle) */
 		if (work == 0u) {
@@ -3504,6 +3543,8 @@ peach_wifi_start(const struct hakios_pcie_ep *ep, bool scan_only)
 	/* Full station mode (pcie=6 / wifi=1): start single owner thread peach-wifi */
 	st->running = true;
 	st->thread_started = true;
+	st->sn4_active = true;
+	st->last_sn4_activity_us = peach_sta_now_us(st);
 	memcpy(peach_sta_ops.address, st->own_mac, 6u);
 
 	if (kernel_thread_start(peach_wifi_thread, st, &thread) != KERN_SUCCESS) {

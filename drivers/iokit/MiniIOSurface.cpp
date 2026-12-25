@@ -59,6 +59,8 @@ enum {
 	kSurfaceMethodRemoveValue       = 11,
 	kSurfaceMethodBindAccel         = 12,
 	kSurfaceMethodInit              = 13,
+	kSurfaceMethodSetSurfaceNotify  = 17,   /* IOSurfaceClientSetSurfaceNotify: async wake port + ref[3] + 24-byte struct */
+	kSurfaceMethodRemoveSurfaceNotify = 18, /* IOSurfaceClientRemoveSurfaceNotify: 24-byte struct */
 	kSurfaceMethodLog               = 19,
 	kSurfaceMethodSetPurgeable      = 20,
 	kSurfaceMethodSetOwnership      = 21,
@@ -278,6 +280,34 @@ static void
 surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
 {
 	MiniIOSurfaceClearKept();
+}
+
+/* Drain all idle kept surface buffers (releasing descriptors outside gSurfaceKeptLock); returns bytes freed. */
+static uint64_t
+surfaceKeptDrainAll(void)
+{
+	IOBufferMemoryDescriptor * toRelease[SURFACE_KEPT];
+	uint32_t count = 0;
+	uint64_t freed = 0;
+
+	if (gSurfaceKeptLock == NULL) {
+		return 0;
+	}
+	IOLockLock(gSurfaceKeptLock);
+	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy) {
+			toRelease[count++] = gSurfaceKept[i].memory;
+			freed += gSurfaceKept[i].memory->getCapacity();
+			gSurfaceKept[i].memory = NULL;
+			gSurfaceKept[i].clear = false;
+			gSurfaceKept[i].since = 0;
+		}
+	}
+	IOLockUnlock(gSurfaceKeptLock);
+	for (uint32_t i = 0; i < count; i++) {
+		toRelease[i]->release();
+	}
+	return freed;
 }
 
 /* Memory for a surface: the state page and `bytes` after it, all zeroes. */
@@ -1047,11 +1077,15 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 	if (s->memory == NULL) {
-		IOBufferMemoryDescriptor * buf = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+		vm_size_t want = (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc);
+		IOBufferMemoryDescriptor * buf = surfaceMemory(want);
 
-		/* (none: the GPU's programs' kept buffers let go -- BoardGPU.cpp's trimming -- and once more) */
-		if (buf == NULL && hakios_gpu_trim_all() != 0) {
-			buf = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+		/* (none: drain idle kept surface buffers and the GPU's kept/spare buffers, then retry once) */
+		if (buf == NULL) {
+			uint64_t drained = surfaceKeptDrainAll() + hakios_gpu_trim_all();
+			if (drained != 0) {
+				buf = surfaceMemory(want);
+			}
 		}
 		if (buf == NULL) {
 			IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
@@ -2089,28 +2123,43 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	ret = copyObjectForPortNameInTask(fTask, (mach_port_name_t) args->scalarInput[0], &obj);
 	right = OSDynamicCast(IOSurfaceSendRight, obj);
 	if (ret != kIOReturnSuccess || right == NULL || right->surface == NULL) {
-		static unsigned said;
+		if (args->scalarInput[0] == 0) {
+			static bool port0Said;
 
-		if (said++ < 48) {
-			char procname[32] = "?";
+			if (!os_atomic_xchg(&port0Said, true, relaxed)) {
+				char procname[32] = "?";
 
-			proc_selfname(procname, sizeof(procname));
-			traceLine("MiniIOSurface: %s[%d] looked up a surface from port %#llx: %s\n", procname, proc_selfpid(),
-			    args->scalarInput[0], ret != kIOReturnSuccess ? "no object behind the port" : obj ? "not a surface's port" :
-			    "no surface");
+				proc_selfname(procname, sizeof(procname));
+				traceLine("MiniIOSurface: %s[%d] looked up a surface from port 0: %s (suppressing further port-0 lookups)\n",
+				    procname, proc_selfpid(), ret != kIOReturnSuccess ? "no object behind the port" : obj ?
+				    "not a surface's port" : "no surface");
+			}
+		} else {
+			static uint32_t said;
+
+			if (os_atomic_load(&said, relaxed) < 48 && os_atomic_inc_orig(&said, relaxed) < 48) {
+				char procname[32] = "?";
+
+				proc_selfname(procname, sizeof(procname));
+				traceLine("MiniIOSurface: %s[%d] looked up a surface from port %#llx: %s\n", procname, proc_selfpid(),
+				    args->scalarInput[0], ret != kIOReturnSuccess ? "no object behind the port" : obj ?
+				    "not a surface's port" : "no surface");
+			}
 		}
 		OSSafeReleaseNULL(obj);
 		return kIOReturnBadArgument;
 	}
 	{
-		static unsigned found;
+		static uint32_t found;
+		uint32_t foundCount;
 
-		if (found++ < 48) {
+		if (os_atomic_load(&found, relaxed) < 48 && (foundCount = os_atomic_inc_orig(&found, relaxed)) < 48) {
 			char procname[32] = "?";
 
 			proc_selfname(procname, sizeof(procname));
 			traceLine("MiniIOSurface: %s[%d] found surface %u (%ux%u) from port %#llx (%u found)\n", procname, proc_selfpid(),
-			    right->surface->sid, right->surface->info.width, right->surface->info.height, args->scalarInput[0], found);
+			    right->surface->sid, right->surface->info.width, right->surface->info.height, args->scalarInput[0],
+			    foundCount + 1);
 		}
 	}
 	IOLockLock(gSurfaceLock);
@@ -2479,8 +2528,14 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	if (fClosed) {
 		return kIOReturnNotOpen;
 	}
+	if (args->asyncWakePort != MACH_PORT_NULL &&
+	    (args->asyncReference == NULL || args->asyncReferenceCount == 0)) {
+		return kIOReturnBadArgument;
+	}
 	ret = method(selector, args);
-	if (ret == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL && selector != kSurfaceMethodEventAddListener) {
+	if (ret == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL &&
+	    args->asyncReference != NULL && args->asyncReferenceCount > 0 &&
+	    selector != kSurfaceMethodEventAddListener) {
 		releaseAsyncReference64(args->asyncReference);
 	}
 	return ret;
@@ -2545,9 +2600,8 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	IOReturn ret;
 	static uint32_t hk_calls;
 
-	if (hk_calls < 40) {
+	if (os_atomic_load(&hk_calls, relaxed) < 40 && os_atomic_inc_orig(&hk_calls, relaxed) < 40) {
 		char procname[32] = "?";
-		hk_calls++;
 		proc_selfname(procname, sizeof(procname));
 		IOLog("MiniIOSurface: %s[%d] selector %u (scalars %u in, %u out; structure %u in, %u out)\n", procname,
 		    proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount, args->structureInputSize,
@@ -2579,6 +2633,8 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	case kSurfaceMethodSetValue:
 	case kSurfaceMethodCopyValue:
 	case kSurfaceMethodRemoveValue:
+	case kSurfaceMethodSetSurfaceNotify:
+	case kSurfaceMethodRemoveSurfaceNotify:
 	case kSurfaceMethodSetBulkAttachments:
 	case kSurfaceMethodSetCoreVideoBridgedKeys:
 		if (args->structureInputDescriptor != NULL) {
@@ -2597,6 +2653,26 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 			ret = methodCopyValue(args, in, inSize);
 		} else if (selector == kSurfaceMethodRemoveValue) {
 			ret = methodRemoveValue(args, in, inSize);
+		} else if (selector == kSurfaceMethodSetSurfaceNotify) {
+			/*
+			 * IOSurfaceClientSetSurfaceNotify (IOSurfaceNotifierCreate): async call with wake port,
+			 * reference[3] ({0, callback, refcon}), and 24-byte struct ({callback, refcon, flags}).
+			 * No surface notifications are delivered here; externalMethod() releases asyncWakePort on
+			 * kIOReturnSuccess so no Mach port send right leaks.
+			 */
+			if (args->asyncWakePort == MACH_PORT_NULL || args->asyncReference == NULL ||
+			    args->asyncReferenceCount < 3 || inSize < 24) {
+				ret = kIOReturnBadArgument;
+			} else {
+				ret = kIOReturnSuccess;
+			}
+		} else if (selector == kSurfaceMethodRemoveSurfaceNotify) {
+			/* IOSurfaceClientRemoveSurfaceNotify: synchronous call with 24-byte struct ({0, refcon, 0}). */
+			if (args->asyncWakePort != MACH_PORT_NULL || inSize < 24) {
+				ret = kIOReturnBadArgument;
+			} else {
+				ret = kIOReturnSuccess;
+			}
 		} else if (selector == kSurfaceMethodSetCoreVideoBridgedKeys) {
 			ret = methodSetBridgedKeys(in, inSize);
 		} else {

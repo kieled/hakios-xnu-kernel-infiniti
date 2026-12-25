@@ -127,6 +127,10 @@ A WCN6750 wired as redwood's has a driver of its own (feature `bluetooth-wcn6750
 pins, clock votes and supplies are that phone's, so the board names only where its UART is, `bt-wcn6750 { }` with the
 serial engine and its QUP wrapper; the clock controller, the pins and RPMh are the SoC file's.
 
+In `buttons { }` (feature `buttons-pmic`), `pon` is the PMIC power-on block (power on `KPDPWR_N`, and one volume key on
+`RESIN_N`) and the board gives either `volume-up` (default: `RESIN_N` is volume down, PMIC GPIO is volume up) or
+`volume-down` (inverted wiring, e.g. OnePlus 15: `RESIN_N` is volume up, PMIC GPIO is volume down), not both.
+
 ## The SoC file
 
 A package carries its chip's `soc.dtsi`, and the board's `soc = "..."` names it. Two phones with one

@@ -80,7 +80,8 @@ type_name(int32_t type)
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
 		/* (iOS 27's, read out of IO80211's gAppleIoucIndexToString) */
-		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 365, "DISPLAY_STATE" },
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 353, "NSS" },
+		{ 365, "DISPLAY_STATE" },
 		{ 383, "SET_PROPERTY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" },
 		{ 481, "HEARTBEAT" }, { 483, "EXTERNAL_POWER_STATE" }, { 485, "APP_STATE" }, { 512, "INFRA_ENUMERATED" },
 		{ 552, "DEVICE_TYPE_IN_DHCP_ALLOW" }, { 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" },
@@ -243,6 +244,15 @@ auth_refused(uint32_t upper)
 	return -1;
 }
 
+/*
+ * POWER_DEBUG_INFO (115): 2568 bytes (0xa08, verified in iOS 27.2 IO80211.framework _Apple80211CopyValue
+ * case 115). No version header; offset 0 is INSTANT_TIME_STAMP (uint32_t), followed by instant and cached
+ * sleep/wake duration counters through offset 2548.
+ */
+struct apple80211_power_debug_info {
+	uint8_t data[2568];
+};
+
 /* the link event's data (at least 32 bytes, or the framework drops the event) */
 struct apple80211_link_changed {
 	uint8_t down, unused_0[3];
@@ -254,6 +264,8 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
+_Static_assert(sizeof(struct apple80211_power_debug_info) == 2568,
+    "POWER_DEBUG_INFO as iOS 27.2 IO80211 expects it");
 _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
     "the association request as Darwin 16.5 has it");
 _Static_assert(sizeof(struct apple80211_assoc_v27) == 656 &&
@@ -526,6 +538,16 @@ get(struct apple80211req *request)
 	case 5:                                 /* power save: off (APPLE80211_POWERSAVE_MODE_DISABLED); the radio's own is not told */
 		request->req_val = 0;
 		return 0;
+	case 115: {                             /* POWER_DEBUG_INFO: 2568-byte zeroed power counters (iOS 27.2 IO80211) */
+		struct apple80211_power_debug_info *info = kalloc_data(sizeof(*info), Z_WAITOK | Z_ZERO);
+
+		if (info == NULL) {
+			return ENOMEM;
+		}
+		error = give(request, info, sizeof(*info));
+		kfree_data(info, sizeof(*info));
+		return error;
+	}
 	case 51: {                              /* the regulatory country the radio keeps to: three bytes, the code and a NUL */
 		char code[3] = { 0 };
 
@@ -652,6 +674,9 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 353:                               /* NSS: active spatial streams (2x2 MIMO WCN7861/WCN6750 when joined, 0 idle) */
+		request->req_val = state->phase == HAKIOS_STA_JOINED ? 2 : 0;
+		break;
 	default:
 		error = EOPNOTSUPP;
 		break;

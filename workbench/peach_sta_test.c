@@ -191,6 +191,9 @@ static bool g_force_wake_ret = true;
 static unsigned g_force_wake_on_calls;
 static unsigned g_force_wake_off_calls;
 static bool g_force_wake_held;
+static bool g_sn4_active = true;
+static unsigned g_sn4_active_calls;
+static unsigned g_sn4_idle_calls;
 
 bool
 hakios_wifi_radio_address(uint8_t *address)
@@ -276,6 +279,16 @@ peach_mhi_force_wake(bool enable)
 	__atomic_store_n(&g_force_wake_held, false, __ATOMIC_RELEASE);
 	sim_record_force_wake(false);
 	return true;
+}
+
+void
+hakios_pcie_sn4_set_active(bool active)
+{
+	__atomic_store_n(&g_sn4_active, active, __ATOMIC_RELEASE);
+	if (active)
+		__atomic_fetch_add(&g_sn4_active_calls, 1u, __ATOMIC_RELAXED);
+	else
+		__atomic_fetch_add(&g_sn4_idle_calls, 1u, __ATOMIC_RELAXED);
 }
 
 static uint32_t g_rand_state = 0x12345678u;
@@ -2096,6 +2109,9 @@ sim_setup(void)
 	g_force_wake_on_calls = 0u;
 	g_force_wake_off_calls = 0u;
 	g_force_wake_held = false;
+	__atomic_store_n(&g_sn4_active, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_sn4_active_calls, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_sn4_idle_calls, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_scan_should_abort, false, __ATOMIC_RELEASE);
 }
 
@@ -3170,6 +3186,86 @@ scenario_join_path_regressions(void)
 	sim_teardown();
 }
 
+/* ---- Scenario 11: Dynamic PCIe0 SN4 BCM scaling on idle / scan / join / TX / RX ------------------ */
+
+static void
+scenario_sn4_idle_and_activity_scaling(void)
+{
+	struct hakios_pcie_ep ep;
+	struct hakios_sta_scan scan;
+	struct hakios_sta_join join;
+	uint8_t tx_pkt[64];
+	struct fake_mbuf mbuf;
+
+	sim_setup();
+	memset(&ep, 0, sizeof(ep));
+	g_sim->echo_data_rx = true;
+
+	peach_wifi_attach_early_en0();
+	CHECK(peach_wifi_start(&ep, false), "peach_wifi_start(full) failed");
+	/* Bring-up keeps SN4 active */
+	CHECK(__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_idle_calls, __ATOMIC_ACQUIRE) == 0u,
+	    "SN4 stayed active throughout bring-up/firmware load");
+
+	/* After >= 500 ms with zero TX/RX activity, poll loop drops SN4 to idle floor */
+	WAIT_FOR(!__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE), 1200);
+	CHECK(!__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_idle_calls, __ATOMIC_ACQUIRE) == 1u,
+	    "SN4 dropped to idle after >= 500 ms quiet (active=%d idle_calls=%u)",
+	    __atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&g_sn4_idle_calls, __ATOMIC_ACQUIRE));
+
+	/* Scan wakes SN4 back to active */
+	memset(&scan, 0, sizeof(scan));
+	scan.passive = true;
+	CHECK(g_sta_ops->scan(&scan) == 0, "scan failed");
+	CHECK(__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_active_calls, __ATOMIC_ACQUIRE) == 1u,
+	    "scan woke SN4 to active (active=%d active_calls=%u)",
+	    __atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&g_sn4_active_calls, __ATOMIC_ACQUIRE));
+
+	/* Idle again -> drops to idle */
+	WAIT_FOR(!__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE), 1200);
+	CHECK(!__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_idle_calls, __ATOMIC_ACQUIRE) == 2u,
+	    "SN4 dropped back to idle after scan quiet");
+
+	/* Join wakes SN4 to active */
+	memset(&join, 0, sizeof(join));
+	memcpy(join.ssid, "PeachOpen5G", 11u);
+	join.ssid_length = 11u;
+	join.security = HAKIOS_STA_OPEN;
+	CHECK(g_sta_ops->join(&join) == 0, "join failed");
+	CHECK(__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_active_calls, __ATOMIC_ACQUIRE) == 2u,
+	    "join woke SN4 to active");
+
+	/* While joined and quiet for >= 500 ms -> drops to idle */
+	WAIT_FOR(!__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE), 1200);
+	CHECK(!__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_idle_calls, __ATOMIC_ACQUIRE) == 3u,
+	    "joined idle dropped SN4 after >= 500 ms");
+
+	/* TX/RX packet immediately wakes SN4 back to active */
+	memset(tx_pkt, 0, sizeof(tx_pkt));
+	memcpy(tx_pkt + 0u, g_sim->aps[0].bssid, 6u);
+	memcpy(tx_pkt + 6u, g_net_link->address, 6u);
+	tx_pkt[12] = 0x08u; tx_pkt[13] = 0x00u;
+	tx_pkt[14] = 0x45u; tx_pkt[15] = 0xaau;
+	mbuf.data = tx_pkt;
+	mbuf.length = sizeof(tx_pkt);
+	CHECK(g_net_link->transmit(&mbuf, sizeof(tx_pkt)), "TX packet enqueue failed");
+	WAIT_FOR(__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE), 500);
+	CHECK(__atomic_load_n(&g_sn4_active, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_sn4_active_calls, __ATOMIC_ACQUIRE) == 3u,
+	    "TX/RX packet woke SN4 back to active");
+
+	peach_wifi_stop();
+	sim_teardown();
+}
+
 /* ---- Scenario runner ------------------------------------------------------------------------------ */
 
 int
@@ -3189,6 +3285,7 @@ main(int argc, char **argv)
 		{ "wmi_stage5_forensics",               scenario_wmi_stage5_forensics },
 		{ "stage8_rollback_and_teardown_safety", scenario_stage8_rollback_and_teardown_safety },
 		{ "join_path_regressions",              scenario_join_path_regressions },
+		{ "sn4_idle_and_activity_scaling",      scenario_sn4_idle_and_activity_scaling },
 	};
 	const size_t n = sizeof(scenarios) / sizeof(scenarios[0]);
 

@@ -496,16 +496,26 @@ class Check(Sandbox):
         for section, reason in (
                 ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-up = <0x18d>;\n\t};\n};\n', None),
                 ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-up = <0x18d>;\n\t\tvolume-up-name = "GPIO6 of the PM8350";\n\t};\n};\n', None),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-down = <0x18d>;\n\t};\n};\n', None),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-down = <0x18d>;\n\t\tvolume-down-name = "GPIO6 of the PMH0101";\n\t};\n};\n', None),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-up = <0x18d>;\n\t\tvolume-down = <0x18e>;\n\t};\n};\n', 'mutually exclusive'),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-up = <0x18d>;\n\t\tvolume-down-name = "GPIO6";\n\t};\n};\n', 'volume-down-name goes with volume-down'),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-down = <0x18d>;\n\t\tvolume-up-name = "GPIO6";\n\t};\n};\n', 'volume-up-name goes with volume-up'),
                 ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-up = <0x8d00>;\n\t};\n};\n', 'SPMI slave << 8'),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-down = <0x8d00>;\n\t};\n};\n', 'SPMI slave << 8'),
                 ('/ {\n\tbuttons {\n\t\tpon = <0x100>;\n\t\tvolume-up = <0x18d>;\n\t};\n};\n', 'SPMI slave << 8'),
                 ('/ {\n\tbuttons {\n\t\tpon = <0x18d>;\n\t\tvolume-up = <0x18d>;\n\t};\n};\n', 'two peripherals'),
-                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t};\n};\n', '"volume-up" is missing')):
+                ('/ {\n\tbuttons {\n\t\tpon = <0x18d>;\n\t\tvolume-down = <0x18d>;\n\t};\n};\n', 'two peripherals'),
+                ('/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t};\n};\n', '"volume-up" or "volume-down" is missing')):
             with self.subTest(section=section):
                 path.write_text(listed + section)
                 if reason is None:
                     self.assertEqual(self.problems(), '')
                 else:
                     self.assertIn(reason, self.problems())
+        path.write_text(listed + '/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-down = <0x18d>;\n\t\tvolume-down-name = "GPIO6 of the PMH0101";\n\t};\n};\n')
+        self.assertIn('.buttons = { .pon = 0x013, .volume_down = 0x18d, .volume_down_name = "GPIO6 of the PMH0101" },',
+                      boards.table_text(*boards.load()))
         path.write_text(listed + '/ {\n\tbuttons {\n\t\tpon = <0x013>;\n\t\tvolume-up = <0x18d>;\n\t};\n};\n')
         text = boards.table_text(*boards.load())
         self.assertIn('.spmi = { .core = 0x0c440000, .cnfg = 0x0c40a000, .observer = 0x0e600000, .channels = 0x00000000, '
@@ -1784,6 +1794,9 @@ class DeviceTree(Sandbox):
         self.assertEqual(soc['spmi'], {'core': 0xc440000, 'cnfg': 0xc40a000, 'observer': 0xe600000, 'ee': 0,
                                        'channels': 0xc600000})
         self.assertEqual(board['buttons'], {'volume_up': 0x18d, 'volume_up_name': 'GPIO6 of the PM7325'})
+        # inverted wiring: volume down on the PMIC GPIO (linux,code = KEY_VOLUMEDOWN = 0x72), volume up on PON RESIN_N
+        _, inv_board, _ = devicetree.from_dts(source.replace('vol_up', 'vol_down').replace('0x73', '0x72'))
+        self.assertEqual(inv_board['buttons'], {'volume_down': 0x18d, 'volume_down_name': 'GPIO6 of the PM7325'})
         # a version 7 arbiter's node is one of its two buses: which, when it is not the first
         soc, _, _ = devicetree.from_dts(source.replace('qcom,ee = <0>;', 'qcom,ee = <0>; qcom,bus-id = <1>;'))
         self.assertEqual(soc['spmi'], {'core': 0xc440000, 'cnfg': 0xc40a000, 'observer': 0xe600000, 'ee': 0,

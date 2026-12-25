@@ -871,6 +871,62 @@ join_ios27_abi(void)
 	    memcmp(asked_join.passphrase, "classicpwd", 10) == 0, "classic 592-byte join mismatch");
 }
 
+/*
+ * Wave 4B: APPLE80211_IOC_NSS (353) and APPLE80211_IOC_POWER_DEBUG_INFO (115).
+ * Verified against iOS 27.2 WiFiPolicy + IO80211.framework:
+ *   - 353 (NSS): req_len=0, req_data=NULL, returns req_val = 2 when joined (2x2 MIMO), 0 otherwise.
+ *   - 115 (POWER_DEBUG_INFO): 2568-byte zeroed counter struct, bounds-checked on short/NULL buffers.
+ */
+static void
+nss_and_power_debug(void)
+{
+	struct apple80211req out;
+	uint8_t buf[2568 + 16];
+
+	/* 1. NSS (353): 0 when IDLE / SCANNING / JOINING; 2 when JOINED */
+	state.phase = HAKIOS_STA_IDLE;
+	memset(&out, 0xff, sizeof(out));
+	CHECK(request(false, 353, NULL, 0, &out) == 0 && out.req_val == 0, "NSS idle should return 0 (got %d)", out.req_val);
+	state.phase = HAKIOS_STA_SCANNING;
+	memset(&out, 0xff, sizeof(out));
+	CHECK(request(false, 353, NULL, 0, &out) == 0 && out.req_val == 0, "NSS scanning should return 0 (got %d)", out.req_val);
+	state.phase = HAKIOS_STA_JOINING;
+	memset(&out, 0xff, sizeof(out));
+	CHECK(request(false, 353, NULL, 0, &out) == 0 && out.req_val == 0, "NSS joining should return 0 (got %d)", out.req_val);
+	state.phase = HAKIOS_STA_JOINED;
+	memset(&out, 0xff, sizeof(out));
+	CHECK(request(false, 353, NULL, 0, &out) == 0 && out.req_val == 2, "NSS joined should return 2 (got %d)", out.req_val);
+	CHECK(strcmp(type_name(353), "NSS") == 0, "type_name(353) must be NSS");
+
+	/* 2. POWER_DEBUG_INFO (115): full 2568B zeroed while IDLE and while JOINED */
+	state.phase = HAKIOS_STA_IDLE;
+	memset(buf, FILL, sizeof(buf));
+	CHECK(request(false, 115, buf, 2568, NULL) == 0, "POWER_DEBUG_INFO full idle");
+	for (size_t i = 0; i < 2568; i++) {
+		CHECK(buf[i] == 0, "POWER_DEBUG_INFO byte %zu not zeroed (0x%02x)", i, buf[i]);
+	}
+	CHECK(untouched(buf, 2568, sizeof(buf)), "POWER_DEBUG_INFO overwrote past 2568");
+
+	state.phase = HAKIOS_STA_JOINED;
+	memset(buf, FILL, sizeof(buf));
+	CHECK(request(false, 115, buf, 2568, NULL) == 0, "POWER_DEBUG_INFO full joined");
+	for (size_t i = 0; i < 2568; i++) {
+		CHECK(buf[i] == 0, "POWER_DEBUG_INFO joined byte %zu not zeroed", i);
+	}
+	CHECK(untouched(buf, 2568, sizeof(buf)), "POWER_DEBUG_INFO joined overwrote past 2568");
+
+	/* 3. POWER_DEBUG_INFO (115): short buffer (64B) bounds-checked, sentinel untouched */
+	memset(buf, FILL, sizeof(buf));
+	CHECK(request(false, 115, buf, 64, NULL) == 0, "POWER_DEBUG_INFO short 64B");
+	for (size_t i = 0; i < 64; i++) {
+		CHECK(buf[i] == 0, "POWER_DEBUG_INFO short byte %zu not zeroed", i);
+	}
+	CHECK(untouched(buf, 64, sizeof(buf)), "POWER_DEBUG_INFO short overwrote past 64");
+
+	/* 4. POWER_DEBUG_INFO (115): NULL buffer safe */
+	CHECK(request(false, 115, NULL, 2568, NULL) == 0, "POWER_DEBUG_INFO NULL data");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -881,7 +937,7 @@ main(int argc, char **argv)
 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
 		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
-		{ "driver_name", driver_name }, { "join_ios27_abi", join_ios27_abi },
+		{ "driver_name", driver_name }, { "join_ios27_abi", join_ios27_abi }, { "nss_and_power_debug", nss_and_power_debug },
 	};
 
 	if (argc < 2) {

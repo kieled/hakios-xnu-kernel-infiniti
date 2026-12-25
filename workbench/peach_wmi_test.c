@@ -2479,6 +2479,52 @@ test_coloros_wire_abi(void)
 	free(wmi);
 }
 
+/*
+ * Wave 4B: all 8 verified harmless WMI status/telemetry/init events must be
+ * handled quietly (unknown_evt_logged stays 0), while genuinely unexpected
+ * event IDs continue to log and increment unknown_evt_logged.
+ */
+static void
+test_wave4b_harmless_wmi_events(void)
+{
+	struct peach_wmi *wmi = (struct peach_wmi *)calloc(1u, sizeof(*wmi));
+	static const struct {
+		uint32_t evt_id;
+		uint32_t total_len;
+	} harmless[] = {
+		{ PEACH_WMI_EVT_PDEV_HW_MODE_TRANSITION,  76u },
+		{ PEACH_WMI_EVT_PDEV_SET_MAC_CONFIG_RESP, 16u },
+		{ PEACH_WMI_EVT_VDEV_TSF_REPORT,          64u },
+		{ PEACH_WMI_EVT_PEER_CREATE_CONF,         24u },
+		{ PEACH_WMI_EVT_ROAM_INIT_INFO,           12u },
+		{ PEACH_WMI_EVT_UPDATE_FW_MEM_DUMP,       16u },
+		{ PEACH_WMI_EVT_CHAN_AVOID_INDICATION,    16u },
+		{ PEACH_WMI_EVT_MISC_INIT_INFO,           80u },
+	};
+	uint8_t msg[96];
+
+	assert(wmi != NULL);
+	for (uint32_t i = 0u; i < (uint32_t)(sizeof(harmless) / sizeof(harmless[0])); i++) {
+		memset(msg, 0, sizeof(msg));
+		peach_wr32(msg, harmless[i].evt_id);
+		peach_wmi_rx_event(wmi, msg, harmless[i].total_len);
+		assert(wmi->rx_events == i + 1u);
+		assert(wmi->last_evt_id == harmless[i].evt_id);
+		assert(wmi->unknown_evt_logged == 0u);
+	}
+
+	/* Genuinely unexpected / fault event ID must still be logged */
+	memset(msg, 0, sizeof(msg));
+	peach_wr32(msg, 0x3ffffu);
+	peach_wmi_rx_event(wmi, msg, 16u);
+	assert(wmi->rx_events == (uint32_t)(sizeof(harmless) / sizeof(harmless[0])) + 1u);
+	assert(wmi->last_evt_id == 0x3ffffu);
+	assert(wmi->unknown_evt_logged == 1u);
+
+	printf("peach_wmi_test (wave4b_harmless_wmi_events): PASS\n");
+	free(wmi);
+}
+
 int
 main(void)
 {
@@ -2491,6 +2537,7 @@ main(void)
 	test_mgmt_rx_rssi_sign_conversion();
 	test_update_stats_db2dbm();
 	test_coloros_wire_abi();
+	test_wave4b_harmless_wmi_events();
 	printf("ALL peach_wmi_test scenarios PASSED.\n");
 	return 0;
 }

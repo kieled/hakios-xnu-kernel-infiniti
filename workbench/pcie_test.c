@@ -78,6 +78,8 @@ static unsigned bt_busy_checks;
 static bool freeze_after_sn4_zero;
 static unsigned sn4_zero_count;
 static volatile bool frozen_in_teardown;
+static volatile bool sn4_racer_stop;
+static volatile unsigned sn4_racer_iters;
 
 void hakios_rpmh_lock(void) { rpmh_locks++; lock_at_return += in_return ? 1u : 0u; }
 void hakios_rpmh_unlock(void) {
@@ -1048,6 +1050,20 @@ check_common_invariants(void)
 
 /* ---- scenarios ------------------------------------------------------------------------------------ */
 
+static void *
+sn4_racer_thread(void *arg __unused)
+{
+	bool active = false;
+
+	while (!__atomic_load_n(&sn4_racer_stop, __ATOMIC_ACQUIRE)) {
+		hakios_pcie_sn4_set_active(active);
+		active = !active;
+		__atomic_fetch_add(&sn4_racer_iters, 1u, __ATOMIC_RELAXED);
+		usleep(100);
+	}
+	return NULL;
+}
+
 static const char *const scenarios[] = {
 	"pcie_zero_touch",
 	"pcie_absent_zero_touch",
@@ -1056,6 +1072,8 @@ static const char *const scenarios[] = {
 	"bdf_crc8_and_bar_math",
 	"pcie2_happy_path",
 	"parf_l1_prevent_and_ep_aspm",
+	"sn4_dynamic_scaling",
+	"sn4_rejected_on_teardown",
 	"pcie3_mhi_dispatch",
 	"pcie4_wlfw_dispatch",
 	"pcie4_qdss_override_zero",
@@ -1870,6 +1888,125 @@ main(int argc, char **argv)
 		CHECK(pcie_result == 0, "waited for bt_uart then succeeded (rc=%d)", pcie_result);
 		CHECK(bt_busy_checks >= 4u && logged("waiting for bt_uart") && logged("bt_uart finished"),
 		    "waited on hakios_bt_uart_busy() before bring-up");
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "sn4_dynamic_scaling")) {
+		/* Dynamic SN4 BCM scaling: active=1,000,000 kB/s, idle=50,000 kB/s (NEVER 0 while link up), ASPM L1 stays off */
+		fake_delay_divisor = 50u;
+		boot_args = "pcie=2 pcie_keep=1";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 3000, "sn4_dynamic_scaling bring-up finished");
+		CHECK(pcie_result == 0, "bring-up ok (rc=%d)", pcie_result);
+		CHECK(sn4_zero_seq == 0u && sn4_is_active, "SN4 starts active after bring-up");
+
+		/* Expected BCM vote words for unit=530000, width=16, buswidth=8:
+		 *   1,000,000 kB/s -> 3773 (0x0ebd) -> 0x63af4ebd
+		 *      50,000 kB/s ->  188 (0x00bc) -> 0x602f00bc
+		 */
+		unsigned tx_before = rpmh_tx_count;
+		hakios_pcie_sn4_set_active(true);
+		CHECK(rpmh_tx_count == tx_before, "redundant sn4_set_active(true) sends zero RPMh votes");
+
+		hakios_pcie_sn4_set_active(false);
+		CHECK(rpmh_tx_count == tx_before + 1u && !sn4_is_active && sn4_zero_seq == 0u,
+		    "sn4_set_active(false) voted non-zero idle floor (tx=%u->%u zero_seq=%u)",
+		    tx_before, rpmh_tx_count, sn4_zero_seq);
+		uint32_t idle_data = rpmh_tx[rpmh_tx_count - 1u].data[0];
+		CHECK(rpmh_tx[rpmh_tx_count - 1u].addr[0] == 0x50020u &&
+		    (idle_data & (1u << 29)) != 0u && idle_data != 0x40000000u &&
+		    idle_data == (1u << 30 | 1u << 29 | 188u << 14 | 188u),
+		    "SN4 idle vote is 50,000 kB/s (got %#x)", idle_data);
+
+		/* Redundant idle call sends zero RPMh votes */
+		hakios_pcie_sn4_set_active(false);
+		CHECK(rpmh_tx_count == tx_before + 1u, "redundant sn4_set_active(false) sends zero RPMh votes");
+
+		/* Raise back to active restores full negotiated Gen2x2 bandwidth (1,000,000 kB/s) */
+		hakios_pcie_sn4_set_active(true);
+		CHECK(rpmh_tx_count == tx_before + 2u && sn4_is_active,
+		    "sn4_set_active(true) restored active SN4");
+		uint32_t active_data = rpmh_tx[rpmh_tx_count - 1u].data[0];
+		CHECK(active_data == (1u << 30 | 1u << 29 | 3773u << 14 | 3773u),
+		    "SN4 active vote is 1,000,000 kB/s (got %#x)", active_data);
+
+		/* Verify ASPM L1 remained disabled */
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "PARF_PM_CTRL_REQ_NOT_ENTR_L1 remained set (ASPM L1 untouched)");
+
+		/* Quiesce zeros SN4 and blocks subsequent sn4_set_active() calls */
+		in_return = true;
+		hakios_pcie_quiesce();
+		in_return = false;
+		CHECK(sn4_zero_seq > 0u, "quiesce zeroed SN4");
+		unsigned tx_after_q = rpmh_tx_count;
+		hakios_pcie_sn4_set_active(true);
+		hakios_pcie_sn4_set_active(false);
+		CHECK(rpmh_tx_count == tx_after_q, "sn4_set_active ignored after quiesce");
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "sn4_rejected_on_teardown")) {
+		/* SN4 scaling votes must be rejected as soon as clean teardown or stop/quiesce starts. */
+		fake_delay_divisor = 50u;
+		boot_args = "pcie=2 pcie_keep=1";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 3000, "sn4_rejected_on_teardown bring-up finished");
+		CHECK(pcie_result == 0, "bring-up ok (rc=%d)", pcie_result);
+		CHECK(sn4_voted && sn4_is_active && sn4_zero_seq == 0u, "SN4 active after bring-up");
+
+		/* Drop to idle floor before teardown starts */
+		unsigned tx0 = rpmh_tx_count;
+		hakios_pcie_sn4_set_active(false);
+		CHECK(rpmh_tx_count == tx0 + 1u && !sn4_is_active, "idle floor vote succeeded before teardown");
+
+		/* Clean teardown start (pcie_clean_teardown_claimed) rejects scaling even while sn4_voted is still true */
+		__atomic_store_n(&pcie_clean_teardown_claimed, true, __ATOMIC_RELEASE);
+		unsigned tx1 = rpmh_tx_count;
+		hakios_pcie_sn4_set_active(true);
+		CHECK(rpmh_tx_count == tx1 && !sn4_is_active,
+		    "sn4_set_active rejected once clean teardown claimed (tx=%u->%u)", tx1, rpmh_tx_count);
+		__atomic_store_n(&pcie_clean_teardown_claimed, false, __ATOMIC_RELEASE);
+
+		/* Verify scaling still works before stop/teardown actually runs */
+		hakios_pcie_sn4_set_active(true);
+		CHECK(rpmh_tx_count == tx1 + 1u && sn4_is_active, "active vote works again before stop");
+
+		/* Holding pcie_sn4_lock across hakios_pcie_stop() / teardown serializes stop against votes */
+		hakios_pcie_stop();
+		unsigned tx2 = rpmh_tx_count;
+		hakios_pcie_sn4_set_active(false);
+		CHECK(rpmh_tx_count == tx2 && sn4_is_active,
+		    "sn4_set_active rejected once hakios_pcie_stop() sets pcie_quiesce_req (tx=%u->%u)",
+		    tx2, rpmh_tx_count);
+
+		/* Reset quiesce_req and race a concurrent SN4 toggling thread against clean teardown */
+		__atomic_store_n(&pcie_quiesce_req, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&sn4_racer_stop, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&sn4_racer_iters, 0u, __ATOMIC_RELEASE);
+		pthread_t racer;
+		CHECK(pthread_create(&racer, NULL, sn4_racer_thread, NULL) == 0, "spawned SN4 racer thread");
+		WAIT_FOR(__atomic_load_n(&sn4_racer_iters, __ATOMIC_ACQUIRE) >= 2u, 1000);
+		pcie_teardown(false);
+		__atomic_store_n(&sn4_racer_stop, true, __ATOMIC_RELEASE);
+		pthread_join(racer, NULL);
+		CHECK(sn4_zero_seq > 0u && !sn4_voted && !sn4_is_active,
+		    "clean teardown zeroed SN4 (zero_seq=%u voted=%u active=%u)",
+		    sn4_zero_seq, sn4_voted ? 1u : 0u, sn4_is_active ? 1u : 0u);
+		unsigned tx_after = rpmh_tx_count;
+		hakios_pcie_sn4_set_active(true);
+		hakios_pcie_sn4_set_active(false);
+		CHECK(rpmh_tx_count == tx_after, "sn4_set_active ignored after clean teardown");
+		/* Confirm the last SN4 transaction in the log is the zero vote */
+		uint32_t last_sn4_data = 0;
+		for (unsigned i = 0; i < rpmh_tx_count; i++) {
+			for (unsigned c = 0; c < rpmh_tx[i].count; c++) {
+				if (rpmh_tx[i].addr[c] == 0x50020u) {
+					last_sn4_data = rpmh_tx[i].data[c];
+				}
+			}
+		}
+		CHECK(last_sn4_data == 0x40000000u, "final SN4 RPMh transaction is zero vote (got %#x)", last_sn4_data);
 		check_shared_rails_never_violated();
 		check_common_invariants();
 

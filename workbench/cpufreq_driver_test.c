@@ -142,18 +142,32 @@ hakios_thermal_step(uint32_t *of)
 	return fake_thermal_step;
 }
 
-static bool fake_ddr_active = true;
-static unsigned fake_ddr_calls, fake_ddr_active_calls, fake_ddr_idle_calls;
-void
-hakios_ddr_set_active(bool active)
+static uint8_t fake_ddr_tier = 2;
+static unsigned fake_ddr_calls, fake_ddr_high_calls, fake_ddr_mid_calls, fake_ddr_idle_calls;
+static int fake_ddr_fail_next;
+bool
+hakios_ddr_set_tier(uint8_t tier)
 {
-	fake_ddr_active = active;
 	fake_ddr_calls++;
-	if (active) {
-		fake_ddr_active_calls++;
+	if (fake_ddr_fail_next > 0) {
+		fake_ddr_fail_next--;
+		return false;
+	}
+	fake_ddr_tier = tier;
+	if (tier >= 2u) {
+		fake_ddr_high_calls++;
+	} else if (tier == 1u) {
+		fake_ddr_mid_calls++;
 	} else {
 		fake_ddr_idle_calls++;
 	}
+	return true;
+}
+
+bool
+hakios_ddr_set_active(bool active)
+{
+	return hakios_ddr_set_tier(active ? 2u : 0u);
 }
 
 static uint64_t fake_tb_total, fake_deep_total;
@@ -675,7 +689,7 @@ scmi_governor_scales_and_caps(void)
 	CHECK(!hakios_cpufreq_scmi_gov_domain(0), "quiesce clears governed domain mask");
 }
 
-/* Per-cluster UI hint gating (Prime idle stays L0, <25% targets ~75%, >=25% capped <=sustained) + DDR idle scaling */
+/* Per-cluster UI hint gating (touch vs frame hints, g0 load-gating, g1 50% light floor) + 3-tier DDR leaky decay */
 static void
 scmi_prime_hint_and_ddr_scaling(void)
 {
@@ -691,7 +705,7 @@ scmi_prime_hint_and_ddr_scaling(void)
 	hakios_cpufreq_init();
 	boot_args = "thermal=2";
 	gov_start_scmi();
-	/* Configure domain 1 (Prime) on cores 2..3 (0..32) as on SM8850 */
+	/* Configure domain 0 (E-cluster 0..19 -> hint L14 at gov_hint_pct=75, light L9) and domain 1 (Prime 0..19) */
 	gov[0].cores = 0x3;
 	gov[1].cores = 0xc;
 	gov[1].scmi = true;
@@ -706,61 +720,153 @@ scmi_prime_hint_and_ddr_scaling(void)
 	gov_hint_row(1, &gov[1]);
 	gov[1].row = 32;
 	gov_scmi_mask |= 1u << 1;
-	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
 
+	CHECK(GOV_HINT_MS == 200 && GOV_FRAME_HINT_MS == 64,
+	    "hint spans: touch=%d frame=%d", GOV_HINT_MS, GOV_FRAME_HINT_MS);
 	CHECK(gov[1].hint_row <= 26, "Prime hint_row capped <= sustained L26 (got %u)", gov[1].hint_row);
-	/* Settle both clusters to L0 and test DDR 32-tick (~256 ms) idle hysteresis */
-	CHECK(DDR_IDLE_LOOKS == 32u && DDR_ACTIVE_BUSY == 50u,
-	    "DDR idle tuning: looks=%u active_busy=%u", DDR_IDLE_LOOKS, DDR_ACTIVE_BUSY);
-	/* Moderate background load (< DDR_ACTIVE_BUSY = 50%) with no UI movement still lets DDR drop to idle */
-	busy[0] = 40;
+	CHECK(DDR_IDLE_LOOKS == 16u && DDR_HIGH_TOTAL_BUSY == 160u &&
+	    DDR_HIGH_SINGLE_BUSY == 85u && DDR_MID_TOTAL_BUSY == 80u,
+	    "DDR 3-tier tuning: looks=%u hi_tot=%u hi_one=%u mid_tot=%u",
+	    DDR_IDLE_LOOKS, DDR_HIGH_TOTAL_BUSY, DDR_HIGH_SINGLE_BUSY, DDR_MID_TOTAL_BUSY);
+
+	/* 1. Single-core 4 ms burst (50% busy, total=50 < 80) lets DDR drop to tier 0 (4096) after 16 ticks */
+	busy[0] = 50;
 	for (unsigned i = 0; i < DDR_IDLE_LOOKS - 1; i++) {
 		gov_look(busy);
 	}
-	CHECK(fake_ddr_active && fake_ddr_idle_calls == 0 && ddr_to_idle == 0 && ddr_lo_looks == 0,
-	    "DDR still active after 31 below-threshold looks");
+	CHECK(fake_ddr_tier == 2u && fake_ddr_idle_calls == 0 && ddr_to_idle == 0 && ddr_lo_looks == 0,
+	    "DDR still tier 2 after 15 below-threshold looks (tier=%u)", fake_ddr_tier);
 	gov_look(busy);
-	CHECK(!fake_ddr_active && fake_ddr_idle_calls == 1 && ddr_to_idle == 1 && ddr_lo_looks == 1,
-	    "DDR drops to idle after 32 looks at 40%% busy (to_idle=%u lo=%u)", ddr_to_idle, ddr_lo_looks);
-	/* Load >= DDR_ACTIVE_BUSY (50%) wakes DDR back to active immediately */
-	busy[0] = 50;
+	CHECK(fake_ddr_tier == 0u && fake_ddr_idle_calls == 1 && ddr_to_idle == 1 && ddr_lo_looks == 1,
+	    "DDR drops to idle (tier 0) after 16 looks at single-core 50%% busy (tier=%u to_idle=%u lo=%u)",
+	    fake_ddr_tier, ddr_to_idle, ddr_lo_looks);
+
+	/* 2. Single-core 1-tick 95% burst does NOT lock DDR at tier 2 (16383): only raises to tier 1 (8192) */
+	busy[0] = 95;
 	gov_look(busy);
-	CHECK(fake_ddr_active && fake_ddr_active_calls == 1 && ddr_to_active == 1,
-	    "DDR raises immediately at 50%% busy (to_active=%u)", ddr_to_active);
-	/* Re-settle both clusters to L0 and drop DDR to idle before UI hint test */
-	busy[0] = 0;
+	CHECK(fake_ddr_tier == 1u && fake_ddr_mid_calls == 1 && fake_ddr_high_calls == 0,
+	    "1-tick single-core 95%% burst raises DDR only to tier 1 (mid), not 16383 (tier=%u hi=%u mid=%u)",
+	    fake_ddr_tier, fake_ddr_high_calls, fake_ddr_mid_calls);
+	/* 2nd consecutive tick >= 85% DOES raise DDR to tier 2 (16383) */
+	gov_look(busy);
+	CHECK(fake_ddr_tier == 2u && fake_ddr_high_calls == 1,
+	    "2nd consecutive >=85%% tick raises DDR to tier 2 (tier=%u hi=%u)", fake_ddr_tier, fake_ddr_high_calls);
+
+	/* 3. Leaky decay: periodic 1-tick tier-2 spike every 5 ticks does NOT pin DDR at tier 2 forever */
+	memset(busy, 0, sizeof(busy));
+	for (unsigned cycle = 0; cycle < 10; cycle++) {
+		/* 4 idle ticks */
+		busy[0] = 0; busy[1] = 0;
+		for (int t = 0; t < 4; t++) {
+			gov_look(busy);
+		}
+		if (fake_ddr_tier == 0u) {
+			break;
+		}
+		/* 1 transient high-busy spike (total=180): peels back only 2 ticks instead of resetting to 0 */
+		busy[0] = 90; busy[1] = 90;
+		gov_look(busy);
+	}
+	CHECK(fake_ddr_tier == 0u,
+	    "leaky decay lets DDR drop to tier 0 despite periodic 1-tick spikes (tier=%u)", fake_ddr_tier);
+
+	/* Settle both clusters cleanly to L0 */
+	memset(busy, 0, sizeof(busy));
+	for (int i = 0; i < 6; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0 && fake_ddr_tier == 0u,
+	    "both clusters idle at L0 and DDR tier 0: %u %u tier=%u",
+	    fake_scmi_level[0], fake_scmi_level[1], fake_ddr_tier);
+
+	/* 4. Non-touch frame_moving: slow gap (>= 45 ms) is ignored */
+	hakios_cpufreq_frame_hint(45u);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0 && fake_ddr_tier == 0u,
+	    "slow frame hint (45 ms) ignored: g0=%u g1=%u ddr=%u",
+	    fake_scmi_level[0], fake_scmi_level[1], fake_ddr_tier);
+
+	/* 5. Non-touch frame_moving with idle/low load (< 15%): NO CPU floor on g0 or g1; DDR goes to tier 1 (mid), NOT tier 2 */
+	busy[0] = 10;
+	busy[2] = 10;
+	hakios_cpufreq_frame_hint(16u);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0,
+	    "idle non-touch frame_moving (<15%%) leaves g0 and g1 at L0: g0=%u g1=%u",
+	    fake_scmi_level[0], fake_scmi_level[1]);
+	CHECK(fake_ddr_tier == 1u,
+	    "non-touch frame_moving raises DDR to tier 1 (8192), not tier 2: tier=%u", fake_ddr_tier);
+
+	/* 6. Non-touch frame_moving with 15..34% on g0 -> 50% light floor (L13 on 0..27, < hint_row 27); >=35% -> full hint_row */
+	busy[0] = 20;
+	busy[2] = 20;
+	hakios_cpufreq_frame_hint(16u);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == 13 && fake_scmi_level[0] < gov[0].hint_row,
+	    "non-touch frame_moving 20%% caps g0 at 50%% (L13 < hint_row %u), got %u",
+	    gov[0].hint_row, fake_scmi_level[0]);
+	CHECK(fake_scmi_level[1] == 16 && fake_scmi_level[1] < gov[1].hint_row,
+	    "non-touch frame_moving 20%% caps g1 at 50%% (L16 < hint_row %u), got %u",
+	    gov[1].hint_row, fake_scmi_level[1]);
+	busy[0] = 35;
+	hakios_cpufreq_frame_hint(16u);
+	gov_look(busy);
+	CHECK(fake_scmi_level[0] == gov[0].hint_row,
+	    "non-touch frame_moving >=35%% hits g0 hint_row %u, got %u", gov[0].hint_row, fake_scmi_level[0]);
+
+	/* Clear frame hint and settle back to L0 + DDR tier 0 */
+	os_atomic_store(&gov_frame_hint_at, 0, relaxed);
+	memset(busy, 0, sizeof(busy));
 	for (unsigned i = 0; i < DDR_IDLE_LOOKS; i++) {
 		gov_look(busy);
 	}
-	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0 && !fake_ddr_active && fake_ddr_idle_calls == 2,
-	    "both clusters idle at L0 and DDR idle: %u %u active=%d",
-	    fake_scmi_level[0], fake_scmi_level[1], fake_ddr_active);
+	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0 && fake_ddr_tier == 0u,
+	    "settled to L0 and DDR tier 0 before touch tests");
 
-	/* UI movement hint with Prime idle (most < 10%): Cluster 0 boosts to 27, Prime stays L0, DDR raises immediately */
+	/* 7. Touch boost (hakios_cpufreq_hint): g0 <20% gets 50% light floor (L13), g1 idle stays L0, DDR hits tier 2 (16383) */
 	hakios_cpufreq_hint();
+	CHECK(hakios_cpufreq_touch_recent(500u), "touch_recent reports true right after touch hint");
 	gov_look(busy);
-	CHECK(fake_scmi_level[0] == 27, "Cluster 0 boosts on UI hint: %u", fake_scmi_level[0]);
+	CHECK(fake_scmi_level[0] == 13, "touch_moving with idle g0 (<20%%) uses 50%% floor (L13), got %u",
+	    fake_scmi_level[0]);
 	CHECK(fake_scmi_level[1] == 0, "Prime stays idle L0 when most < 10%%: %u", fake_scmi_level[1]);
-	CHECK(fake_ddr_active && fake_ddr_active_calls == 2 && ddr_to_active == 2,
-	    "DDR raises immediately on UI hint (to_active=%u)", ddr_to_active);
+	CHECK(fake_ddr_tier == 2u, "touch boost immediately hits DDR_HIGH (tier 2), got %u", fake_ddr_tier);
 
-	/* Prime lightly loaded (15%, in 10..24%) during UI movement: targets ~75% (L24 <= sustained L26) */
+	/* 8. Touch boost with g0 >= 20% -> full hint_row (L27); g1 15% (10..24%) -> 50% light tier (L16 < hint_row) */
+	busy[0] = 20;
 	busy[2] = 15;
 	hakios_cpufreq_hint();
 	gov_look(busy);
-	CHECK(fake_scmi_level[1] == 24, "Prime at 15%% during UI hint targets 75%% (L24), got %u", fake_scmi_level[1]);
+	CHECK(fake_scmi_level[0] == gov[0].hint_row,
+	    "touch_moving g0 >=20%% hits full hint_row %u, got %u", gov[0].hint_row, fake_scmi_level[0]);
+	CHECK(fake_scmi_level[1] == 16 && fake_scmi_level[1] < gov[1].hint_row,
+	    "Prime light tier (15%%) is 50%% (L16 < hint_row %u), got %u", gov[1].hint_row, fake_scmi_level[1]);
 
-	/* Prime >=25% during UI movement: targets sustained-capped hint_row (<= L26, never L32) */
+	/* 9. Prime >=25% during touch_moving: targets sustained-capped hint_row (<= L26, never L32) */
 	busy[2] = 30;
 	hakios_cpufreq_hint();
 	gov_look(busy);
 	CHECK(fake_scmi_level[1] == gov[1].hint_row && fake_scmi_level[1] <= 26,
-	    "Prime at 30%% during UI hint capped at sustained hint_row %u (got %u)", gov[1].hint_row, fake_scmi_level[1]);
+	    "Prime at 30%% during touch hint capped at sustained hint_row %u (got %u)",
+	    gov[1].hint_row, fake_scmi_level[1]);
 
-	/* bootcpu=6 topology (gov[0] E-cluster 0x3c, gov[1] Prime 0x03): non-UI burst ramps smoothly on both clusters */
+	/* 10. Aggregate total_busy >= 160 immediately raises DDR to tier 2 even without touch */
+	os_atomic_store(&gov_hint_at, 0, relaxed);
+	memset(busy, 0, sizeof(busy));
+	for (unsigned i = 0; i < DDR_IDLE_LOOKS; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_ddr_tier == 0u, "DDR settled to tier 0 before aggregate busy test");
+	busy[0] = 80; busy[1] = 80; /* total_busy = 160, any_busy = 80 (< 85) */
+	gov_look(busy);
+	CHECK(fake_ddr_tier == 2u, "aggregate total_busy >= 160 raises DDR immediately to tier 2, got %u",
+	    fake_ddr_tier);
+
+	/* 11. bootcpu=6 topology (gov[0] E-cluster 0x3c, gov[1] Prime 0x03): non-UI burst ramps smoothly on both clusters */
 	gov[0].cores = 0x3cu;
 	gov[1].cores = 0x03u;
 	os_atomic_store(&gov_hint_at, 0, relaxed);
+	os_atomic_store(&gov_frame_hint_at, 0, relaxed);
 	memset(busy, 0, sizeof(busy));
 	for (int i = 0; i < 6; i++) {
 		gov_look(busy);
@@ -771,9 +877,39 @@ scmi_prime_hint_and_ddr_scaling(void)
 	gov_look(busy);
 	CHECK(fake_scmi_level[0] == 4 && fake_scmi_level[1] == 4,
 	    "bootcpu=6 1st non-UI busy tick steps both clusters +4: E=%u P=%u", fake_scmi_level[0], fake_scmi_level[1]);
+	/* 12. DDR vote failure must not advance cached ddr_tier, so the next tick retries cleanly */
+	os_atomic_store(&gov_hint_at, 0, relaxed);
+	os_atomic_store(&gov_frame_hint_at, 0, relaxed);
+	memset(busy, 0, sizeof(busy));
+	for (unsigned i = 0; i < DDR_IDLE_LOOKS; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_ddr_tier == 0u && ddr_tier == 0u, "DDR settled to tier 0 before retry test");
+
+	/* Fail raise 0 -> 2 once, then confirm next tick retries and succeeds */
+	fake_ddr_fail_next = 1;
+	unsigned calls_before = fake_ddr_calls;
+	hakios_cpufreq_hint();
 	gov_look(busy);
-	CHECK(fake_scmi_level[0] == 8 && fake_scmi_level[1] == 8,
-	    "bootcpu=6 2nd non-UI busy tick steps both clusters to 8: E=%u P=%u", fake_scmi_level[0], fake_scmi_level[1]);
+	CHECK(fake_ddr_calls == calls_before + 1u && fake_ddr_tier == 0u && ddr_tier == 0u,
+	    "failed DDR raise leaves cached ddr_tier at 0 (tier=%u cached=%u)", fake_ddr_tier, ddr_tier);
+	gov_look(busy);
+	CHECK(fake_ddr_calls == calls_before + 2u && fake_ddr_tier == 2u && ddr_tier == 2u,
+	    "subsequent tick retried DDR raise to tier 2 (tier=%u cached=%u)", fake_ddr_tier, ddr_tier);
+
+	/* Fail drop 2 -> 0 once after DDR_IDLE_LOOKS idle ticks, then confirm very next idle tick retries */
+	os_atomic_store(&gov_hint_at, 0, relaxed);
+	for (unsigned i = 0; i < DDR_IDLE_LOOKS - 1u; i++) {
+		gov_look(busy);
+	}
+	fake_ddr_fail_next = 1;
+	calls_before = fake_ddr_calls;
+	gov_look(busy);
+	CHECK(fake_ddr_calls == calls_before + 1u && fake_ddr_tier == 2u && ddr_tier == 2u,
+	    "failed DDR drop leaves cached ddr_tier at 2 (tier=%u cached=%u)", fake_ddr_tier, ddr_tier);
+	gov_look(busy);
+	CHECK(fake_ddr_calls == calls_before + 2u && fake_ddr_tier == 0u && ddr_tier == 0u,
+	    "very next idle tick retried DDR drop to tier 0 (tier=%u cached=%u)", fake_ddr_tier, ddr_tier);
 }
 
 int

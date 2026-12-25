@@ -104,19 +104,96 @@ index f74587c..c104fa9 100644
          GPUId(chip_id=0x44030a20, name="Adreno (TM) 829"), # KGSL
      ], A6xxGPUInfo(
 diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
-index 3b732d3..8946939 100644
+index 3b732d3..3ab464f 100644
 --- a/src/freedreno/ir3/ir3_disk_cache.c
 +++ b/src/freedreno/ir3/ir3_disk_cache.c
-@@ -37,7 +37,8 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
-    const struct build_id_note *note =
-       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
-    unsigned build_id_len = build_id_length(note);
--   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
-+   /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
-+   assert(note && build_id_len == (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH));
+@@ -27,6 +27,50 @@
+  * their draw-pass counterpart, both variants are serialized together.
+  */
  
-    const uint8_t *id_sha1 = build_id_data(note);
-    assert(id_sha1);
++#ifdef TU_BUILD_ID_OVERRIDE
++static bool
++ir3_parse_hex_bytes(uint8_t *dst, size_t dst_cap, const char *hex,
++                    unsigned *out_len)
++{
++   if (!hex)
++      return false;
++
++   size_t hex_len = strlen(hex);
++   if (hex_len == 0 || (hex_len & 1) != 0 || hex_len > dst_cap * 2)
++      return false;
++
++   unsigned len = (unsigned)(hex_len / 2);
++   for (unsigned i = 0; i < len; i++) {
++      unsigned char hi_c = (unsigned char)hex[i * 2];
++      unsigned char lo_c = (unsigned char)hex[i * 2 + 1];
++      int hi, lo;
++
++      if (hi_c >= '0' && hi_c <= '9')
++         hi = hi_c - '0';
++      else if (hi_c >= 'a' && hi_c <= 'f')
++         hi = hi_c - 'a' + 10;
++      else if (hi_c >= 'A' && hi_c <= 'F')
++         hi = hi_c - 'A' + 10;
++      else
++         return false;
++
++      if (lo_c >= '0' && lo_c <= '9')
++         lo = lo_c - '0';
++      else if (lo_c >= 'a' && lo_c <= 'f')
++         lo = lo_c - 'a' + 10;
++      else if (lo_c >= 'A' && lo_c <= 'F')
++         lo = lo_c - 'A' + 10;
++      else
++         return false;
++
++      dst[i] = (uint8_t)((hi << 4) | lo);
++   }
++
++   *out_len = len;
++   return true;
++}
++#endif
++
+ void
+ ir3_disk_cache_init(struct ir3_compiler *compiler)
+ {
+@@ -34,13 +78,28 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+       return;
+ 
+    const char *renderer = fd_dev_name(compiler->dev_id);
+-   const struct build_id_note *note =
+-      build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+-   unsigned build_id_len = build_id_length(note);
+-   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
+-
+-   const uint8_t *id_sha1 = build_id_data(note);
+-   assert(id_sha1);
++   unsigned build_id_len = 0;
++   const uint8_t *id_sha1 = NULL;
++#ifdef TU_BUILD_ID_OVERRIDE
++   uint8_t override_bytes[64];
++   if (ir3_parse_hex_bytes(override_bytes, sizeof(override_bytes),
++                           TU_BUILD_ID_OVERRIDE, &build_id_len)) {
++      id_sha1 = override_bytes;
++   }
++#endif
++   if (!id_sha1) {
++      const struct build_id_note *note =
++         build_id_find_nhdr_for_addr(ir3_disk_cache_init);
++      if (!note)
++         return;
++      build_id_len = build_id_length(note);
++      /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
++      assert(build_id_len == (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH));
++
++      id_sha1 = build_id_data(note);
++      if (!id_sha1 || build_id_len == 0)
++         return;
++   }
+ 
+    blake3_hasher ctx;
+    uint8_t blake3[BLAKE3_KEY_LEN];
 diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
 index 6b8419b..cfe684a 100644
 --- a/src/freedreno/ir3/ir3_shader.c
@@ -154,10 +231,31 @@ index 6b8419b..cfe684a 100644
  
     if (!rt_v->ir) {
 diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
-index c6258e5..ab6a9c0 100644
+index c6258e5..3ecb950 100644
 --- a/src/freedreno/ir3/meson.build
 +++ b/src/freedreno/ir3/meson.build
-@@ -173,3 +173,31 @@ test('ir3_delay_test',
+@@ -132,6 +132,11 @@ libfreedreno_ir3_files = files(
+   'ir3_validate.c',
+ )
+ 
++ir3_c_args = [no_override_init_args, soong_compat_c_args]
++if get_option('tu-build-id') != ''
++  ir3_c_args += '-DTU_BUILD_ID_OVERRIDE="' + get_option('tu-build-id') + '"'
++endif
++
+ libfreedreno_ir3 = static_library(
+   'freedreno_ir3',
+   [libfreedreno_ir3_files,
+@@ -143,7 +148,7 @@ libfreedreno_ir3 = static_library(
+     ir3_lexer,
+   ],
+   include_directories : [inc_freedreno, inc_include, inc_src],
+-  c_args : [no_override_init_args, soong_compat_c_args],
++  c_args : ir3_c_args,
+   gnu_symbol_visibility : 'hidden',
+   link_with: [libir3encode, libfreedreno_common],
+   dependencies : [idep_libir3decode, idep_nir_headers, dep_dl, idep_mesautil],
+@@ -173,3 +178,31 @@ test('ir3_delay_test',
    ),
    suite: ['freedreno'],
  )
@@ -241,6 +339,86 @@ index d6c8a05..b544a9f 100644
    link_depends : vulkan_icd_link_depends,
    install : true,
  )
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index d748039..84fc919 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -812,27 +812,36 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+     * Note: Not using image IOVA leads to too many false matches.
+     */
+ 
++   (void) cmd;
++
+    struct PACKED packed_att_properties {
+-      uint64_t iova;
+-      bool load;
+-      bool store;
+-      bool load_stencil;
+-      bool store_stencil;
++      uint32_t format;
++      uint32_t samples;
++      uint8_t flags;
++      uint8_t pad[3];
+    };
++   static_assert(sizeof(packed_att_properties) == 3 * sizeof(uint32_t),
++                 "packed_att_properties must be 3 u32s");
+ 
+    auto get_hash = [&](uint32_t *data, size_t size) {
+       uint32_t *ptr = data;
+       *ptr++ = framebuffer->width;
+       *ptr++ = framebuffer->height;
+       *ptr++ = framebuffer->layers;
++      *ptr++ = pass->attachment_count;
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
++         const struct tu_render_pass_attachment *att = &pass->attachments[i];
++         uint8_t flags = (att->load ? 1u : 0u) |
++                         (att->store ? 2u : 0u) |
++                         (att->load_stencil ? 4u : 0u) |
++                         (att->store_stencil ? 8u : 0u) |
++                         (att->clear_mask != 0 ? 16u : 0u);
+          packed_att_properties props = {
+-            .iova = cmd->state.attachments[i]->image->iova + cmd->state.attachments[i]->view.offset,
+-            .load = pass->attachments[i].load,
+-            .store = pass->attachments[i].store,
+-            .load_stencil = pass->attachments[i].load_stencil,
+-            .store_stencil = pass->attachments[i].store_stencil,
++            .format = (uint32_t) att->format,
++            .samples = (uint32_t) att->samples,
++            .flags = flags,
++            .pad = {0, 0, 0},
+          };
+ 
+          memcpy(ptr, &props, sizeof(packed_att_properties));
+@@ -846,8 +855,8 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+    /* We do a manual Boost-style "small vector" optimization here where the stack is used for the vast majority of
+     * cases, while only extreme cases need to allocate on the heap.
+     */
+-   size_t data_count = 3 + (pass->attachment_count * sizeof(packed_att_properties) / sizeof(uint32_t));
+-   constexpr size_t STACK_MAX_DATA_COUNT = 3 + (5 * 3); /* in u32 units. */
++   size_t data_count = 4 + (pass->attachment_count * sizeof(packed_att_properties) / sizeof(uint32_t));
++   constexpr size_t STACK_MAX_DATA_COUNT = 4 + (5 * 3); /* in u32 units. */
+ 
+    if (data_count <= STACK_MAX_DATA_COUNT) {
+       /* If the data is small enough, we can use the stack. */
+@@ -1803,7 +1812,16 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   bool has_load = false;
++   bool has_clear = false;
++   for (unsigned i = 0; i < pass->attachment_count; i++) {
++      has_load |= pass->attachments[i].load || pass->attachments[i].load_stencil;
++      has_clear |= pass->attachments[i].clear_mask != 0;
++   }
++   bool allow_small_clear_rp = has_clear && !has_load && rp_state->drawcall_count >= 2;
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) &&
++                          rp_state->drawcall_count < 5 &&
++                          !allow_small_clear_rp &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)
 diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.cc
 index e7f6a54..bfc59a5 100644
 --- a/src/freedreno/vulkan/tu_buffer.cc

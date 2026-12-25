@@ -242,6 +242,60 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 	return replace_method_of_kind('-', class_name, selector, expected, replacement, original_out);
 }
 
+/*
+ * A method's type encoding without offsets/sizes or type qualifiers ("B16@0:8" -> "B@:").
+ */
+static bool
+types_of(Method m, char *out, size_t size)
+{
+	const char *t = m ? method_getTypeEncoding(m) : NULL;
+	size_t n = 0;
+
+	if (t == NULL) {
+		return false;
+	}
+	for (; *t != '\0' && n + 1 < size; t++) {
+		if ((*t < '0' || *t > '9') && strchr("rnNoORV", *t) == NULL) {
+			out[n++] = *t;
+		}
+	}
+	out[n] = '\0';
+	return *t == '\0';
+}
+
+/*
+ * Replace -[CLASS SELECTOR] (or +[CLASS SELECTOR]) by runtime selector lookup plus normalized ObjC
+ * type-encoding verification (for offset-independent hooks that do not depend on struct offsets or vtables).
+ */
+static bool
+replace_method_typed_of_kind(char kind, const char *class_name, const char *selector, const char *expected_types,
+    IMP replacement, IMP *original_out)
+{
+	Class cls = objc_getClass(class_name);
+	Method method = cls == NULL ? NULL : kind == '+' ? class_getClassMethod(cls, sel_registerName(selector)) :
+	    class_getInstanceMethod(cls, sel_registerName(selector));
+	IMP original = method ? method_getImplementation(method) : NULL;
+	char found[48] = "?";
+
+	if (original == NULL || !types_of(method, found, sizeof(found)) || strcmp(found, expected_types) != 0) {
+		say("hakios: %c[%s %s]: types %s, expected %s; left alone\n", kind, class_name, selector,
+		    found, expected_types);
+		return false;
+	}
+	if (original_out != NULL) {
+		*original_out = original;
+	}
+	method_setImplementation(method, replacement);
+	return true;
+}
+
+static bool
+replace_method_typed(const char *class_name, const char *selector, const char *expected_types, IMP replacement,
+    IMP *original_out)
+{
+	return replace_method_typed_of_kind('-', class_name, selector, expected_types, replacement, original_out);
+}
+
 /* UIKitCore 24B119 (iOS 27.2); the values below are unslid IMPs from its dyld shared cache. */
 #if defined(HAKIOS_IOS27)
 #define UIDeviceBatteryLevelIMP             0x1855c6becUL
@@ -824,10 +878,10 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		return;
 	}
 	tried = true;
-	replace_method("SiriPresentationViewController", "prewarmOrbViewShaders", 0x1f0144c30UL, (IMP)prewarm_orb_view_shaders,
-	    (IMP *)&original_prewarm_orb_view_shaders);
+	replace_method_typed("SiriPresentationViewController", "prewarmOrbViewShaders", "v@:",
+	    (IMP)prewarm_orb_view_shaders, (IMP *)&original_prewarm_orb_view_shaders);
 	say("hakios: Siri's orb: the prewarm is %s\n",
-	    original_prewarm_orb_view_shaders ? "watched" : "NOT watched (the address moved)");
+	    original_prewarm_orb_view_shaders ? "watched" : "NOT watched (type encoding mismatch)");
 }
 
 static void
@@ -2081,7 +2135,7 @@ hakios_springboard_init(void)
 	    (IMP *)&original_lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed, (IMP *)&original_poster_switcher_allowed);
-	replace_method("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL,
+	replace_method_typed("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", "v@:",
 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
 	/*
 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
@@ -2100,7 +2154,7 @@ hakios_springboard_init(void)
 	    (IMP *)&original_battery_view_charge_percent);
 	replace_method("_UIBatteryView", "setChargePercent:", UIBatteryViewSetChargePercentIMP, (IMP)battery_view_set_charge_percent,
 	    (IMP *)&original_battery_view_set_charge_percent);
-	replace_method("CSBatteryChargingRingView", "batteryChargingLevel", 0x1c48c2cf4UL, (IMP)ring_charging_level,
+	replace_method_typed("CSBatteryChargingRingView", "batteryChargingLevel", "d@:", (IMP)ring_charging_level,
 	    (IMP *)&original_ring_charging_level);
 	battery_lvl = (IMP)original_battery_level;
 	battery_st  = (IMP)original_battery_state;

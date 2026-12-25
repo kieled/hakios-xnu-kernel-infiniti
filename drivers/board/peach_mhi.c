@@ -2707,8 +2707,6 @@ peach_ipcr_start_channel(struct peach_chan_ring *r)
 
 /* ---- public MHI lifecycle & IPCR API -------------------------------------------------------------- */
 
-static bool peach_mhi_soc_wake_assert(void);
-
 bool
 peach_mhi_start(const struct hakios_pcie_ep *ep)
 {
@@ -3077,13 +3075,11 @@ peach_mhi_start(const struct hakios_pcie_ep *ep)
 		hakios_pcie_say("peach_mhi: warning: DEV_WAKE doorbell out of BAR0 bounds\n");
 	}
 	/*
-	 * Assert PCIE_SOC_WAKE (BAR0+0x3004 -> ack 0x01e04040==2) best-effort before
-	 * CMD_START ch 20/21 so heavy boot scheduling stalls cannot let the SOC sleep.
-	 * Uses only PCIe local BAR0+0x3004 and chip PCIE register 0x01e04040 (no WLFW
-	 * dependency); later peach_mhi_force_wake(true) is idempotent when acked and
-	 * retries automatically if not yet acked.
+	 * Defer PCIE_SOC_WAKE (BAR0+0x3004 -> ack 0x01e04040==2) until after WLFW
+	 * FW_READY_IND (peach_sta.c calls peach_mhi_force_wake(true) right after
+	 * FW_READY_IND, where 0x01e04040 acks on poll #1; before FW_READY_IND it
+	 * reads 0x0 and wastes 10 ms polling before timing out).
 	 */
-	(void)peach_mhi_soc_wake_assert();
 	peach_mhi_dma_inval(g_peach.msi_va, 4096u);
 	{
 		uint32_t msi_sink_word = le32_get((const uint8_t *)g_peach.msi_va + 0x40u);

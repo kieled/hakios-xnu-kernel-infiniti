@@ -137,14 +137,22 @@ ddr_slots(void)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
 #define BCM_ACV_APPS            8
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see hakios_ddr_quiesce() */
-#define DDR_IDLE                4096            /* the vote while idle (ddr_idle=N): 12.4 GB/s for fast wake, lower PHY heat */
+#define DDR_IDLE                4096            /* tier 0 idle vote (ddr_idle=N): 12.4 GB/s for fast wake, lower PHY heat */
+#define DDR_MID                 8192            /* tier 1 mid vote: moderate load / non-touch frame motion */
+
+enum {
+	DDR_TIER_IDLE = 0,
+	DDR_TIER_MID  = 1,
+	DDR_TIER_HIGH = 2,
+};
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static uint32_t ddr_active_vote = 0x3fff;
+static uint32_t ddr_mid_vote = DDR_MID;
 static uint32_t ddr_idle_vote = DDR_IDLE;
 static bool ddr_voted;
-static bool ddr_is_active;
+static uint8_t ddr_tier;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
@@ -205,6 +213,8 @@ ddr_raise(void)
 	ddr_active_vote = vote;
 	/* ddr_idle=0 disables idle down-scaling (keeps vote pinned at ddr_active_vote) */
 	ddr_idle_vote = (idle == 0 || idle > vote) ? vote : idle;
+	ddr_mid_vote = ddr_idle_vote >= ddr_active_vote ? ddr_active_vote :
+	    MAX(ddr_idle_vote, MIN((uint32_t)DDR_MID, ddr_active_vote));
 	ddr_rsc = ml_io_map(hakios_board()->rpmh.rsc, RSC_SIZE);
 	hakios_rpmh_lock();
 	problem = ddr_vote(vote);
@@ -214,36 +224,71 @@ ddr_raise(void)
 	 * like one that was answered (else the loader and the next kernel run with the memory at its top)
 	 */
 	ddr_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;     /* (the words, not where they are) */
-	ddr_is_active = ddr_voted;
+	ddr_tier = ddr_voted ? DDR_TIER_HIGH : DDR_TIER_IDLE;
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0,
 	    problem == NULL ? "" : ddr_voted ? ": FAILED, or perhaps not: given back at the run's end all the same" : ": FAILED");
 }
 
+static uint32_t
+ddr_vote_for_tier(uint8_t tier)
+{
+	if (tier == DDR_TIER_IDLE) {
+		return ddr_idle_vote;
+	}
+	if (tier == DDR_TIER_MID) {
+		return ddr_mid_vote;
+	}
+	return ddr_active_vote;
+}
+
 /*
- * Dynamic DDR bandwidth scaling (called from cpufreq.c's governor thread): drops MC0/SH0 vote to
- * ddr_idle_vote (default 4096, 12.4 GB/s) when CPUs are idle and raises immediately back to
- * ddr_active_vote (default 16383) on UI movement or load. Always serialized under hakios_rpmh_lock().
+ * Dynamic 3-tier DDR bandwidth scaling (called from cpufreq.c's governor thread):
+ *   tier 0 = ddr_idle_vote (default 4096, 12.4 GB/s)
+ *   tier 1 = ddr_mid_vote  (default 8192, mid bandwidth for non-touch motion / moderate load)
+ *   tier 2 = ddr_active_vote (default 16383, max bandwidth for touch / sustained heavy load)
+ * Always serialized under hakios_rpmh_lock().
  */
-void hakios_ddr_set_active(bool active);
-void
-hakios_ddr_set_active(bool active)
+bool hakios_ddr_set_tier(uint8_t tier);
+bool
+hakios_ddr_set_tier(uint8_t tier)
 {
 	uint32_t address[2], data[2], target;
+	bool ok = false;
 
-	if (!ddr_voted || ddr_rsc == 0 || ddr_idle_vote >= ddr_active_vote || active == ddr_is_active) {
-		return;
+	if (tier > DDR_TIER_HIGH) {
+		tier = DDR_TIER_HIGH;
 	}
-	target = active ? ddr_active_vote : ddr_idle_vote;
+	if (!ddr_voted || ddr_rsc == 0 || ddr_idle_vote >= ddr_active_vote) {
+		return false;
+	}
+	if (tier == ddr_tier) {
+		return true;
+	}
+	target = ddr_vote_for_tier(tier);
 	address[0] = ddr_mc0;
 	address[1] = ddr_sh0;
 	data[0] = data[1] = BCM_VOTE(target, target);
 	hakios_rpmh_lock();
-	if (ddr_voted && active != ddr_is_active) {
-		if (ddr_rpmh_write(address, data, 2)) {
-			ddr_is_active = active;
+	if (ddr_voted) {
+		if (tier == ddr_tier) {
+			ok = true;
+		} else if (target == ddr_vote_for_tier(ddr_tier)) {
+			ddr_tier = tier;
+			ok = true;
+		} else if (ddr_rpmh_write(address, data, 2)) {
+			ddr_tier = tier;
+			ok = true;
 		}
 	}
 	hakios_rpmh_unlock();
+	return ok;
+}
+
+bool hakios_ddr_set_active(bool active);
+bool
+hakios_ddr_set_active(bool active)
+{
+	return hakios_ddr_set_tier(active ? DDR_TIER_HIGH : DDR_TIER_IDLE);
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */
@@ -259,7 +304,7 @@ hakios_ddr_quiesce(void)
 		return;
 	}
 	ddr_voted = false;
-	ddr_is_active = false;
+	ddr_tier = DDR_TIER_IDLE;
 	PE_parse_boot_argn("ddr_rest", &rest, sizeof(rest));
 	rest = MIN(rest, 0x3fff);
 	data[0] = data[1] = rest != 0 ? BCM_VOTE(rest, rest) : BCM_COMMIT;     /* 0: no request */

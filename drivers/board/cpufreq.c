@@ -44,10 +44,18 @@ extern uint32_t hakios_thermal_step(uint32_t *of);
 
 #if !defined(FAKEKERNEL_H)
 /* Weak fallbacks for non-DDR / non-PSCI / non-tb24 configs; overridden by strong definitions when linked */
-void hakios_ddr_set_active(bool active);
-__attribute__((weak)) void
+bool hakios_ddr_set_active(bool active);
+__attribute__((weak)) bool
 hakios_ddr_set_active(bool active __unused)
 {
+	return false;
+}
+
+bool hakios_ddr_set_tier(uint8_t tier);
+__attribute__((weak)) bool
+hakios_ddr_set_tier(uint8_t tier)
+{
+	return hakios_ddr_set_active(tier != 0u);
 }
 
 uint64_t hakios_tb_emulated_total(void);
@@ -71,7 +79,8 @@ psci_smp_deep_idle_status(void)
 	return 0;
 }
 #else
-extern void hakios_ddr_set_active(bool active);
+extern bool hakios_ddr_set_active(bool active);
+extern bool hakios_ddr_set_tier(uint8_t tier);
 extern uint64_t hakios_tb_emulated_total(void);
 extern uint64_t psci_smp_deep_idle_total(void);
 extern int64_t psci_smp_deep_idle_status(void);
@@ -518,6 +527,7 @@ static bool park_wanted;
  * (tour warm2, 25.11). Up at the next look (PARK_MS) after the hint, down as before once the hints stop.
  */
 #define GOV_HINT_MS             200
+#define GOV_FRAME_HINT_MS       64
 /*
  * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
  * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
@@ -531,8 +541,10 @@ static uint32_t gov_hint_pct = GOV_HINT_PCT;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
     "the governed groups' floor while the interface moves, in % of their top speed");
-static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint */
+static uint64_t gov_hint_at;            /* mach_absolute_time() of the last touch hint */
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
+static uint64_t gov_frame_hint_at;      /* mach_absolute_time() of the last high-rate frame hint */
+static uint64_t gov_frame_hint_span;    /* GOV_FRAME_HINT_MS in absolute time */
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
 static struct gov_group {
 	vm_offset_t base;               /* 0: not EPSS-governed */
@@ -550,11 +562,18 @@ static struct gov_group {
 static bool gov_on;
 static uint32_t gov_scmi_mask;
 
-/* Dynamic DDR bandwidth scaling hysteresis: ~256 ms idle (32 * 8 ms) before dropping to DDR_IDLE */
-#define DDR_IDLE_LOOKS          32u
-#define DDR_ACTIVE_BUSY         50u
-static bool ddr_active = true;
+/* Dynamic 3-tier DDR bandwidth scaling hysteresis: ~128 ms idle (16 * 8 ms) with leaky decay */
+#define DDR_TIER_IDLE           0u
+#define DDR_TIER_MID            1u
+#define DDR_TIER_HIGH           2u
+#define DDR_IDLE_LOOKS          16u
+#define DDR_HIGH_TOTAL_BUSY     160u    /* >= 1.6 cores aggregate -> tier 2 (16383) */
+#define DDR_HIGH_SINGLE_BUSY    85u     /* >= 85% single core for >= 2 consecutive ticks -> tier 2 */
+#define DDR_MID_TOTAL_BUSY      80u     /* >= 0.8 cores aggregate -> tier 1 (8192) */
+static uint8_t ddr_tier = DDR_TIER_HIGH;
 static uint32_t ddr_idle_looks;
+static uint32_t ddr_active_streak;
+static uint32_t ddr_high_busy_streak;
 static uint32_t ddr_to_active, ddr_to_idle, ddr_lo_looks;
 
 bool
@@ -609,6 +628,8 @@ gov_start(void)
 		printf("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
 		return;
 	}
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_FRAME_HINT_MS * NSEC_PER_MSEC, &gov_frame_hint_span);
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
 		int d = domain_of(topology->cpus[i].phys_id);
 
@@ -665,6 +686,8 @@ gov_start_scmi(void)
 		tell("cpufreq: SCMI governor disabled (cpu_gov=0)\n");
 		return;
 	}
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_FRAME_HINT_MS * NSEC_PER_MSEC, &gov_frame_hint_span);
 	PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
 		uint32_t cluster = (topology->cpus[i].phys_id >> 16) & 0xffu;
@@ -712,21 +735,56 @@ gov_start_scmi(void)
 	}
 }
 
-/* The interface moves: a touch sample, a frame shown (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
+/* Active touch input hint (input.c): sets touch_moving for GOV_HINT_MS (200 ms). Any context but an interrupt's; cheap. */
 void
 hakios_cpufreq_hint(void)
 {
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* High-rate display swap hint (MiniIOMobileFramebuffer.cpp): sets frame_moving for GOV_FRAME_HINT_MS (64 ms). */
+void hakios_cpufreq_frame_hint(uint32_t gap_ms);
+void
+hakios_cpufreq_frame_hint(uint32_t gap_ms)
+{
+	if (gap_ms >= 45u) {
+		return;
+	}
+	os_atomic_store(&gov_frame_hint_at, mach_absolute_time(), relaxed);
+}
+
+/* True if a touch hint arrived within window_ms (used by display swap gating). */
+bool hakios_cpufreq_touch_recent(uint32_t window_ms);
+bool
+hakios_cpufreq_touch_recent(uint32_t window_ms)
+{
+	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+	const uint64_t now = mach_absolute_time();
+	uint64_t span = 0;
+
+	if (hint == 0 || now < hint) {
+		return false;
+	}
+	nanoseconds_to_absolutetime((uint64_t)window_ms * NSEC_PER_MSEC, &span);
+	return (now - hint) < span;
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
 {
-	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
-	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
-	uint32_t any_busy = 0;
+	const uint64_t now = mach_absolute_time();
+	const uint64_t touch_hint = os_atomic_load(&gov_hint_at, relaxed);
+	const uint64_t frame_hint = os_atomic_load(&gov_frame_hint_at, relaxed);
+	const bool touch_moving = touch_hint != 0 && now >= touch_hint && (now - touch_hint) < gov_hint_span;
+	const bool frame_moving = frame_hint != 0 && now >= frame_hint && (now - frame_hint) < gov_frame_hint_span;
+	const bool moving = touch_moving || frame_moving;
+	uint32_t any_busy = 0, total_busy = 0;
 
+	for (unsigned int i = 0; i < 32; i++) {
+		total_busy += busy[i];
+		any_busy = MAX(any_busy, busy[i]);
+	}
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
@@ -747,7 +805,6 @@ gov_look(const uint32_t *busy)
 				most = MAX(most, busy[i]);
 			}
 		}
-		any_busy = MAX(any_busy, most);
 		/* what the busiest core did, at the speed it had, with room to spare */
 		need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
 		for (want = floor_lvl; want < cap && g->khz[want] < need; want++) {
@@ -790,24 +847,56 @@ gov_look(const uint32_t *busy)
 			gov_hint_row(d, g);
 		}
 		if (moving) {
-			if (g->scmi && d > 0) {
-				/* Prime cluster: skip UI hint when idle (<10%), target ~75% when lightly loaded (<25%), else sustained-capped hint_row */
-				if (most >= 25u) {
-					if (want < g->hint_row) {
-						want = g->hint_row;
-					}
-				} else if (most >= 10u) {
-					uint32_t light = floor_lvl + (g->top - floor_lvl) * 75u / 100u;
+			uint32_t light = floor_lvl + (g->top - floor_lvl) * 50u / 100u;
 
-					if (light > g->hint_row) {
-						light = g->hint_row;
+			if (light > g->hint_row) {
+				light = g->hint_row;
+			}
+			if (g->scmi && d > 0) {
+				/* Prime cluster: touch uses full hint_row at >=25% and 50% light floor at 10..24%; non-touch frame caps at 50% for >=15% */
+				if (touch_moving) {
+					if (most >= 25u) {
+						if (want < g->hint_row) {
+							want = g->hint_row;
+						}
+					} else if (most >= 10u) {
+						if (want < light) {
+							want = light;
+						}
 					}
+				} else if (most >= 15u) {
 					if (want < light) {
 						want = light;
 					}
 				}
-			} else if (want < g->hint_row) {
-				want = g->hint_row;
+			} else if (g->scmi) {
+				/* Cluster 0 (g0): load-gated floor so idle/light frames don't pin L14 */
+				if (touch_moving) {
+					if (most >= 20u) {
+						if (want < g->hint_row) {
+							want = g->hint_row;
+						}
+					} else if (want < light) {
+						want = light;
+					}
+				} else {
+					/* Non-touch frame_moving: no floor <15%, 50% light floor 15..34%, full hint_row >=35% */
+					if (most >= 35u) {
+						if (want < g->hint_row) {
+							want = g->hint_row;
+						}
+					} else if (most >= 15u) {
+						if (want < light) {
+							want = light;
+						}
+					}
+				}
+			} else {
+				uint32_t epss_floor = touch_moving ? g->hint_row : light;
+
+				if (want < epss_floor) {
+					want = epss_floor;
+				}
 			}
 		}
 		if (want > cap) {
@@ -832,23 +921,60 @@ gov_look(const uint32_t *busy)
 		}
 		g->looks_at[g->row]++;
 	}
-	/* Dynamic DDR bandwidth scaling: instant raise on UI movement or >=50% load, ~256 ms idle hysteresis before drop */
-	if (moving || any_busy >= DDR_ACTIVE_BUSY) {
-		ddr_idle_looks = 0;
-		if (!ddr_active) {
-			ddr_active = true;
-			ddr_to_active++;
-			hakios_ddr_set_active(true);
+	/*
+	 * Dynamic 3-tier DDR bandwidth scaling:
+	 *   tier 2 (16383): touch_moving || total_busy >= 160 || (any_busy >= 85 for >= 2 ticks)
+	 *   tier 1 (8192):  non-touch frame_moving || total_busy >= 80
+	 *   tier 0 (4096):  neither holds for DDR_IDLE_LOOKS (16 ticks = 128 ms) with leaky decay
+	 */
+	if (any_busy >= DDR_HIGH_SINGLE_BUSY) {
+		if (ddr_high_busy_streak < 2u) {
+			ddr_high_busy_streak++;
 		}
-	} else if (ddr_active) {
-		if (++ddr_idle_looks >= DDR_IDLE_LOOKS) {
-			ddr_active = false;
+	} else {
+		ddr_high_busy_streak = 0;
+	}
+	uint8_t want_tier = DDR_TIER_IDLE;
+	if (touch_moving || total_busy >= DDR_HIGH_TOTAL_BUSY || ddr_high_busy_streak >= 2u) {
+		want_tier = DDR_TIER_HIGH;
+	} else if (frame_moving || total_busy >= DDR_MID_TOTAL_BUSY) {
+		want_tier = DDR_TIER_MID;
+	}
+	if (want_tier > ddr_tier) {
+		ddr_idle_looks = 0;
+		ddr_active_streak = 0;
+		if (hakios_ddr_set_tier(want_tier)) {
+			ddr_tier = want_tier;
+			ddr_to_active++;
+		}
+	} else if (want_tier == ddr_tier) {
+		if (ddr_tier > DDR_TIER_IDLE) {
+			if (touch_moving) {
+				ddr_idle_looks = 0;
+				ddr_active_streak = 2u;
+			} else if (++ddr_active_streak >= 2u) {
+				ddr_idle_looks = 0;
+			} else {
+				/* Leaky decay: transient 1-tick spike only peels back 2 ticks instead of resetting to 0 */
+				ddr_idle_looks = ddr_idle_looks > 2u ? ddr_idle_looks - 2u : 0u;
+			}
+		} else {
 			ddr_idle_looks = 0;
-			ddr_to_idle++;
-			hakios_ddr_set_active(false);
+			ddr_active_streak = 0;
+		}
+	} else {
+		ddr_active_streak = 0;
+		if (++ddr_idle_looks >= DDR_IDLE_LOOKS) {
+			if (hakios_ddr_set_tier(want_tier)) {
+				ddr_tier = want_tier;
+				ddr_idle_looks = 0;
+				ddr_to_idle++;
+			} else {
+				ddr_idle_looks = DDR_IDLE_LOOKS - 1u;
+			}
 		}
 	}
-	if (!ddr_active) {
+	if (ddr_tier == DDR_TIER_IDLE) {
 		ddr_lo_looks++;
 	}
 }
@@ -887,6 +1013,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_FRAME_HINT_MS * NSEC_PER_MSEC, &gov_frame_hint_span);
 	parked = parking;
 	if (parking) {
 		sched_perfcontrol_update_recommended_cores(big);
@@ -975,11 +1102,12 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				uint64_t deep_rate = tb_ns >= 1000000 ? (deep_now - deep_said) * 1000ull / (tb_ns / 1000000ull) : 0ull;
 				snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s", deep_rate);
 			}
+			static const char * const ddr_tier_names[3] = { "lo", "mid", "hi" };
 			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s; "
 			    "timer reads trapped: %llu/s; %s; ddr %s %u/%u idle %u\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
 			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull, deep_buf,
-			    ddr_active ? "hi" : "lo", ddr_to_active, ddr_to_idle, ddr_lo_looks);
+			    ddr_tier <= DDR_TIER_HIGH ? ddr_tier_names[ddr_tier] : "hi", ddr_to_active, ddr_to_idle, ddr_lo_looks);
 			tb_said = tb_now;
 			deep_said = deep_now;
 			gov_hinted = 0;

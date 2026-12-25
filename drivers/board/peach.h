@@ -26,6 +26,7 @@ struct hakios_pcie_ep {
 };
 
 void hakios_pcie_say(const char *fmt, ...);
+void hakios_pcie_sn4_set_active(bool active);
 
 bool peach_mhi_start(const struct hakios_pcie_ep *ep);
 bool peach_mhi_dma_alloc(uint32_t size, uint32_t align, uint32_t *iova_out, void **va_out);

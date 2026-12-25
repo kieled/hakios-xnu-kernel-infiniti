@@ -54,14 +54,17 @@
 	// };
 
 	// The keys, for the feature "buttons-pmic". A peripheral is SPMI slave << 8 | the high byte of its
-	// registers; `tools/boards.py new --dts` works both out from the tree.
+	// registers; `tools/boards.py new --dts` works both out from the tree. Give either volume-up or
+	// volume-down (the key wired to a PMIC GPIO; the other volume key is on pon's RESIN_N), not both.
 	// buttons {
 		// pon = <0x013>;               // the power-on block (pon_hlos@1300 under the PMIC with reg = <0 ...>): power on
-		//                              // KPDPWR_N, volume down on RESIN_N
+		//                              // KPDPWR_N, and volume down on RESIN_N (or volume up when volume-down is set)
 		// pon-name = "the PMK8350's power-on block"; // for the log
 		// volume-up = <0x18d>;         // the GPIO of gpio_keys' volume-up: GPIO n of pinctrl@8800 is 0x88 + n - 1,
 		//                              // on the slave its PMIC is (qcom,pm8350@1: 1)
 		// volume-up-name = "GPIO6 of the PM8350";
+		// volume-down = <0x18d>;       // instead of volume-up, when gpio_keys has volume-down and pon RESIN_N is volume-up
+		// volume-down-name = "GPIO6 of the PMH0101";
 	// };
 
 	// The PMIC's real-time clock: a count of seconds that runs on while the phone is off, read once at boot

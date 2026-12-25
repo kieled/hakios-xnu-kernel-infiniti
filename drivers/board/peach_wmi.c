@@ -687,10 +687,19 @@ peach_wmi_rx_event(struct peach_wmi *w, const uint8_t *payload, uint32_t len)
 		wmi_handle_update_stats(w, body, body_len);
 		break;
 
+	/* Harmless firmware status, confirmation, and init telemetry events (verified in ColorOS qca_cld3_peach_v2.ko) */
+	case PEACH_WMI_EVT_PDEV_HW_MODE_TRANSITION:
+	case PEACH_WMI_EVT_PDEV_SET_MAC_CONFIG_RESP:
+	case PEACH_WMI_EVT_VDEV_TSF_REPORT:
 	case PEACH_WMI_EVT_VDEV_DELETE_RESP:
+	case PEACH_WMI_EVT_PEER_CREATE_CONF:
+	case PEACH_WMI_EVT_ROAM_INIT_INFO:
+	case PEACH_WMI_EVT_UPDATE_FW_MEM_DUMP:
 	case PEACH_WMI_EVT_CHAN_INFO:
 	case PEACH_WMI_EVT_DEBUG_MSG:
+	case PEACH_WMI_EVT_CHAN_AVOID_INDICATION:
 	case PEACH_WMI_EVT_DIAG:
+	case PEACH_WMI_EVT_MISC_INIT_INFO:
 		break;
 
 	default:

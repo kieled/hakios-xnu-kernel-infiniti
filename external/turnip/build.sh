@@ -58,9 +58,15 @@ if [ ! -f "$B/tu/build.ninja" ]; then
 		meson setup "$B/tu" "$MESA" --cross-file "$B/ios27.cross" --wrap-mode=nodownload "${OPTIONS[@]}" > "$B/meson-setup.log" 2>&1 \
 		|| { tail -25 "$B/meson-setup.log"; ext_die "meson setup failed ($B/meson-setup.log)"; }
 fi
-# The build id (the key of the GPU's shader caches): the Mesa commit and our changes to it. core.abbrev=9 matches
-# a full clone's object abbreviation so every clone yields the same build id.
-BUILD_ID=$( (cd "$MESA" && git rev-parse HEAD && git -c core.abbrev=9 diff --no-color) | ext_sha256 | cut -c1-40)
+# The build id (the key of the GPU's shader/pipeline caches): scope to shader/pipeline ISA-relevant paths
+# so non-ISA edits (e.g. tu_autotune.cc) do not invalidate seeded Vulkan pipeline & ir3 shader caches.
+ISA_PATHS=(src/freedreno/ir3 'src/freedreno/vulkan/tu_shader*' 'src/freedreno/vulkan/tu_pipeline*' src/compiler/nir)
+if git -C "$MESA" rev-parse HEAD >/dev/null 2>&1; then
+	BUILD_ID=$( (cd "$MESA" && git rev-parse HEAD && git -c core.abbrev=9 diff --no-color -- "${ISA_PATHS[@]}") | ext_sha256 | cut -c1-40)
+else
+	BUILD_ID=$( (cd "$MESA" && LC_ALL=C find src/freedreno/ir3 src/compiler/nir -type f -print0 && printf '%s\0' src/freedreno/vulkan/tu_shader* src/freedreno/vulkan/tu_pipeline*) \
+		| LC_ALL=C sort -z | xargs -0 cat | ext_sha256 | cut -c1-40)
+fi
 if ! grep -q "TU_BUILD_ID_OVERRIDE=\"$BUILD_ID\"" "$B/tu/build.ninja" 2>/dev/null; then
 	meson configure "$B/tu" -Dtu-build-id="$BUILD_ID" > /dev/null
 fi

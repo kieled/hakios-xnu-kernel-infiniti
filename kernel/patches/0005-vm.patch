@@ -156,6 +156,42 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2698,7 +2698,14 @@ vm_map_locate_space_anywhere(
+ 		/* hint is ignored when guard objects are used */
+ 		kr = vm_guard_object_find_space_anywhere(map, slab,
+ 		    effective_range, vmk_flags, size, mask, rsv);
+-		if (kr != KERN_NOT_SUPPORTED) {
++		/*
++		 * hakios: for kernel_pmap, also fall through to vm_map_store_find_space() when a
++		 * VMGO chunk cannot be carved out of fragmented KVA (KERN_NO_SPACE). Non-chunk
++		 * entries already coexist in the same range (entry->vme_chunk == VMS_POINTER_NULL)
++		 * and vm_map_store_remove() handles them via __vms_mut_erase().
++		 */
++		if (kr != KERN_NOT_SUPPORTED &&
++		    !(kr == KERN_NO_SPACE && map->pmap == kernel_pmap)) {
+ 			return kr;
+ 		}
+ 		slab = NULL;
+diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -63,7 +63,12 @@ static bool vmgo_enabled = false;
+  */
+ #define VMGO_SMALL_CONFIG       1
+ 
+-#define VMGO_MAX_KDATA_SIZE     MiB(128)
++/*
++ * hakios: lower from MiB(128) to MiB(4) so 10-13.8 MiB MiniIOSurface allocations do not
++ * demand 64 MiB contiguous KVA chunks in KMEM_RANGE_ID_DATA_SHARED (falls through cleanly
++ * via KERN_NOT_SUPPORTED to vm_map_store_find_space()).
++ */
++#define VMGO_MAX_KDATA_SIZE     MiB(4)
+ 
+ #define VMGO_CHUNK_LIMIT_2      MiB(64)
+ #define VMGO_CHUNK_LIMIT_3      MiB(2)
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 --- a/osfmk/vm/vm_pageout.c
 +++ b/osfmk/vm/vm_pageout.c
@@ -176,6 +212,20 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
  #else /* !XNU_TARGET_OS_OSX */
  #define VM_PAGE_FREE_RESERVED_LIMIT     1700
  #define VM_PAGE_FREE_MIN_LIMIT          3500
+@@ -5276,7 +5283,12 @@ vm_pressure_response()
+ 
+ 	available_memory = (uint64_t) memorystatus_get_available_page_count();
+ 
+-	total_pages = (unsigned int) atop_64(max_mem);
++	/*
++	 * hakios: exclude the 4+ GiB RAM-disk from the denominator (use sane_size, matching
++	 * bsd/kern/kern_memorystatus.c) so memorystatus_level reflects usable RAM rather than
++	 * capping at ~42% at boot and starving BoardGPU spares.
++	 */
++	total_pages = (unsigned int) atop_64(sane_size ? sane_size : max_mem);
+ #if CONFIG_SECLUDED_MEMORY
+ 	total_pages -= vm_page_secluded_count;
+ #endif /* CONFIG_SECLUDED_MEMORY */
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c

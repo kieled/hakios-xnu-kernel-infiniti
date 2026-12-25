@@ -674,9 +674,39 @@ edr_server_start(void)
 	say("hakios: libEDR's server started for display 1\n");
 }
 
+static bool
+metal_boot_arg_enabled(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	const char *argument;
+	bool enabled = false;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return false;
+	}
+	for (argument = arguments; (argument = strstr(argument, "metal=")) != NULL; argument += 6) {
+		if (argument == arguments || argument[-1] == ' ') {
+			enabled = argument[6] != '0' && argument[6] != '\0' && argument[6] != ' ';
+		}
+	}
+	return enabled;
+}
+
 static void
 window_server_fixes(void)
 {
+	bool metal_on = metal_boot_arg_enabled();
+#if defined(HAKIOS_IOS27)
+	/*
+	 * window_server_fixes() is iOS 16.5 OpenGL ES fallback machinery (hardcoded 16.5 vtables and
+	 * clearing Metal's _deviceArray). On iOS 27 with metal=1 CoreAnimation uses Metal natively, so
+	 * skip cleanly without touching 16.5 addresses or emitting a mismatch warning.
+	 */
+	if (metal_on) {
+		return;
+	}
+#endif
 	Class cls = objc_getClass("CAWindowServer");
 	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("_detectDisplays")) : NULL;
 	IMP detect = method ? method_getImplementation(method) : NULL;
@@ -689,6 +719,9 @@ window_server_fixes(void)
 	 * unless that method is where 16.5 has it.
 	 */
 	if (detect == NULL || (uintptr_t)detect != CA_DETECT_DISPLAYS + slide) {
+		if (metal_on) {
+			return;
+		}
 		say("hakios: -[CAWindowServer _detectDisplays]: found %#lx, not 16.5's; the window server is left alone, "
 		    "and CoreAnimation may take the Metal road\n", detect ? (uintptr_t)detect - slide : 0);
 		return;
@@ -2184,6 +2217,27 @@ input_start(void)
 
 /* ---- containermanagerd ---------------------------------------------------------------------------- */
 
+/*
+ * A method's type encoding without offsets/sizes or type qualifiers ("B16@0:8" -> "B@:").
+ */
+static bool
+types_of(Method m, char *out, size_t size)
+{
+	const char *t = m ? method_getTypeEncoding(m) : NULL;
+	size_t n = 0;
+
+	if (t == NULL) {
+		return false;
+	}
+	for (; *t != '\0' && n + 1 < size; t++) {
+		if ((*t < '0' || *t > '9') && strchr("rnNoORV", *t) == NULL) {
+			out[n++] = *t;
+		}
+	}
+	out[n] = '\0';
+	return *t == '\0';
+}
+
 static BOOL
 personas_are_supported(__unused id self, __unused SEL selector)
 {
@@ -2195,11 +2249,10 @@ container_manager_fixes(void)
 {
 	Class cls = objc_getClass("MCMUserIdentityCache");
 	Method method = cls ? class_getClassMethod(cls, sel_registerName("personasAreSupported")) : NULL;
-	IMP original = method ? method_getImplementation(method) : NULL;
+	char types[48] = "?";
 
-	if (original == NULL || (uintptr_t)original != 0x1c3ea6298UL + slide) {
-		say("hakios: +[MCMUserIdentityCache personasAreSupported]: found %#lx, not what was expected; left alone\n",
-		    original ? (uintptr_t)original - slide : 0);
+	if (method == NULL || !types_of(method, types, sizeof(types)) || strcmp(types, "B@:") != 0) {
+		say("hakios: +[MCMUserIdentityCache personasAreSupported]: types %s, expected B@:; left alone\n", types);
 		return;
 	}
 	method_setImplementation(method, (IMP)personas_are_supported);

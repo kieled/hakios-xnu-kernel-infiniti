@@ -71,10 +71,14 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 void hakios_pcie_init(void);
 void hakios_pcie_stop(void);
 void hakios_pcie_quiesce(void);
+void hakios_pcie_sn4_set_active(bool active);
 void hakios_pcie_diag_read(uint32_t *dbg0_out, uint32_t *dbg1_out,
     uint32_t *link_sta_out, uint32_t *pm_stts_out);
 
 /* ---- state & synchronization ---------------------------------------------------------------------- */
+
+static LCK_GRP_DECLARE(pcie_lck_grp, "hakios-pcie");
+static LCK_MTX_DECLARE(pcie_sn4_lock, &pcie_lck_grp);
 
 static volatile bool pcie_quiescing;
 static volatile bool pcie_quiesce_req;
@@ -389,8 +393,12 @@ static volatile bool rail_voted[PCIE_RAIL_COUNT];
 static uint32_t wcal_addr;
 static volatile bool wcal_voted;
 
+#define PCIE_SN4_IDLE_KBPS      50000ull
+
 static struct hakios_icc_bcm bcm_sn4, bcm_sh0, bcm_mc0;
 static volatile bool sn4_voted;
+static volatile bool sn4_is_active;
+static uint64_t sn4_active_kbps;
 
 static volatile bool gdsc_uncollapsed;
 static volatile bool gcc_clocks_voted;
@@ -559,6 +567,9 @@ pcie_sn4_vote(uint64_t kbps, bool leaving)
 	struct hakios_icc_bcm *list[1] = { &bcm_sn4 };
 	const char *problem;
 
+	if (!leaving) {
+		hakios_rpmh_lock();
+	}
 	if (kbps == 0) {
 		hakios_icc_raw(&bcm_sn4, 0, 0);
 	} else {
@@ -570,9 +581,6 @@ pcie_sn4_vote(uint64_t kbps, bool leaving)
 		};
 		hakios_icc_aggregate(&bcm_sn4, &d, 1);
 	}
-	if (!leaving) {
-		hakios_rpmh_lock();
-	}
 	problem = hakios_icc_send(rsc_base, b->rpmh.tcs_offset, list, 1);
 	if (!leaving) {
 		hakios_rpmh_unlock();
@@ -582,6 +590,49 @@ pcie_sn4_vote(uint64_t kbps, bool leaving)
 		return false;
 	}
 	return true;
+}
+
+static bool
+pcie_sn4_can_scale_locked(void)
+{
+	return __atomic_load_n(&sn4_voted, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&pcie_quiescing, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&pcie_clean_teardown_claimed, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&pcie_teardown_done, __ATOMIC_ACQUIRE) &&
+	    rsc_base != 0;
+}
+
+/*
+ * Dynamic PCIe0 NoC (SN4) BCM scaling while link stays in L0 (no ASPM L1):
+ *   active == true  -> full negotiated link bandwidth (e.g. 1,000,000 kB/s on Gen2x2)
+ *   active == false -> idle floor 50,000 kB/s (NEVER 0 while link is up)
+ * Tracks current state to avoid redundant RPMh votes.
+ * Serialized with clean teardown / stop via pcie_sn4_lock so a scaling vote can never race
+ * past the teardown check and fire after SN4 is zeroed.
+ */
+void
+hakios_pcie_sn4_set_active(bool active)
+{
+	uint64_t kbps;
+
+	if (!pcie_sn4_can_scale_locked()) {
+		return;
+	}
+	lck_mtx_lock(&pcie_sn4_lock);
+	if (!pcie_sn4_can_scale_locked() ||
+	    active == __atomic_load_n(&sn4_is_active, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&pcie_sn4_lock);
+		return;
+	}
+	kbps = active ? (sn4_active_kbps ? sn4_active_kbps : PCIE_SN4_IDLE_KBPS) : PCIE_SN4_IDLE_KBPS;
+	if (kbps < PCIE_SN4_IDLE_KBPS) {
+		kbps = PCIE_SN4_IDLE_KBPS;
+	}
+	if (pcie_sn4_vote(kbps, false)) {
+		__atomic_store_n(&sn4_is_active, active, __ATOMIC_RELEASE);
+	}
+	lck_mtx_unlock(&pcie_sn4_lock);
 }
 
 static bool
@@ -827,6 +878,9 @@ pcie_teardown(bool leaving)
 		if (__atomic_exchange_n(&pcie_clean_teardown_claimed, true, __ATOMIC_ACQ_REL)) {
 			return;
 		}
+		/* Drain any in-flight hakios_pcie_sn4_set_active() before teardown touches hardware. */
+		lck_mtx_lock(&pcie_sn4_lock);
+		lck_mtx_unlock(&pcie_sn4_lock);
 	}
 	say("pcie: quiesce start (%s, bt_coex=%u)\n", leaving ? "loader_return" : "clean",
 	    bt_coex_active ? 1u : 0u);
@@ -975,8 +1029,15 @@ pcie_teardown(bool leaving)
 	}
 
 	/* 9. Drop SN4 BCM vote to 0 (NEVER zero MC0 or SH0). */
+	if (!leaving) {
+		lck_mtx_lock(&pcie_sn4_lock);
+	}
 	if (__atomic_exchange_n(&sn4_voted, false, __ATOMIC_ACQ_REL) && rsc_base != 0) {
+		__atomic_store_n(&sn4_is_active, false, __ATOMIC_RELEASE);
 		(void)pcie_sn4_vote(0, leaving);
+	}
+	if (!leaving) {
+		lck_mtx_unlock(&pcie_sn4_lock);
 	}
 
 	/* 10. Drive WLAN_EN LOW (PD, 2 mA) and restore CLKREQ#/WAKE# saved CFG (PERST# stays LOW). */
@@ -1041,7 +1102,9 @@ pcie_teardown(bool leaving)
 void
 hakios_pcie_stop(void)
 {
+	lck_mtx_lock(&pcie_sn4_lock);
 	__atomic_store_n(&pcie_quiesce_req, true, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&pcie_sn4_lock);
 	if (!__atomic_load_n(&pcie_thread_started, __ATOMIC_ACQUIRE)) {
 		return;
 	}
@@ -1207,9 +1270,18 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 
 	/* Step 2: PCIe NoC BCM vote (SN4) before GCC clocks */
 	say("pcie: step 2: SN4 BCM floor vote (250000 kB/s)\n");
-	__atomic_store_n(&sn4_voted, true, __ATOMIC_RELEASE);
-	if (!pcie_sn4_vote(pcie_lane_kbps(1u), false)) {
-		return -4;
+	{
+		bool sn4_ok;
+
+		lck_mtx_lock(&pcie_sn4_lock);
+		sn4_active_kbps = pcie_lane_kbps(1u);
+		__atomic_store_n(&sn4_voted, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&sn4_is_active, true, __ATOMIC_RELEASE);
+		sn4_ok = pcie_sn4_vote(pcie_lane_kbps(1u), false);
+		lck_mtx_unlock(&pcie_sn4_lock);
+		if (!sn4_ok) {
+			return -4;
+		}
 	}
 	if (stop_after == 2u) {
 		return 1;
@@ -1535,7 +1607,13 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 		}
 	}
 	/* Raise SN4 BCM bandwidth vote to negotiated link capacity */
-	(void)pcie_sn4_vote((uint64_t)neg_lanes * pcie_lane_kbps(neg_gen), false);
+	lck_mtx_lock(&pcie_sn4_lock);
+	sn4_active_kbps = (uint64_t)neg_lanes * pcie_lane_kbps(neg_gen);
+	if (pcie_sn4_can_scale_locked()) {
+		__atomic_store_n(&sn4_is_active, true, __ATOMIC_RELEASE);
+		(void)pcie_sn4_vote(sn4_active_kbps, false);
+	}
+	lck_mtx_unlock(&pcie_sn4_lock);
 	if (stop_after == 9u) {
 		return 1;
 	}

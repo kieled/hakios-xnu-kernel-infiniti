@@ -2825,13 +2825,16 @@ test_mhi_and_wlfw_full_e2e(void)
 	    hw.bhie_rxvec_arms, hw.bhie_rxvecaddr_lo, hw.bhie_rxvecsize);
 	CHECK(hw.dev_wake && hw.dev_wake_asserts == 1u && hw.cmd_starts_ok == 2u,
 	    "DEV_WAKE asserted & ch 20/21 CMD_START completed");
-	CHECK(hw.soc_wake_held_at_first_cmd_start && hw.soc_wake_reg == 1u &&
-	    hw.soc_wake_writes_1 == 1u && g_peach.soc_wake_held && g_peach.soc_wake_acked,
-	    "PCIE_SOC_WAKE asserted & acked BEFORE CMD_START ch 20 (at_cmd=%d reg=%u w1=%u held=%d acked=%d)",
+	CHECK(!hw.soc_wake_held_at_first_cmd_start && hw.soc_wake_reg == 0u &&
+	    hw.soc_wake_writes_1 == 0u && !g_peach.soc_wake_held && !g_peach.soc_wake_acked,
+	    "peach_mhi_start() defers PCIE_SOC_WAKE until post-FW_READY_IND (at_cmd=%d reg=%u w1=%u held=%d acked=%d)",
 	    hw.soc_wake_held_at_first_cmd_start, hw.soc_wake_reg, hw.soc_wake_writes_1,
 	    g_peach.soc_wake_held, g_peach.soc_wake_acked);
+	CHECK(peach_mhi_force_wake(true) && hw.soc_wake_reg == 1u &&
+	    hw.soc_wake_writes_1 == 1u && g_peach.soc_wake_held && g_peach.soc_wake_acked,
+	    "explicit peach_mhi_force_wake(true) asserts & acks PCIE_SOC_WAKE");
 	CHECK(peach_mhi_force_wake(true) && hw.soc_wake_writes_1 == 1u,
-	    "subsequent peach_mhi_force_wake(true) is idempotent after peach_mhi_start()");
+	    "subsequent peach_mhi_force_wake(true) is idempotent");
 	CHECK(peach_mhi_check_alive(), "MHI reports alive");
 
 	/* Verify exported peach_mhi_poll_events() handles MHI_STATE_M1: writes M2 & toggles DEV_WAKE 0 -> 1 */
@@ -3788,21 +3791,25 @@ test_mhi_cmd_start_retry_timeout_and_mismatch(void)
 	hw_reset();
 	mock_blob_add_split_amss(7475264u);
 
-	/* 1. Best-effort pre-CMD_START SOC_WAKE timeout (0x01e04040 == 1) does NOT abort peach_mhi_start() */
+	/* 1. peach_mhi_start() does NOT prematurely assert/poll SOC_WAKE before FW_READY_IND (no 10 ms timeout) */
 	hw.soc_wake_force_val = true;
-	hw.soc_wake_ack_val = 1u;
-	CHECK(peach_mhi_start(&ep), "peach_mhi_start() still succeeds when pre-CMD_START soc_wake ack times out");
-	CHECK(hw.soc_wake_held_at_first_cmd_start && hw.soc_wake_reg == 1u &&
-	    g_peach.soc_wake_held && !g_peach.soc_wake_acked,
-	    "best-effort soc_wake wrote 1 to 0x3004 before CMD_START and left soc_wake_acked=false");
-	CHECK(strstr(log_text, "peach_mhi: soc_wake on timeout val=0x1 polls=20") != NULL,
-	    "pre-CMD_START soc_wake timeout logged:\n%s", log_text);
+	hw.soc_wake_ack_val = 0u;
+	CHECK(peach_mhi_start(&ep), "peach_mhi_start() succeeds cleanly without premature soc_wake");
+	CHECK(!hw.soc_wake_held_at_first_cmd_start && hw.soc_wake_reg == 0u &&
+	    hw.soc_wake_writes_1 == 0u && hw.soc_wake_ack_polls == 0u &&
+	    !g_peach.soc_wake_held && !g_peach.soc_wake_acked,
+	    "peach_mhi_start() skipped premature 0x3004 write & 0x01e04040 polling");
+	CHECK(strstr(log_text, "soc_wake on timeout") == NULL,
+	    "no premature soc_wake timeout logged during peach_mhi_start():\n%s", log_text);
 
-	/* Once 0x01e04040 returns 2, peach_mhi_force_wake(true) retries and succeeds */
+	/* Explicit force_wake(true) while 0x01e04040==1 times out cleanly, then retries & succeeds once ==2 */
+	hw.soc_wake_ack_val = 1u;
+	CHECK(!peach_mhi_force_wake(true) && g_peach.soc_wake_held && !g_peach.soc_wake_acked,
+	    "peach_mhi_force_wake(true) reports timeout when 0x01e04040!=2");
 	hw.soc_wake_force_val = false;
 	hw.soc_wake_ack_val = PCIE_SOC_WAKE_ACK_VAL;
 	CHECK(peach_mhi_force_wake(true) && g_peach.soc_wake_acked,
-	    "later peach_mhi_force_wake(true) re-polls and succeeds after earlier unacked best-effort");
+	    "later peach_mhi_force_wake(true) re-polls and succeeds once 0x01e04040==2");
 
 	/* 2. Delayed CMD_START completing on ms==2500 retry (> old 2000ms timeout) + DEV_WAKE re-assert */
 	hw.cr_db_rings = 0u;

@@ -194,7 +194,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 {
 	struct hakios_touch *t;
 
-	hakios_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
+	hakios_cpufreq_hint();          /* (active touch input: board/cpufreq.c touch_moving for GOV_HINT_MS) */
 #if !defined(FAKEKERNEL_H)
 	if (hakios_gpu_boost) {
 		hakios_gpu_boost();     /* wake GPU from idle before the first frame renders (board/adreno.c) */

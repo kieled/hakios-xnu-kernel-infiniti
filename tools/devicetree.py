@@ -13,7 +13,8 @@ import re
 
 TSENS_MAX = 8   # a SoC's TSENS controllers, at most (HAKIOS_TSENS_MAX in drivers/board/board.h; tools/boards.py)
 
-KEY_VOLUMEUP = 0x73     # Linux's input-event-codes.h: what gpio-keys calls the key in linux,code
+KEY_VOLUMEDOWN = 0x72   # Linux's input-event-codes.h: what gpio-keys calls the keys in linux,code
+KEY_VOLUMEUP = 0x73
 
 
 class Node:
@@ -250,8 +251,8 @@ def choose_bus(buses, uses, soc, board, keys, clock, notes):
         if buses:
             notes.append('the PMIC arbiter\'s buses are all switched off in the tree (status = "disabled"): spmi { } is left out')
         return
-    names = {'pon': "the power key's block", 'volume_up': "volume up's GPIO", 'rtc': "the PMIC's clock",
-             'torch': 'the flashlight', 'bt_enable': "Bluetooth's enable GPIO"}
+    names = {'pon': "the power key's block", 'volume_up': "volume up's GPIO", 'volume_down': "volume down's GPIO",
+             'rtc': "the PMIC's clock", 'torch': 'the flashlight', 'bt_enable': "Bluetooth's enable GPIO"}
     where = {key: bus_of(node, buses) for key, node in uses.items()}
     used = [bus for bus in there if any(on is bus for on in where.values())]
     if any(where.get('pon') is bus for bus in there):
@@ -278,7 +279,7 @@ def choose_bus(buses, uses, soc, board, keys, clock, notes):
             continue
         notes.append(f'{names[key]} is on bus {on["bus"]} of the PMIC arbiter, not on the bus spmi {{ }} is of '
                      f'(bus {chosen["bus"]}): left out of the board file, where its address would be another chip\'s')
-        if key in ('pon', 'volume_up'):
+        if key in ('pon', 'volume_up', 'volume_down'):
             keys.pop(key, None)
             keys.pop(key + '_name', None)
         elif key == 'rtc':
@@ -581,20 +582,26 @@ def from_dts(text, panel=None):
         if 'gpio-keys' in compatible:
             for key in node.children:
                 code, pins = cells(key.props.get('linux,code')), cells(key.props.get('gpios'))
-                if code != [KEY_VOLUMEUP]:
+                if code == [KEY_VOLUMEUP]:
+                    field, label = 'volume_up', 'volume up'
+                elif code == [KEY_VOLUMEDOWN]:
+                    field, label = 'volume_down', 'volume down'
+                else:
+                    continue
+                if 'volume_up' in keys or 'volume_down' in keys:
                     continue
                 gpios = referred(tree, key.props.get('gpios'))
                 # <&gpios N flags> in a source (the label is not a number), <phandle N flags> once compiled
                 number = pins[0] if '&' in key.props.get('gpios', '') else pins[1] if len(pins) > 1 else None
                 slave, pmic = pmic_of(gpios) if gpios is not None else (None, None)
                 if slave is None or number is None or unit_address(gpios) is None:
-                    notes.append("volume up's key is not a GPIO of a PMIC (or its controller is not in this tree): "
-                                 '[buttons] volume_up is to be filled in by hand')
+                    notes.append(f"{label}'s key is not a GPIO of a PMIC (or its controller is not in this tree): "
+                                 f'[buttons] {field} is to be filled in by hand')
                     continue
                 # GPIO n of pinctrl@8800 has its registers at 0x8800 + 0x100 * (n - 1)
-                keys.update(volume_up=slave << 8 | ((unit_address(gpios) >> 8) + number - 1),
-                            volume_up_name=f'GPIO{number} of the {pmic}')
-                uses['volume_up'] = gpios
+                keys[field] = slave << 8 | ((unit_address(gpios) >> 8) + number - 1)
+                keys[f'{field}_name'] = f'GPIO{number} of the {pmic}'
+                uses[field] = gpios
     wanted = ('aoss', 'ipcc', 'smem', 'smem_size', 'smem_lock')
     if all(key in ipc for key in wanted):
         soc['ipc'] = {key: ipc[key] for key in wanted}

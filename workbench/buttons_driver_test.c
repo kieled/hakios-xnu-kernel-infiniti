@@ -103,7 +103,7 @@ phone(const char *name)
 	spmi.ee = b->spmi.ee;
 	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
 	pon_model.id = b->buttons.pon;
-	pin_model.id = b->buttons.volume_up;
+	pin_model.id = b->buttons.volume_up ? b->buttons.volume_up : b->buttons.volume_down;
 	other_model.id = 0x3c0;                 /* somebody else's peripheral, in the table between the two */
 	/* channels 3, 7 and 9; the pin also has a channel of another system's, as real tables do */
 	spmi_channel(3, &pon_model, spmi.ee);
@@ -721,6 +721,85 @@ per_bus_locks(void)
 	CHECK(true, "per-bus locks acquired independently without deadlock");
 }
 
+/* inverted wiring (e.g. OnePlus 15): volume up on PON RESIN_N, volume down on a PMIC GPIO */
+static void
+phone_inverted(void)
+{
+	static struct hakios_board custom;
+	const struct hakios_board *base;
+
+	board = "phone-cmd";
+	base = hakios_board();
+	CHECK(base != NULL, "phone-cmd board present");
+	if (base == NULL) {
+		return;
+	}
+	custom = *base;
+	custom.buttons.volume_up = 0;
+	custom.buttons.volume_up_name = NULL;
+	custom.buttons.volume_down = 0x18d;
+	custom.buttons.volume_down_name = "GPIO6 of the PMH0101";
+	found = &custom;
+	looked = true;
+
+	spmi.core = custom.spmi.core;
+	spmi.cnfg = custom.spmi.cnfg;
+	spmi.channels = custom.spmi.channels;
+	spmi.ee = custom.spmi.ee;
+	spmi.observer = custom.spmi.observer + 0x10000 * spmi.ee;
+	pon_model.id = custom.buttons.pon;
+	pin_model.id = custom.buttons.volume_down;
+	other_model.id = 0x3c0;
+	spmi_channel(3, &pon_model, spmi.ee);
+	spmi_channel(5, &pin_model, 3);
+	spmi_channel(7, &other_model, spmi.ee);
+	spmi_channel(9, &pin_model, spmi.ee);
+	pon_model.reg[0x04] = 0x01;
+	pon_model.reg[0x05] = 0x09;
+	pin_model.reg[0x04] = 0x10;
+	pin_model.reg[0x05] = 0x10;
+	pin_model.reg[0x40] = 0x00;
+	pin_model.reg[0x42] = 0x00;
+	pin_model.reg[0x46] = 0x80;
+	set_pon(0);
+	set_volume_up(false);
+}
+
+static void
+volume_down_on_gpio(void)
+{
+	phone_inverted();
+	boot_args = "buttons=1";
+	hakios_buttons_init();
+	WAIT_FOR(logged("step 5: watching power volume-up volume-down"), 3000);
+	CHECK(logged("step 5: watching power volume-up volume-down"), "the driver watches all three: %s", log_text);
+	CHECK(logged("power in bit 7 of its status, volume up in bit 6"), "RESIN_N logged as volume up: %s", log_text);
+	CHECK(logged("volume down's pin:"), "GPIO logged as volume down's pin: %s", log_text);
+	CHECK(logged("channel 9 is GPIO6 of the PMH0101 (0x18d00); written by system 0"), "the pin's channel");
+	usleep(100 * 1000);
+	CHECK(posts() == 0, "nothing is reported while nothing is pressed (%u)", posts());
+	press_and_release(power_down, pon_up, HAKIOS_BUTTON_LOCK, "power");
+	press_and_release(volume_down_down, pon_up, HAKIOS_BUTTON_VOLUME_UP, "volume up on PON RESIN_N");
+	press_and_release(volume_up_down, volume_up_up, HAKIOS_BUTTON_VOLUME_DOWN, "volume down on GPIO");
+	no_write();
+}
+
+static void
+volume_down_pin_not_set_up(void)
+{
+	phone_inverted();
+	pin_model.reg[0x42] = 0x05;             /* no pull */
+	boot_args = "buttons=1";
+	hakios_buttons_init();
+	WAIT_FOR(logged("step 5: watching power volume-up,"), 3000);
+	CHECK(logged("volume down's pin is not an enabled input"), "said as volume down's pin: %s", log_text);
+	CHECK(logged("volume down is left alone"), "volume down left alone: %s", log_text);
+	CHECK(!logged("watching power volume-up volume-down"), "only power and volume-up watched: %s", log_text);
+	press_and_release(power_down, pon_up, HAKIOS_BUTTON_LOCK, "power");
+	press_and_release(volume_down_down, pon_up, HAKIOS_BUTTON_VOLUME_UP, "volume up on PON RESIN_N");
+	no_write();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -738,6 +817,8 @@ main(int argc, char **argv)
 		{ "a_short_silence", a_short_silence }, { "held_when_the_bus_stops", held_when_the_bus_stops },
 		{ "held_when_its_peripheral_stops", held_when_its_peripheral_stops },
 		{ "unknown_board", unknown_board }, { "per_bus_locks", per_bus_locks },
+		{ "volume_down_on_gpio", volume_down_on_gpio },
+		{ "volume_down_pin_not_set_up", volume_down_pin_not_set_up },
 	};
 
 	if (argc < 2) {

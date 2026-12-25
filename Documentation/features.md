@@ -14,7 +14,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `cpufreq-epss` | `cpufreq { }` | nothing | `cpufreq=1` |
 | `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 votes (automatic with cpufreq=1)` |
 | `battery-uefi` | nothing | nothing | `battery=1` |
-| `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up` | `buttons=1` |
+| `buttons-pmic` | `spmi { }` | `buttons { }`: `pon` | `buttons=1` |
 | `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp=1` |
 | `touch-goodix` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-enable`, `vendor-pins`, `coordinates` | `touchscreen=1` |
 | `touch-ft3658u` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-supply` | `touchscreen=1` |
@@ -44,6 +44,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
 features: a board has them by giving the section. `display-scan` follows a video panel's readout as well.
+In `buttons { }`, give either `volume-up` (volume down on `pon` RESIN_N) or `volume-down` (volume up on
+`pon` RESIN_N), not both.
 `touch-ft5x06` needs `rpmh { }` in the SoC file as well when its `touch-i2c { }` names a regulator
 (`io-supply`, `analog-supply` with `analog-millivolts`): a supply that is always on is not named.
 

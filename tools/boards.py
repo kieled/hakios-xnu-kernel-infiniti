@@ -175,7 +175,8 @@ BOARD_SCHEMA = {
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], False),
                 'resets': ([int], False), 'sound_pins': ([int], True), 'sound_function': (int, True),
                 'tdm': (int, False), 'i2s_sd_line': (int, False)},
-    'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
+    'buttons': {'pon': (int, True), 'volume_up': (int, False), 'volume_down': (int, False),
+                'pon_name': (str, False), 'volume_up_name': (str, False), 'volume_down_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'dtb_memory': (int, False), 'dtb_memory_size': (int, False), 'dtb_pas_id': (int, False),
@@ -473,6 +474,8 @@ def features_text():
             'The brightness (`[backlight]`), the thermal floors (`[thermal]`), the PMIC\'s clock (`[rtc]`, which',
             'needs `[spmi]` in the SoC file) and the partition that may be written (`[storage]`) are not',
             'features: a board has them by giving the section. `display-scan` follows a video panel\'s readout as well.',
+            'In `[buttons]`, give either `volume_up` (volume down on `pon` RESIN_N) or `volume_down` (volume up on',
+            '`pon` RESIN_N), not both.',
             '`touch-ft5x06` needs `[rpmh]` in the SoC file as well when its `[touch_i2c]` names a regulator',
             '(`io_supply`, `analog_supply` with `analog_millivolts`): a supply that is always on is not named.',
             '',
@@ -998,13 +1001,26 @@ def load(problems=None):
                                  "peripheral's registers (0x2ee: slave 2, registers 0xee00)")
         keys = data.get('buttons')
         if keys is not None:
-            for key in ('pon', 'volume_up'):
+            has_up, has_down = 'volume_up' in keys, 'volume_down' in keys
+            if has_up and has_down:
+                problems.add(f'{rel} [buttons]', 'volume_up and volume_down are mutually exclusive: give the one on a PMIC '
+                                                 'GPIO (the other is on pon RESIN_N)')
+            elif not has_up and not has_down:
+                problems.add(f'{rel} [buttons]', '"volume_up" or "volume_down" is missing')
+            if 'volume_up_name' in keys and not has_up:
+                problems.add(f'{rel} [buttons]', 'volume_up_name goes with volume_up')
+            if 'volume_down_name' in keys and not has_down:
+                problems.add(f'{rel} [buttons]', 'volume_down_name goes with volume_down')
+            for key in ('pon', 'volume_up', 'volume_down'):
+                if key not in keys:
+                    continue
                 # slave << 8 | peripheral: sixteen slaves on the bus, and no peripheral 0 for a key
                 if not 0 < keys[key] <= 0xfff or keys[key] & 0xff == 0:
                     problems.add(f'{rel} [buttons]', f'{key} = {keys[key]:#x}: SPMI slave << 8 | the high byte of the '
                                                      "peripheral's registers (0x18d: slave 1, registers 0x8d00)")
-            if keys['pon'] == keys['volume_up']:
-                problems.add(f'{rel} [buttons]', 'pon and volume_up are two peripherals')
+            for key in ('volume_up', 'volume_down'):
+                if key in keys and keys['pon'] == keys[key]:
+                    problems.add(f'{rel} [buttons]', f'pon and {key} are two peripherals')
         clock = data.get('rtc')
         if clock is not None and (not 0 < clock['peripheral'] <= 0xfff or clock['peripheral'] & 0xff == 0):
             problems.add(f'{rel} [rtc]', f'peripheral = {clock["peripheral"]:#x}: SPMI slave << 8 | the high byte of the '
@@ -1344,8 +1360,10 @@ def table_text(socs, boards):
                        f'.rsc = {rpmh["rsc"]:#010x}, .tcs_offset = {rpmh["tcs_offset"]:#x} }},')
         keys = board.get('buttons')
         if keys:
-            names = ''.join(f', .{key} = {c_string(keys[key])}' for key in ('pon_name', 'volume_up_name') if key in keys)
-            out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .volume_up = {keys["volume_up"]:#05x}{names} }},')
+            pin_key = 'volume_down' if 'volume_down' in keys else 'volume_up'
+            names = ''.join(f', .{key} = {c_string(keys[key])}'
+                            for key in ('pon_name', 'volume_up_name', 'volume_down_name') if key in keys)
+            out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .{pin_key} = {keys[pin_key]:#05x}{names} }},')
         clock = board.get('rtc')
         if clock:
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
@@ -1903,10 +1921,10 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
         out.end()
 
     keys = board.get('buttons', {})
-    if 'pon' in keys and 'volume_up' in keys:
+    if 'pon' in keys and ('volume_up' in keys or 'volume_down' in keys):
         section(('The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the',
                  "peripheral's registers."), 'buttons',
-                [(key, keys[key]) for key in ('pon', 'pon_name', 'volume_up', 'volume_up_name') if key in keys])
+                [(key, keys[key]) for key in ('pon', 'pon_name', 'volume_up', 'volume_up_name', 'volume_down', 'volume_down_name') if key in keys])
     clock = board.get('rtc', {})
     if 'peripheral' in clock:
         section(("The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte",
@@ -2056,7 +2074,7 @@ def compare_text(name, board, soc, tree_soc, tree_board, tree_name):
 
     out += side(f'arch/arm64/boot/dts/{name}/soc.dtsi', soc, tree_soc, SOC_SCHEMA, lambda key, value: dts_value(key, value, soc_number))
     out += side(f'{name}/board.dts', board, tree_board, BOARD_SCHEMA,
-                lambda key, value: f'<{value:#05x}>' if key in ('pon', 'volume_up', 'flash', 'alarm', 'peripheral') else dts_value(key, value))
+                lambda key, value: f'<{value:#05x}>' if key in ('pon', 'volume_up', 'volume_down', 'flash', 'alarm', 'peripheral') else dts_value(key, value))
     out.append(f'{counts["same"]} values as in the tree, {counts["differ"]} differ, {counts["unsaid"]} the tree does not say' +
                (' (clock offsets, the I/O window, firmware names and what was measured on the phone are never in one)'
                 if counts['unsaid'] else ''))

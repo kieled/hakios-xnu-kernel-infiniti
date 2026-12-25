@@ -419,6 +419,8 @@ PRUNE_JOBS=(
 	com.apple.ScreenTimeAgent
 	com.apple.ScreenTimeSettingsAgent
 	com.apple.PerfPowerServices
+	com.apple.powerlogHelperd
+	com.apple.batteryintelligenced
 	# Crash / respawn loops
 	com.apple.safetyalertsd
 	com.apple.spaceattributiond
