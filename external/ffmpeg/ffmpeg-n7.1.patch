@@ -1,0 +1,39 @@
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index a66b75c..b53748c 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -1290,6 +1290,21 @@ static int h264_select_output_frame(H264Context *h)
+     cur->mmco_reset = h->mmco_reset;
+     h->mmco_reset = 0;
+ 
++    if (h->avctx->flags & AV_CODEC_FLAG_LOW_DELAY) {   /* HAKIOS decode order: this picture, now */
++        h->avctx->has_b_frames = 0;
++        h->next_output_pic = cur;
++        h->frame_recovered |= cur->recovered;
++        cur->recovered |= h->frame_recovered & FRAME_RECOVERED_SEI;
++        if (!cur->recovered) {
++            if (!(h->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
++                !(h->avctx->flags2 & AV_CODEC_FLAG2_SHOW_ALL))
++                h->next_output_pic = NULL;
++            else
++                cur->f->flags |= AV_FRAME_FLAG_CORRUPT;
++        }
++        return 0;
++    }
++
+     if (sps->bitstream_restriction_flag ||
+         h->avctx->strict_std_compliance >= FF_COMPLIANCE_STRICT) {
+         h->avctx->has_b_frames = FFMAX(h->avctx->has_b_frames, sps->num_reorder_frames);
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 0dc24f8..c1c208c 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3270,6 +3270,8 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+     s->cur_frame->f->pict_type = 3 - s->sh.slice_type;
+ 
+     ret = ff_hevc_output_frames(s, s->layers_active_decode, s->layers_active_output,
++                                /* HAKIOS decode order: no picture waits to be reordered */
++                                (s->avctx->flags & AV_CODEC_FLAG_LOW_DELAY) ? 0 :
+                                 sps->temporal_layer[sps->max_sub_layers - 1].num_reorder_pics,
+                                 sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering, 0);
+     if (ret < 0)

@@ -2005,7 +2005,7 @@ gen8_preempt_setup_rollback_and_race(void)
 	gen8_thread_start_hook_active = false;
 }
 
-/* 15. Gen8 GPU governor: thermal decoupling (step >= 12, floor idx 11 until >= 18), proportional EWMA ramp, and boost */
+/* 15. Gen8 GPU governor: cool+smooth thermal capping (step >= 7/20 or 4/11, floor idx 8 = 461 MHz), EWMA ramp, and boost */
 static void
 gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 {
@@ -2016,19 +2016,19 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 
 	phone_gen8();
 
-	/* Mild CPU-driven thermal steps 0..11 must NOT throttle GPU below max_idx (1000 MHz) */
+	/* Mild thermal steps 0..6 (< ~35% of 20) leave GPU unthrottled at max_idx (1000 MHz) */
 	for (uint32_t s = 0; s < GPU_GOV_THERMAL_START; s++) {
 		uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, th_of, 0u);
 
 		CHECK(cap == max_idx, "th_s=%u/%u leaves GPU unthrottled (cap=%u expected %u)", s, th_of, cap, max_idx);
 	}
-	/* Step 12 begins scaling down from max_idx, staying >= GPU_GOV_THERMAL_FLOOR_IDX (11 = 646 MHz) through step 17 */
+	/* Step 7 begins scaling down smoothly from max_idx, staying >= GPU_GOV_THERMAL_FLOOR_IDX (8 = 461 MHz) through step 17 */
 	{
-		uint32_t cap12 = gpu_gov_compute_cap(min_idx, max_idx, 12u, th_of, 0u);
+		uint32_t cap7 = gpu_gov_compute_cap(min_idx, max_idx, GPU_GOV_THERMAL_START, th_of, 0u);
 
-		CHECK(cap12 < max_idx && cap12 >= GPU_GOV_THERMAL_FLOOR_IDX,
-		    "th_s=12/%u begins throttling cleanly (cap=%u)", th_of, cap12);
-		for (uint32_t s = 12u; s < GPU_GOV_THERMAL_CRIT; s++) {
+		CHECK(cap7 < max_idx && cap7 >= GPU_GOV_THERMAL_FLOOR_IDX,
+		    "th_s=%u/%u begins throttling cleanly (cap=%u)", GPU_GOV_THERMAL_START, th_of, cap7);
+		for (uint32_t s = GPU_GOV_THERMAL_START; s < GPU_GOV_THERMAL_CRIT; s++) {
 			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, th_of, 0u);
 
 			CHECK(cap >= GPU_GOV_THERMAL_FLOOR_IDX && cap <= max_idx,
@@ -2046,21 +2046,21 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 	}
 	/* Thermal guard / LPM still caps cleanly, and floor never exceeds max_idx when max_idx < floor */
 	CHECK(gpu_gov_compute_cap(min_idx, max_idx, 0u, th_of, 9u) == min_idx, "th_g=9 caps to min_idx");
-	CHECK(gpu_gov_compute_cap(min_idx, 8u, 15u, th_of, 0u) <= 8u, "floor never exceeds max_idx=8");
+	CHECK(gpu_gov_compute_cap(min_idx, 6u, 15u, th_of, 0u) <= 6u, "floor never exceeds max_idx=6");
 
-	/* Proportional thresholds when th_of < 20 (narrowed by scmi_max/scmi_prime_max, e.g. th_of = 11 -> start=7, crit=10) */
+	/* Proportional thresholds when th_of < 20 (narrowed by scmi_max/scmi_prime_max, e.g. th_of = 11 -> ~35% start=4, crit=10) */
 	{
 		const uint32_t narrow_of = 11u;
 
-		for (uint32_t s = 0; s < 7u; s++) {
+		for (uint32_t s = 0; s < 4u; s++) {
 			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, narrow_of, 0u);
 
 			CHECK(cap == max_idx, "th_s=%u/%u leaves GPU unthrottled (cap=%u expected %u)", s, narrow_of, cap, max_idx);
 		}
-		uint32_t cap7 = gpu_gov_compute_cap(min_idx, max_idx, 7u, narrow_of, 0u);
-		CHECK(cap7 < max_idx && cap7 >= GPU_GOV_THERMAL_FLOOR_IDX,
-		    "th_s=7/%u begins scaling cleanly at proportional start=7 (cap=%u)", narrow_of, cap7);
-		for (uint32_t s = 7u; s < 10u; s++) {
+		uint32_t cap4 = gpu_gov_compute_cap(min_idx, max_idx, 4u, narrow_of, 0u);
+		CHECK(cap4 < max_idx && cap4 >= GPU_GOV_THERMAL_FLOOR_IDX,
+		    "th_s=4/%u begins scaling cleanly at proportional ~35%% start=4 (cap=%u)", narrow_of, cap4);
+		for (uint32_t s = 4u; s < 10u; s++) {
 			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, narrow_of, 0u);
 
 			CHECK(cap >= GPU_GOV_THERMAL_FLOOR_IDX && cap <= max_idx,
@@ -2073,19 +2073,23 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 		CHECK(cap11 == min_idx, "th_s=11/%u reaches min_idx=%u (got %u)", narrow_of, min_idx, cap11);
 	}
 
-	/* Target proportional EWMA ramp, boost (idx 8 = 461 MHz / 150 ms), wake (idx 6 = 382 MHz), and idle rules */
-	CHECK(GPU_GOV_BOOST_IDX == 8u && GPU_GOV_BOOST_MS == 150u,
-	    "GPU_GOV_BOOST_IDX is 8 (461 MHz) / 150 ms (got %u / %u)", GPU_GOV_BOOST_IDX, GPU_GOV_BOOST_MS);
-	CHECK(GPU_GOV_WAKE_IDX == 6u && GPU_GOV_DOWN_HYST == 3u,
-	    "GPU_GOV_WAKE_IDX is 6 (382 MHz), DOWN_HYST is 3 (got %u / %u)", GPU_GOV_WAKE_IDX, GPU_GOV_DOWN_HYST);
+	/* Cool+smooth constants: 16 ms poll, boost idx 11 (646 MHz / 200 ms), wake idx 9 (500 MHz), down hyst 8 (~128 ms), floor 8 (461 MHz) */
+	CHECK(GPU_GOV_MS == 16u, "GPU_GOV_MS is 16 ms (got %u)", GPU_GOV_MS);
+	CHECK(GPU_GOV_BOOST_IDX == 11u && GPU_GOV_BOOST_MS == 200u,
+	    "GPU_GOV_BOOST_IDX is 11 (646 MHz) / 200 ms (got %u / %u)", GPU_GOV_BOOST_IDX, GPU_GOV_BOOST_MS);
+	CHECK(GPU_GOV_WAKE_IDX == 9u && GPU_GOV_DOWN_HYST == 8u && GPU_GOV_THERMAL_FLOOR_IDX == 8u,
+	    "GPU_GOV_WAKE_IDX=9 (500 MHz), DOWN_HYST=8 (~128 ms), FLOOR=8 (461 MHz) (got %u / %u / %u)",
+	    GPU_GOV_WAKE_IDX, GPU_GOV_DOWN_HYST, GPU_GOV_THERMAL_FLOOR_IDX);
 	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 0u, 0u, 0u, false, true, false, false, &down_ticks, &high_ticks) == min_idx,
 	    "idle without boost drops to min_idx");
 	CHECK(gpu_gov_compute_target(min_idx, max_idx, min_idx, 0u, 0u, 0u, false, true, true, false, &down_ticks, &high_ticks) == GPU_GOV_BOOST_IDX,
-	    "active boost raises target from idle to GPU_GOV_BOOST_IDX (461 MHz)");
-	CHECK(gpu_gov_compute_target(min_idx, 6u, min_idx, 0u, 0u, 0u, false, true, true, false, &down_ticks, &high_ticks) == 6u,
+	    "active boost raises target from idle to GPU_GOV_BOOST_IDX (646 MHz)");
+	CHECK(gpu_gov_compute_target(min_idx, 8u, min_idx, 0u, 0u, 0u, false, true, true, false, &down_ticks, &high_ticks) == 8u,
 	    "active boost respects thermal cap when cap < GPU_GOV_BOOST_IDX");
 	CHECK(gpu_gov_compute_target(min_idx, max_idx, min_idx, 0u, 0u, 1u, true, false, false, true, &down_ticks, &high_ticks) == GPU_GOV_WAKE_IDX,
-	    "wake from idle_sleep starts at GPU_GOV_WAKE_IDX (idx 6 = 382 MHz), not 902 MHz");
+	    "wake from idle_sleep starts at GPU_GOV_WAKE_IDX (idx 9 = 500 MHz)");
+	CHECK(gpu_gov_compute_target(min_idx, 8u, min_idx, 0u, 0u, 1u, true, false, false, true, &down_ticks, &high_ticks) == 8u,
+	    "wake from idle_sleep respects thermal cap when cap < GPU_GOV_WAKE_IDX");
 
 	/* Proportional ramp: raw>=85 (+4 tick 1, cap tick 2), eff>=70 (+2), eff>=50 (+1), 25<=ewma<50 (hold) */
 	high_ticks = 0; down_ticks = 0;
@@ -2102,21 +2106,21 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 
 	/* Step-down hysteresis: ewma<25 increments down_ticks EVEN WHEN active_now==true (no fake 60% slam!) */
 	down_ticks = 0; high_ticks = 0;
-	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 15u, 15u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 9u && down_ticks == 1u,
-	    "tick 1 low busy with active_now=true holds and increments down_ticks");
-	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 15u, 15u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 9u && down_ticks == 2u,
-	    "tick 2 low busy with active_now=true holds");
+	for (uint32_t t = 1u; t < GPU_GOV_DOWN_HYST; t++) {
+		CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 15u, 15u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 9u &&
+		    down_ticks == t, "tick %u/%u low busy with active_now=true holds and increments down_ticks", t, GPU_GOV_DOWN_HYST);
+	}
 	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 15u, 15u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 8u && down_ticks == 0u,
-	    "tick 3 (GPU_GOV_DOWN_HYST) with 10<=ewma<25 steps down -1 (9 -> 8)");
+	    "tick %u (GPU_GOV_DOWN_HYST) with 10<=ewma<25 steps down -1 (9 -> 8)", GPU_GOV_DOWN_HYST);
 
-	/* ewma < 10 steps down -2 after 3 ticks */
+	/* ewma < 10 steps down -2 after GPU_GOV_DOWN_HYST ticks */
 	down_ticks = 0;
-	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 5u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 9u && down_ticks == 1u,
-	    "very-low busy tick 1 holds");
-	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 5u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 9u && down_ticks == 2u,
-	    "very-low busy tick 2 holds");
+	for (uint32_t t = 1u; t < GPU_GOV_DOWN_HYST; t++) {
+		CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 5u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 9u &&
+		    down_ticks == t, "very-low busy tick %u/%u holds", t, GPU_GOV_DOWN_HYST);
+	}
 	CHECK(gpu_gov_compute_target(min_idx, max_idx, 9u, 5u, 5u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 7u && down_ticks == 0u,
-	    "very-low busy tick 3 (ewma<10) steps down -2 (9 -> 7)");
+	    "very-low busy tick %u (ewma<10) steps down -2 (9 -> 7)", GPU_GOV_DOWN_HYST);
 }
 
 /* 16. Gen8 GPU governor thread: zero-wakeup indefinite idle sleep, hakios_gpu_boost wakeup, and clean quiesce */
@@ -2144,7 +2148,7 @@ gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
 	os_atomic_store(&gpu_last_submit_at, 0ull, release);
 	os_atomic_store(&gpu_boost_at, 0ull, release);
 	os_atomic_store(&gpu_submit_seq, 0u, release);
-	test_thermal_step_val = 11u;            /* mild CPU-driven thermal step 11/20 */
+	test_thermal_step_val = 6u;             /* mild thermal step 6/20 (< GPU_GOV_THERMAL_START=7) */
 	test_thermal_step_of = 20u;
 
 	gpu_gov_start();
@@ -2158,16 +2162,16 @@ gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
 	    "idle governor entered indefinite sleep at min_idx=1 (sleeping=%u idx=%u)",
 	    os_atomic_load(&gpu_gov_sleeping, acquire), gen8_active_perf_idx);
 
-	/* Trigger touch/animation boost -> must wake immediately and vote idx 8 (461 MHz) despite thermal 11/20 */
+	/* Trigger touch/animation boost -> must wake immediately and vote idx 11 (646 MHz) despite thermal 6/20 */
 	hakios_gpu_boost();
 	for (unsigned i = 0; i < 60 && gen8_active_perf_idx != GPU_GOV_BOOST_IDX; i++) {
 		usleep(5000);
 	}
-	CHECK(gen8_active_perf_idx == GPU_GOV_BOOST_IDX && core_khz == 461000u,
-	    "hakios_gpu_boost woke sleeping governor to 461 MHz (idx=%u khz=%u)", gen8_active_perf_idx, core_khz);
+	CHECK(gen8_active_perf_idx == GPU_GOV_BOOST_IDX && core_khz == 646000u,
+	    "hakios_gpu_boost woke sleeping governor to 646 MHz (idx=%u khz=%u)", gen8_active_perf_idx, core_khz);
 
-	/* Wait for boost (150 ms) to expire -> returns to min_idx (160 MHz) and re-enters indefinite sleep */
-	for (unsigned i = 0; i < 120 && os_atomic_load(&gpu_gov_sleeping, acquire) == 0u; i++) {
+	/* Wait for boost (200 ms) to expire -> returns to min_idx (160 MHz) and re-enters indefinite sleep */
+	for (unsigned i = 0; i < 160 && os_atomic_load(&gpu_gov_sleeping, acquire) == 0u; i++) {
 		usleep(5000);
 	}
 	CHECK(os_atomic_load(&gpu_gov_sleeping, acquire) == 1u && gen8_active_perf_idx == 1u && core_khz == 160000u,

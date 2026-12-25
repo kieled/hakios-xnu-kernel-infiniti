@@ -348,6 +348,18 @@ static const uint16_t k_peach_5g_freqs[] = {
 	5745u, 5765u, 5785u, 5805u, 5825u,
 };
 
+static bool
+peach_is_valid_5g_freq(uint16_t freq)
+{
+	uint32_t i;
+
+	for (i = 0u; i < (uint32_t)(sizeof(k_peach_5g_freqs) / sizeof(k_peach_5g_freqs[0])); i++) {
+		if (k_peach_5g_freqs[i] == freq)
+			return true;
+	}
+	return false;
+}
+
 static bool peach_link_transmit(mbuf_t packet, size_t length);
 
 static struct hakios_net_link peach_net_link = {
@@ -944,15 +956,24 @@ peach_parse_beacon_into(struct peach_sta_ctx *st, const struct peach_mgmt_rx_ev 
 		pos += 2u + elen;
 	}
 
-	if (ds_freq != 0u && ev->freq < 5000u) {
-		e->bss.frequency = ds_freq;
-		e->heard_on_chan = (ev->freq == ds_freq);
+	if (ev->freq < 5000u) {
+		if (ds_freq != 0u) {
+			e->bss.frequency = ds_freq;
+			e->heard_on_chan = (ev->freq == ds_freq);
+		}
+	} else if (e->ht_op_seen && e->ht_op[0] >= 36u && e->ht_op[0] <= 177u) {
+		uint16_t primary_freq = (uint16_t)(5000u + (uint32_t)e->ht_op[0] * 5u);
+
+		if (peach_is_valid_5g_freq(primary_freq)) {
+			e->bss.frequency = primary_freq;
+			e->heard_on_chan = (primary_freq == ev->freq);
+		}
 	}
 
 	lck_mtx_lock(&peach_sta_lock);
 	for (idx = 0u; idx < st->scan_count; idx++) {
 		if (memcmp(st->scan_cache[idx].bss.bssid, e->bss.bssid, 6u) == 0) {
-			/* Do not let a 2.4 GHz off-channel bleed overwrite an on-channel or stronger entry */
+			/* Do not let an off-channel bleed overwrite an on-channel or stronger entry */
 			if (!e->heard_on_chan &&
 			    (st->scan_cache[idx].heard_on_chan ||
 			     st->scan_cache[idx].bss.rssi >= e->bss.rssi)) {
@@ -2187,19 +2208,29 @@ peach_sta_teardown_assoc(struct peach_sta_ctx *st, bool send_deauth)
 /* ---- Candidate Selection & Full Join Flow (Spec Section 5.2) -------------------------------------- */
 
 static bool
-peach_sta_find_bss(struct peach_sta_ctx *st, const struct hakios_sta_join *what,
-    struct peach_scan_entry *out)
+peach_sta_find_bss_ex(struct peach_sta_ctx *st, const struct hakios_sta_join *what,
+    const uint8_t skip_bssids[][6], uint32_t skip_count, struct peach_scan_entry *out)
 {
 	bool want_bssid = !peach_mac_is_zero(what->bssid);
 	int best_idx = -1;
 	int best_rank = -100000;
-	uint32_t i;
+	uint32_t i, j;
 
 	lck_mtx_lock(&peach_sta_lock);
 	for (i = 0u; i < st->scan_count; i++) {
 		const struct peach_scan_entry *e = &st->scan_cache[i];
 		const struct peach_wmi_channel *ch;
+		bool skipped = false;
 		int rank;
+
+		for (j = 0u; j < skip_count; j++) {
+			if (memcmp(e->bss.bssid, skip_bssids[j], 6u) == 0) {
+				skipped = true;
+				break;
+			}
+		}
+		if (skipped)
+			continue;
 
 		if (want_bssid) {
 			if (memcmp(e->bss.bssid, what->bssid, 6u) != 0)
@@ -2213,10 +2244,12 @@ peach_sta_find_bss(struct peach_sta_ctx *st, const struct hakios_sta_join *what,
 		if (!ch)
 			continue;
 
-		/* Prefer 5 GHz non-DFS, then 5 GHz DFS, then 2.4 GHz; tie-break by RSSI */
+		/* Balanced dual-band preference: modest 5 GHz bonus only when strong; penalize off-channel bleeds */
 		rank = (int)e->bss.rssi;
-		if (e->bss.frequency >= 5000u && e->bss.rssi >= -82)
-			rank += ch->dfs ? 100 : 200;
+		if (!e->heard_on_chan)
+			rank -= 25;
+		if (e->bss.frequency >= 5000u && e->bss.rssi >= -72)
+			rank += ch->dfs ? 5 : 15;
 		if (best_idx < 0 || rank > best_rank) {
 			best_idx = (int)i;
 			best_rank = rank;
@@ -2226,6 +2259,13 @@ peach_sta_find_bss(struct peach_sta_ctx *st, const struct hakios_sta_join *what,
 		*out = st->scan_cache[best_idx];
 	lck_mtx_unlock(&peach_sta_lock);
 	return best_idx >= 0;
+}
+
+static bool
+peach_sta_find_bss(struct peach_sta_ctx *st, const struct hakios_sta_join *what,
+    struct peach_scan_entry *out)
+{
+	return peach_sta_find_bss_ex(st, what, NULL, 0u, out);
 }
 
 static void
@@ -2243,6 +2283,11 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 {
 	uint8_t pmk[PEACH_WPA_PMK_LEN];
 	uint8_t snonce[32];
+	uint8_t tried_bssids[3][6];
+	uint32_t tried_count = 0u;
+	bool wildcard_bssid = peach_mac_is_zero(what->bssid);
+	bool fallback_rescanned = false;
+	bool pmk_ready = false;
 	char ssid_str[33];
 	const struct peach_wmi_channel *reg_ch;
 	const char *fail_stage = "init";
@@ -2263,10 +2308,11 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 
 	bzero(pmk, sizeof(pmk));
 	bzero(snonce, sizeof(snonce));
+	bzero(tried_bssids, sizeof(tried_bssids));
 	peach_fmt_ssid(ssid_str, what->ssid, what->ssid_length);
 
 	/* Step 1: Resolve target BSS from scan cache or run targeted scan */
-	if (!peach_sta_find_bss(st, what, &st->active_bss)) {
+	if (!peach_sta_find_bss_ex(st, what, tried_bssids, tried_count, &st->active_bss)) {
 		struct hakios_sta_scan scan;
 
 		bzero(&scan, sizeof(scan));
@@ -2275,11 +2321,11 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 		scan.passive = false;
 		(void)peach_sta_do_scan(st, &scan);
 
-		if (!peach_sta_find_bss(st, what, &st->active_bss)) {
+		if (!peach_sta_find_bss_ex(st, what, tried_bssids, tried_count, &st->active_bss)) {
 			scan.passive = true;
 			(void)peach_sta_do_scan(st, &scan);
 		}
-		if (!peach_sta_find_bss(st, what, &st->active_bss)) {
+		if (!peach_sta_find_bss_ex(st, what, tried_bssids, tried_count, &st->active_bss)) {
 			hakios_pcie_say("peach: join FAIL stage=find_bss ssid='%s' err=%d scan_cnt=%u\n",
 			    ssid_str, ENOENT, st->scan_count);
 			peach_sta_update_state_snap(st, HAKIOS_STA_IDLE, ENOENT);
@@ -2287,6 +2333,7 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 		}
 	}
 
+try_candidate:
 	/* Ensure SSID is populated even if BSSID matched a hidden beacon */
 	if (st->active_bss.bss.ssid_length == 0u) {
 		memcpy(st->active_bss.bss.ssid, what->ssid, what->ssid_length);
@@ -2312,23 +2359,28 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 		     st->active_bss.rsn_group != PEACH_RSN_CIPHER_TKIP)) {
 			hakios_pcie_say("peach: join FAIL stage=rsn_check err=%d has_rsn=%u\n",
 			    EAUTH, st->active_bss.has_rsn ? 1u : 0u);
+			peach_wpa_wipe(pmk, sizeof(pmk));
 			peach_sta_update_state_snap(st, HAKIOS_STA_IDLE, EAUTH);
 			return EAUTH;
 		}
 		group_cipher = st->active_bss.rsn_group;
-		if (what->passphrase_length > 0u) {
-			if (what->passphrase_length > sizeof(what->passphrase)) {
-				peach_sta_update_state_snap(st, HAKIOS_STA_IDLE, EINVAL);
-				return EINVAL;
+		if (!pmk_ready) {
+			if (what->passphrase_length > 0u) {
+				if (what->passphrase_length > sizeof(what->passphrase)) {
+					peach_sta_update_state_snap(st, HAKIOS_STA_IDLE, EINVAL);
+					return EINVAL;
+				}
+				peach_wpa_pmk(what->passphrase, what->passphrase_length,
+				    st->active_bss.bss.ssid, st->active_bss.bss.ssid_length, pmk);
+			} else {
+				memcpy(pmk, what->pmk, PEACH_WPA_PMK_LEN);
 			}
-			peach_wpa_pmk(what->passphrase, what->passphrase_length,
-			    st->active_bss.bss.ssid, st->active_bss.bss.ssid_length, pmk);
-		} else {
-			memcpy(pmk, what->pmk, PEACH_WPA_PMK_LEN);
+			pmk_ready = true;
 		}
 	} else {
 		if (st->active_bss.has_rsn) {
 			hakios_pcie_say("peach: join FAIL stage=open_rsn_mismatch err=%d\n", EAUTH);
+			peach_wpa_wipe(pmk, sizeof(pmk));
 			peach_sta_update_state_snap(st, HAKIOS_STA_IDLE, EAUTH);
 			return EAUTH;
 		}
@@ -2494,6 +2546,39 @@ peach_sta_do_join(struct peach_sta_ctx *st, const struct hakios_sta_join *what)
 		hakios_pcie_say("peach: join auth timeout mgmt_tx_comp=%u tx_st=%u\n",
 		    st->ev_mgmt_tx_comp ? 1u : 0u, auth_tx_st ? auth_tx_st : st->ev_mgmt_tx_status);
 		err = ETIMEDOUT;
+		if (wildcard_bssid && tried_count < 3u && !peach_sta_stopping(st)) {
+			memcpy(tried_bssids[tried_count++], st->bssid, 6u);
+			if (tried_count < 3u) {
+				bool have_next;
+
+				peach_sta_teardown_assoc(st, false);
+				have_next = peach_sta_find_bss_ex(st, what,
+				    tried_bssids, tried_count, &st->active_bss);
+				if (!have_next && !fallback_rescanned) {
+					struct hakios_sta_scan scan;
+
+					fallback_rescanned = true;
+					bzero(&scan, sizeof(scan));
+					memcpy(scan.ssid, what->ssid, what->ssid_length);
+					scan.ssid_length = what->ssid_length;
+					scan.passive = false;
+					(void)peach_sta_do_scan(st, &scan);
+					have_next = peach_sta_find_bss_ex(st, what,
+					    tried_bssids, tried_count, &st->active_bss);
+				}
+				if (have_next) {
+					hakios_pcie_say("peach: join auth timeout on %02x:%02x:%02x:%02x:%02x:%02x; trying next candidate (%u/3)\n",
+					    tried_bssids[tried_count - 1u][0], tried_bssids[tried_count - 1u][1],
+					    tried_bssids[tried_count - 1u][2], tried_bssids[tried_count - 1u][3],
+					    tried_bssids[tried_count - 1u][4], tried_bssids[tried_count - 1u][5],
+					    tried_count + 1u);
+					auth_tx_st = 0u;
+					assoc_tx_st = 0u;
+					err = 0;
+					goto try_candidate;
+				}
+			}
+		}
 		goto fail;
 	}
 	if (st->ev_auth_alg != 0u || st->ev_auth_seq != 2u || st->ev_auth_status != 0u) {

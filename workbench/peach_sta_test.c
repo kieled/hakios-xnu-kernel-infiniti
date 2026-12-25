@@ -454,6 +454,7 @@ struct sim_ap_cfg {
 	bool        wpa2;
 	const char *passphrase;
 	bool        ht_vht_wmm;
+	bool        drop_auth;
 };
 
 struct sim_chip {
@@ -537,7 +538,7 @@ struct sim_chip {
 	uint32_t            ord_count;
 
 	/* Configured simulated APs */
-	struct sim_ap_cfg   aps[3];
+	struct sim_ap_cfg   aps[5];
 	uint32_t            ap_count;
 	int                 joined_ap_idx;
 
@@ -1573,12 +1574,14 @@ sim_handle_wmi(struct sim_chip *s, const uint8_t *pay, uint32_t len)
 		uint32_t frame_len = wmi_get(c, 5u);
 		const uint8_t *f = sim_va(s, frame_iova);
 		uint8_t sub = f[0] & PEACH_DOT11_FC_SUBTYPE_MASK;
+		bool drop_auth = (sub == PEACH_DOT11_SUBTYPE_AUTH &&
+		    s->joined_ap_idx >= 0 && s->aps[s->joined_ap_idx].drop_auth);
 
 		/* Always send MGMT TX completion */
 		wmi_begin(&wr, evbuf, sizeof(evbuf), PEACH_WMI_EVT_MGMT_TX_COMPLETION);
 		ev = wmi_struct(&wr, PEACH_WMI_TAG_MGMT_TX_COMPL_EVENT, 4u);
 		wmi_put(ev, 0u, desc_id);
-		wmi_put(ev, 1u, 0u); /* status = 0 */
+		wmi_put(ev, 1u, drop_auth ? 3u : 0u); /* status = 3 on simulated off-chan/DFS auth drop */
 		sim_send_wmi(s, evbuf, wmi_end(&wr), 1u);
 
 		if (sub == PEACH_DOT11_SUBTYPE_AUTH && frame_len >= 30u) {
@@ -1587,11 +1590,13 @@ sim_handle_wmi(struct sim_chip *s, const uint8_t *pay, uint32_t len)
 			s->last_auth_freq = tx_freq;
 			sim_ord_push(s, ORD_MGMT_AUTH);
 			assert(memcmp(f + 10u, s->vdev_mac, 6u) == 0);
-			peach_dot11_hdr(resp, PEACH_DOT11_SUBTYPE_AUTH, s->vdev_mac, s->peer_mac, s->peer_mac, 1u);
-			peach_wr16(resp + 24u, 0u); /* Open */
-			peach_wr16(resp + 26u, 2u); /* Seq 2 */
-			peach_wr16(resp + 28u, 0u); /* Status 0 */
-			sim_send_mgmt_rx(s, s->aps[s->joined_ap_idx].freq, -50, resp, sizeof(resp));
+			if (!drop_auth) {
+				peach_dot11_hdr(resp, PEACH_DOT11_SUBTYPE_AUTH, s->vdev_mac, s->peer_mac, s->peer_mac, 1u);
+				peach_wr16(resp + 24u, 0u); /* Open */
+				peach_wr16(resp + 26u, 2u); /* Seq 2 */
+				peach_wr16(resp + 28u, 0u); /* Status 0 */
+				sim_send_mgmt_rx(s, s->aps[s->joined_ap_idx].freq, -50, resp, sizeof(resp));
+			}
 		} else if (sub == PEACH_DOT11_SUBTYPE_ASSOC_REQ && frame_len >= 28u) {
 			uint8_t resp[64];
 			uint32_t at = PEACH_DOT11_HDR_BYTES;
@@ -3459,6 +3464,226 @@ scenario_assoc_scan_tx_drain_and_grace(void)
 	sim_teardown();
 }
 
+/* ---- Scenario 13: 5g_bleed_rank_and_auth_fallback ------------------------------------------------- */
+
+static void
+scenario_5g_bleed_rank_and_auth_fallback(void)
+{
+	struct hakios_pcie_ep ep;
+	struct hakios_sta_scan scan;
+	struct hakios_sta_join join;
+
+	memset(&ep, 0, sizeof(ep));
+	sim_setup();
+	peach_wifi_attach_early_en0();
+	CHECK(peach_wifi_start(&ep, false), "peach_wifi_start(full) failed");
+
+	/* 13a. 5 GHz off-channel beacon bleed on DFS 5280 MHz with HT_OP primary ch 44 (5220 MHz) */
+	{
+		static const uint8_t k_5g_bssid[6] = { 0x5cu, 0x94u, 0x62u, 0x1eu, 0x1eu, 0x41u };
+		static const uint8_t k_bad_ht_bssid[6] = { 0x5cu, 0x94u, 0x62u, 0x1eu, 0x1eu, 0x99u };
+		uint8_t bcn[160];
+		uint32_t at = PEACH_DOT11_HDR_BYTES + PEACH_DOT11_BEACON_FIXED_BYTES;
+		struct peach_mgmt_rx_ev ev;
+		struct peach_scan_entry *found = NULL;
+
+		memset(bcn, 0, sizeof(bcn));
+		peach_dot11_hdr(bcn, PEACH_DOT11_SUBTYPE_BEACON,
+		    (const uint8_t *)"\xff\xff\xff\xff\xff\xff", k_5g_bssid, k_5g_bssid, 1u);
+		peach_wr16(bcn + 32u, 100u);
+		peach_wr16(bcn + 34u, PEACH_DOT11_CAP_ESS);
+		bcn[at++] = PEACH_DOT11_IE_SSID;
+		bcn[at++] = 11u;
+		memcpy(bcn + at, "Bleed5GCh44", 11u);
+		at += 11u;
+		bcn[at++] = PEACH_DOT11_IE_HT_OP;
+		bcn[at++] = 22u;
+		bcn[at + 0u] = 44u; /* true primary channel 44 -> 5220 MHz */
+		bcn[at + 1u] = 0x05u;
+		at += 22u;
+
+		/* Off-channel bleed heard on DFS 5280 MHz at -82 dBm */
+		ev.freq = 5280u;
+		ev.rssi_dbm = -82;
+		ev.status = 0u;
+		ev.frame = bcn;
+		ev.frame_len = at;
+		peach_parse_beacon_into(g_st, &ev);
+
+		for (uint32_t i = 0u; i < g_st->scan_count; i++) {
+			if (memcmp(g_st->scan_cache[i].bss.bssid, k_5g_bssid, 6u) == 0)
+				found = &g_st->scan_cache[i];
+		}
+		CHECK(found != NULL && found->bss.frequency == 5220u &&
+		    !found->heard_on_chan && found->bss.rssi == -82,
+		    "5G HT_OP off-channel bleed not corrected (freq=%u rssi=%d on_chan=%d)",
+		    found ? found->bss.frequency : 0u,
+		    found ? found->bss.rssi : 0,
+		    found ? (int)found->heard_on_chan : -1);
+
+		/* Real on-channel beacon on 5220 MHz at -38 dBm MUST replace off-channel bleed */
+		ev.freq = 5220u;
+		ev.rssi_dbm = -38;
+		peach_parse_beacon_into(g_st, &ev);
+		CHECK(found != NULL && found->bss.frequency == 5220u &&
+		    found->heard_on_chan && found->bss.rssi == -38,
+		    "on-channel 5220 MHz beacon did not replace off-channel bleed (freq=%u rssi=%d on_chan=%d)",
+		    found ? found->bss.frequency : 0u,
+		    found ? found->bss.rssi : 0,
+		    found ? (int)found->heard_on_chan : -1);
+
+		/* Subsequent off-channel bleed on DFS 5280 MHz (-82 dBm) MUST NOT overwrite 5220 / -38 dBm */
+		ev.freq = 5280u;
+		ev.rssi_dbm = -82;
+		peach_parse_beacon_into(g_st, &ev);
+		CHECK(found != NULL && found->bss.frequency == 5220u &&
+		    found->heard_on_chan && found->bss.rssi == -38,
+		    "5G off-channel bleed overwrote on-channel entry (freq=%u rssi=%d on_chan=%d)",
+		    found ? found->bss.frequency : 0u,
+		    found ? found->bss.rssi : 0,
+		    found ? (int)found->heard_on_chan : -1);
+
+		/* Even an off-channel bleed reporting stronger RSSI (-30 dBm) MUST NOT overwrite on-channel */
+		ev.freq = 5280u;
+		ev.rssi_dbm = -30;
+		peach_parse_beacon_into(g_st, &ev);
+		CHECK(found != NULL && found->bss.frequency == 5220u &&
+		    found->heard_on_chan && found->bss.rssi == -38,
+		    "strong 5G off-channel bleed overwrote on-channel entry (freq=%u rssi=%d on_chan=%d)",
+		    found ? found->bss.frequency : 0u,
+		    found ? found->bss.rssi : 0,
+		    found ? (int)found->heard_on_chan : -1);
+
+		/* Invalid HT_OP primary channel (e.g. ch 99 -> 5495 MHz, not in k_peach_5g_freqs) must be ignored */
+		memcpy(bcn + 10u, k_bad_ht_bssid, 6u);
+		memcpy(bcn + 16u, k_bad_ht_bssid, 6u);
+		bcn[at - 22u] = 99u;
+		ev.freq = 5220u;
+		ev.rssi_dbm = -50;
+		peach_parse_beacon_into(g_st, &ev);
+		found = NULL;
+		for (uint32_t i = 0u; i < g_st->scan_count; i++) {
+			if (memcmp(g_st->scan_cache[i].bss.bssid, k_bad_ht_bssid, 6u) == 0)
+				found = &g_st->scan_cache[i];
+		}
+		CHECK(found != NULL && found->bss.frequency == 5220u && found->heard_on_chan,
+		    "invalid 5G HT_OP channel corrupted frequency (freq=%u on_chan=%d)",
+		    found ? found->bss.frequency : 0u, found ? (int)found->heard_on_chan : -1);
+	}
+
+	/* 13b. Balanced BSS ranking: weak off-channel DFS (-82) loses to strong 2.4G (-44); strong on-channel 5G (-45) wins */
+	{
+		static const uint8_t k_dfs_bssid[6] = { 0x60u, 0x00u, 0x00u, 0x00u, 0x05u, 0x28u };
+		static const uint8_t k_2g_bssid[6]  = { 0x60u, 0x00u, 0x00u, 0x00u, 0x02u, 0x43u };
+		static const uint8_t k_5g_bssid[6]  = { 0x60u, 0x00u, 0x00u, 0x00u, 0x05u, 0x22u };
+		struct peach_scan_entry out;
+
+		lck_mtx_lock(&peach_sta_lock);
+		g_st->scan_count = 0u;
+		memset(&g_st->scan_cache[0], 0, sizeof(g_st->scan_cache[0]));
+		memcpy(g_st->scan_cache[0].bss.bssid, k_dfs_bssid, 6u);
+		memcpy(g_st->scan_cache[0].bss.ssid, "RankNet", 7u);
+		g_st->scan_cache[0].bss.ssid_length = 7u;
+		g_st->scan_cache[0].bss.frequency = 5280u; /* DFS */
+		g_st->scan_cache[0].bss.rssi = -82;
+		g_st->scan_cache[0].heard_on_chan = false;
+
+		memset(&g_st->scan_cache[1], 0, sizeof(g_st->scan_cache[1]));
+		memcpy(g_st->scan_cache[1].bss.bssid, k_2g_bssid, 6u);
+		memcpy(g_st->scan_cache[1].bss.ssid, "RankNet", 7u);
+		g_st->scan_cache[1].bss.ssid_length = 7u;
+		g_st->scan_cache[1].bss.frequency = 2437u;
+		g_st->scan_cache[1].bss.rssi = -44;
+		g_st->scan_cache[1].heard_on_chan = true;
+		g_st->scan_count = 2u;
+		lck_mtx_unlock(&peach_sta_lock);
+
+		memset(&join, 0, sizeof(join));
+		memcpy(join.ssid, "RankNet", 7u);
+		join.ssid_length = 7u;
+		CHECK(peach_sta_find_bss(g_st, &join, &out), "peach_sta_find_bss failed (2G vs weak off-chan DFS)");
+		CHECK(memcmp(out.bss.bssid, k_2g_bssid, 6u) == 0 && out.bss.frequency == 2437u,
+		    "weak off-channel DFS (-82) beat strong on-channel 2.4G (-44): picked freq=%u rssi=%d",
+		    out.bss.frequency, (int)out.bss.rssi);
+
+		/* Add strong on-channel 5 GHz non-DFS (-45 dBm): MUST beat -44 dBm 2.4 GHz */
+		lck_mtx_lock(&peach_sta_lock);
+		memset(&g_st->scan_cache[2], 0, sizeof(g_st->scan_cache[2]));
+		memcpy(g_st->scan_cache[2].bss.bssid, k_5g_bssid, 6u);
+		memcpy(g_st->scan_cache[2].bss.ssid, "RankNet", 7u);
+		g_st->scan_cache[2].bss.ssid_length = 7u;
+		g_st->scan_cache[2].bss.frequency = 5220u;
+		g_st->scan_cache[2].bss.rssi = -45;
+		g_st->scan_cache[2].heard_on_chan = true;
+		g_st->scan_count = 3u;
+		lck_mtx_unlock(&peach_sta_lock);
+
+		CHECK(peach_sta_find_bss(g_st, &join, &out), "peach_sta_find_bss failed (strong 5G vs 2G)");
+		CHECK(memcmp(out.bss.bssid, k_5g_bssid, 6u) == 0 && out.bss.frequency == 5220u,
+		    "strong on-channel 5G (-45) did not beat 2.4G (-44): picked freq=%u rssi=%d",
+		    out.bss.frequency, (int)out.bss.rssi);
+	}
+
+	/* 13c. Wildcard-BSSID auth timeout fallback to second candidate BSSID (WPA2-PSK) */
+	{
+		static const uint8_t k_fb_5g[6] = { 0x5cu, 0x94u, 0x62u, 0x1eu, 0x1eu, 0x41u };
+		static const uint8_t k_fb_2g[6] = { 0x5cu, 0x94u, 0x62u, 0x1eu, 0x1eu, 0x40u };
+
+		pthread_mutex_lock(&g_sim->lock);
+		g_sim->aps[3].ssid = "FallbackNet";
+		memcpy(g_sim->aps[3].bssid, k_fb_5g, 6u);
+		g_sim->aps[3].freq = 5220u;
+		g_sim->aps[3].rssi = -38;
+		g_sim->aps[3].wpa2 = true;
+		g_sim->aps[3].passphrase = "fallback-wpa2-secret";
+		g_sim->aps[3].ht_vht_wmm = true;
+		g_sim->aps[3].drop_auth = true; /* 1st candidate fails at stage=auth with tx_st=3 / ETIMEDOUT */
+
+		g_sim->aps[4].ssid = "FallbackNet";
+		memcpy(g_sim->aps[4].bssid, k_fb_2g, 6u);
+		g_sim->aps[4].freq = 2437u;
+		g_sim->aps[4].rssi = -44;
+		g_sim->aps[4].wpa2 = true;
+		g_sim->aps[4].passphrase = "fallback-wpa2-secret";
+		g_sim->aps[4].ht_vht_wmm = true;
+		g_sim->aps[4].drop_auth = false; /* 2nd candidate succeeds */
+		g_sim->ap_count = 5u;
+		pthread_mutex_unlock(&g_sim->lock);
+
+		memset(&scan, 0, sizeof(scan));
+		scan.passive = false;
+		CHECK(g_sta_ops->scan(&scan) == 0, "scan for FallbackNet failed");
+
+		memset(&join, 0, sizeof(join));
+		memcpy(join.ssid, "FallbackNet", 11u);
+		join.ssid_length = 11u;
+		join.security = HAKIOS_STA_WPA2_PSK;
+		memcpy(join.passphrase, "fallback-wpa2-secret", 20u);
+		join.passphrase_length = 20u;
+		/* Wildcard BSSID (all zeros) -> tries 5220 (times out auth), falls back to 2437 and succeeds! */
+		CHECK(g_sta_ops->join(&join) == 0, "wildcard-BSSID auth timeout fallback failed");
+		CHECK(g_st->joined &&
+		    memcmp(g_st->bssid, k_fb_2g, 6u) == 0 &&
+		    g_st->join_freq == 2437u,
+		    "fallback did not join second BSSID (joined=%d freq=%u)",
+		    (int)g_st->joined, g_st->join_freq);
+		CHECK(logged("peach: join auth timeout mgmt_tx_comp=1 tx_st=3") &&
+		    logged("trying next candidate (2/3)"),
+		    "missing auth timeout fallback log");
+
+		CHECK(g_sta_ops->leave() == 0, "leave after fallback join failed");
+
+		/* Pinned BSSID (explicitly requesting k_fb_5g) must NOT fall back to k_fb_2g */
+		memcpy(join.bssid, k_fb_5g, 6u);
+		CHECK(g_sta_ops->join(&join) == ETIMEDOUT,
+		    "pinned BSSID auth timeout should return ETIMEDOUT without falling back");
+		CHECK(!g_st->joined, "pinned BSSID unexpectedly joined another AP");
+	}
+
+	peach_wifi_stop();
+	sim_teardown();
+}
+
 /* ---- Scenario runner ------------------------------------------------------------------------------ */
 
 int
@@ -3480,6 +3705,7 @@ main(int argc, char **argv)
 		{ "join_path_regressions",              scenario_join_path_regressions },
 		{ "sn4_idle_and_activity_scaling",      scenario_sn4_idle_and_activity_scaling },
 		{ "assoc_scan_tx_drain_and_grace",      scenario_assoc_scan_tx_drain_and_grace },
+		{ "5g_bleed_rank_and_auth_fallback",    scenario_5g_bleed_rank_and_auth_fallback },
 	};
 	const size_t n = sizeof(scenarios) / sizeof(scenarios[0]);
 

@@ -323,6 +323,21 @@ def quiet_fairplayd(label, job):
         job['ThrottleInterval'] = FAIRPLAYD_THROTTLE
 
 
+def tune_keyboard_jobs(label, job):
+    """Keep keyboard-path daemons warm at boot with safe Jetsam headroom so opening the keyboard does not stall."""
+    if label == 'com.apple.TextInput.kbd':
+        job['RunAtLoad'] = True
+        jp = job.setdefault('JetsamProperties', {})
+        jp['JetsamMemoryLimit'] = max(int(jp.get('JetsamMemoryLimit', 0)), 32768)
+        jp['JetsamPriority'] = max(int(jp.get('JetsamPriority', 0)), 14)
+    elif label == 'com.apple.stickersd':
+        # Pre-warm stickersd at boot (with /private/var/mobile/Library/Stickers from var.skel) so CoreData/CDCS
+        # creates its empty SQLite store asynchronously at boot instead of stalling the first keyboard open.
+        job['RunAtLoad'] = True
+        jp = job.setdefault('JetsamProperties', {})
+        jp['JetsamMemoryLimit'] = max(int(jp.get('JetsamMemoryLimit', 0)), 32768)
+
+
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
 # Explicitly named labels intentionally bypass DENY (only --rest applies DENY). Callers that want a
@@ -365,6 +380,7 @@ for label in labels:
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
     quiet_fairplayd(label, job)
+    tune_keyboard_jobs(label, job)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]
@@ -404,6 +420,7 @@ if rest:
         if label in oslog:
             job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
         quiet_fairplayd(label, job)
+        tune_keyboard_jobs(label, job)
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1

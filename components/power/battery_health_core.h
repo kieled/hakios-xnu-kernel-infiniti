@@ -17,6 +17,8 @@
 #define RW_BH_DEFAULT_DESIGN_MAH  7300u
 #define RW_BH_MIN_PCT             50u
 #define RW_BH_MAX_PCT             100u
+#define RW_BH_CHARGE_LIMIT_MIN    80u
+#define RW_BH_CHARGE_LIMIT_MAX    100u
 
 typedef struct {
     int32_t  current_capacity_pct;  /* 0..100 */
@@ -322,6 +324,66 @@ rw_bh_should_strip_unknown_specifier_id(const char *id_str)
            strstr(id_str, "SERVICE_OPTION") != NULL ||
            strstr(id_str, "BATTERY_SERVICE_RECOMMENDED") != NULL ||
            strcmp(id_str, "PPC_BATTERY_HEALTH_UNKNOWN") == 0;
+}
+
+/*
+ * Parse userland boot-arg `charge_limit=N` from kern.bootargs.
+ * Returns a validated charge limit in [RW_BH_CHARGE_LIMIT_MIN..RW_BH_CHARGE_LIMIT_MAX] (80..100),
+ * or 0 when absent, explicitly disabled (0), malformed, out of range, or overflowing.
+ * If `charge_limit=` appears multiple times, the last token takes precedence.
+ */
+static inline uint8_t
+rw_bh_parse_charge_limit(const char *bootargs)
+{
+    static const char prefix[] = "charge_limit=";
+    const size_t plen = sizeof(prefix) - 1u;
+    uint8_t result = 0u;
+
+    if (bootargs == NULL) {
+        return 0u;
+    }
+    const char *p = bootargs;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *tok = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            p++;
+        }
+        size_t tlen = (size_t)(p - tok);
+        if (tlen >= plen && strncmp(tok, prefix, plen) == 0) {
+            const char *v = tok + plen;
+            size_t vlen = tlen - plen;
+            if (vlen == 0u) {
+                result = 0u;
+                continue;
+            }
+            uint32_t acc = 0u;
+            bool ok = true;
+            for (size_t i = 0u; i < vlen; i++) {
+                unsigned char ch = (unsigned char)v[i];
+                if (ch < '0' || ch > '9') {
+                    ok = false;
+                    break;
+                }
+                acc = acc * 10u + (uint32_t)(ch - '0');
+                if (acc > RW_BH_CHARGE_LIMIT_MAX) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && acc >= RW_BH_CHARGE_LIMIT_MIN && acc <= RW_BH_CHARGE_LIMIT_MAX) {
+                result = (uint8_t)acc;
+            } else {
+                result = 0u;
+            }
+        }
+    }
+    return result;
 }
 
 #endif /* RW_BATTERY_HEALTH_CORE_H */

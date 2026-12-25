@@ -55,6 +55,7 @@ extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
 extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
+extern void hakios_soccp_batt_stop(void);
 extern void hakios_speaker_tfa9865_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
@@ -825,6 +826,8 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		loader_log_step("--- loader_return_timer: adsp_stop ---\n");
 		hakios_adsp_stop();            /* and the audio DSP */
+		loader_log_step("--- loader_return_timer: soccp_batt_stop ---\n");
+		hakios_soccp_batt_stop();      /* and SOCCP fuel-gauge polling (never resets SOCCP) */
 		loader_log_step("--- loader_return_timer: mpss_stop ---\n");
 		hakios_mpss_stop();            /* and the modem */
 	}
@@ -902,6 +905,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		hakios_pcie_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();
+		hakios_soccp_batt_stop();
 		hakios_mpss_stop();
 		if (cpu_number() != boot_cpu) {
 			loader_log_step("--- loader_stop_poll: cpu_xcall(boot_cpu) ---\n");

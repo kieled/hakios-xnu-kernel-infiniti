@@ -2273,8 +2273,12 @@ hm_m2v_missing(const char *class, const char *selector)
  * device). The lock screen's own wallpaper is CollectionsPoster's too: if it goes wrong, this list is where to look.
  * (2026-11-28 ~18:35) MercuryPosterExtension taken OUT: with the device its command buffers each hit metal2vulkan's 3 s GPU
  * wait limit, back to back, two instances (boot-r9-wp27-h.log), backboardd 14-20 s of CPU per 30 s, phone at 73-76 C;
- * without the device (runs 1-2) it never aborted. */
-#define HM_POSTERS      "CollectionsPoster,EmojiPosterExtension,GradientPosterExtension," \
+ * without the device (runs 1-2) it never aborted.
+ * (2026-12-25) CollectionsPoster taken OUT of default HM_POSTERS: on iOS 27 its texture asks for ASTC format 204
+ * (MTLPixelFormatASTC_4x4_sRGB), which metal2vulkan refuses every frame (c0/0 d0 p0 x1 R0 D0) while spinning 1.7-3.1 s
+ * CPU/10 s and churning 47+ 1242x2688 IOSurfaces; lock screen wallpaper renders cleanly via libhakios-wallpaper.dylib +
+ * backboardd without it (metal_procs=CollectionsPoster re-enables). */
+#define HM_POSTERS      "EmojiPosterExtension,GradientPosterExtension," \
                         "PhotosPosterProvider,AegirPoster,ClockPosterExtension"
 /* (2026-11-28 ~19:40) Maps: without a device its map stays empty ("Maps is not shown the device", boot-r9-wp27-l-apps.log);
  * listed to see whether its Metal map draws (metal_not=Maps takes it out again) */
@@ -2302,7 +2306,7 @@ hm_m2v_missing(const char *class, const char *selector)
  * processes, stays the test of that). CollectionsPoster is listed for a run that shows it the device (metal_procs=); a
  * process not shown the device never gets here. Boot-arg tu_host=0: none.
  */
-#define HM_HOST_IMPORT  "PosterBoard," HM_POSTERS
+#define HM_HOST_IMPORT  "PosterBoard,CollectionsPoster," HM_POSTERS
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -3023,21 +3027,118 @@ hm_own_cache_dir(const char *dir)
 
 struct hm_seed_stats {
 	unsigned files;
+	unsigned symlinks;
+	unsigned copied;
 	uint64_t bytes;
 	unsigned seq;
 };
 
+/*
+ * Files opened O_RDWR / mmap(MAP_SHARED) / flock in-place MUST be copied into the writable per-process
+ * cache dir; immutable cache blobs (Turnip disk_cache objects <xx>/<hash>, metal2vulkan g1/{linked,renders,
+ * translations} entries, and pipelines-*) are read-only and updated via temp+rename / evicted via unlink, so
+ * symlinks into /hakios/share/m2v-seed avoid synchronously copying ~36 MB / 2,618 files on every process launch.
+ */
+static bool
+hm_seed_needs_copy(const char *name)
+{
+	return strcmp(name, "index") == 0 || strcmp(name, "state") == 0;
+}
+
+static bool
+hm_seed_copy_file(int src_dirfd, const char *name, int dst_dirfd,
+    uint64_t max_bytes, struct hm_seed_stats *stats)
+{
+	if (stats->bytes >= max_bytes) {
+		return false;
+	}
+	uint64_t remaining = max_bytes - stats->bytes;
+	int sfd = openat(src_dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (sfd < 0) {
+		return false;
+	}
+	struct stat st;
+	if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    (uint64_t)st.st_size > remaining) {
+		close(sfd);
+		return false;
+	}
+	char tmp_name[64];
+	int tn = snprintf(tmp_name, sizeof(tmp_name), ".seed.%d.%u.tmp", (int)getpid(), stats->seq++);
+	if (tn <= 0 || tn >= (int)sizeof(tmp_name)) {
+		close(sfd);
+		return false;
+	}
+	int dfd = openat(dst_dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (dfd < 0) {
+		close(sfd);
+		return false;
+	}
+	char buf[16384];
+	ssize_t nr;
+	uint64_t copied = 0;
+	bool ok = true;
+	for (;;) {
+		nr = read(sfd, buf, sizeof(buf));
+		if (nr < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			ok = false;
+			break;
+		}
+		if (nr == 0) {
+			break;
+		}
+		/* Enforce remaining byte budget strictly inside the copy loop (guards concurrent file growth). */
+		if ((uint64_t)nr > remaining - copied) {
+			ok = false;
+			break;
+		}
+		ssize_t off = 0;
+		while (off < nr) {
+			ssize_t nw = write(dfd, buf + off, (size_t)(nr - off));
+			if (nw < 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				ok = false;
+				break;
+			}
+			off += nw;
+		}
+		if (!ok) {
+			break;
+		}
+		copied += (uint64_t)nr;
+	}
+	close(sfd);
+	if (close(dfd) != 0) {
+		ok = false;
+	}
+	if (ok && renameat(dst_dirfd, tmp_name, dst_dirfd, name) == 0) {
+		stats->files++;
+		stats->copied++;
+		stats->bytes += copied;
+		return true;
+	}
+	unlinkat(dst_dirfd, tmp_name, 0);
+	return false;
+}
+
 static void
-hm_seed_m2v_dir(const char *src_dir, const char *dst_dir, int depth, struct hm_seed_stats *stats)
+hm_seed_m2v_dir(int src_dirfd, const char *src_dir_path, int dst_dirfd, int depth, struct hm_seed_stats *stats)
 {
 	static const unsigned kMaxFiles = 16384;
 	static const uint64_t kMaxBytes = 256ULL << 20;
-	DIR *dir = opendir(src_dir);
+	DIR *dir = fdopendir(src_dirfd);
 	struct dirent *de;
 
 	if (dir == NULL) {
+		close(src_dirfd);
 		return;
 	}
+	int sfd_dir = dirfd(dir);
 	while ((de = readdir(dir)) != NULL) {
 		if (stats->files >= kMaxFiles || stats->bytes >= kMaxBytes) {
 			break;
@@ -3045,22 +3146,37 @@ hm_seed_m2v_dir(const char *src_dir, const char *dst_dir, int depth, struct hm_s
 		if (de->d_name[0] == '.' && (de->d_name[1] == 0 || (de->d_name[1] == '.' && de->d_name[2] == 0))) {
 			continue;
 		}
-		char src_path[1024], dst_path[1024];
-		int sn = snprintf(src_path, sizeof(src_path), "%s/%s", src_dir, de->d_name);
-		int dn = snprintf(dst_path, sizeof(dst_path), "%s/%s", dst_dir, de->d_name);
-		if (sn <= 0 || sn >= (int)sizeof(src_path) || dn <= 0 || dn >= (int)sizeof(dst_path)) {
+		struct stat st;
+		if (fstatat(sfd_dir, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
 			continue;
 		}
-		struct stat st;
-		if (lstat(src_path, &st) != 0) {
+		char src_path[1024];
+		int sn = snprintf(src_path, sizeof(src_path), "%s/%s", src_dir_path, de->d_name);
+		if (sn <= 0 || sn >= (int)sizeof(src_path)) {
 			continue;
 		}
 		if (S_ISDIR(st.st_mode)) {
 			if (depth < 3) {
-				struct stat dst_st;
-				if (mkdir(dst_path, 0700) == 0 || (errno == EEXIST && lstat(dst_path, &dst_st) == 0 && S_ISDIR(dst_st.st_mode))) {
-					hm_seed_m2v_dir(src_path, dst_path, depth + 1, stats);
+				int child_src = openat(sfd_dir, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+				if (child_src < 0) {
+					continue;
 				}
+				if (mkdirat(dst_dirfd, de->d_name, 0700) != 0 && errno != EEXIST) {
+					close(child_src);
+					continue;
+				}
+				int child_dst = openat(dst_dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+				if (child_dst < 0) {
+					close(child_src);
+					continue;
+				}
+				struct stat dst_st;
+				if (fstat(child_dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+					hm_seed_m2v_dir(child_src, src_path, child_dst, depth + 1, stats);
+				} else {
+					close(child_src);
+				}
+				close(child_dst);
 			}
 			continue;
 		}
@@ -3068,63 +3184,30 @@ hm_seed_m2v_dir(const char *src_dir, const char *dst_dir, int depth, struct hm_s
 			continue;
 		}
 		struct stat dst_st;
-		if (lstat(dst_path, &dst_st) == 0) {
-			continue;
-		}
-		if (st.st_size < 0 || (uint64_t)st.st_size > kMaxBytes - stats->bytes) {
-			continue;
-		}
-		char tmp_path[1024];
-		int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/.seed.%d.%u.tmp", dst_dir, (int)getpid(), stats->seq++);
-		if (tn <= 0 || tn >= (int)sizeof(tmp_path)) {
-			continue;
-		}
-		int sfd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-		if (sfd < 0) {
-			continue;
-		}
-		int dfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-		if (dfd < 0) {
-			close(sfd);
-			continue;
-		}
-		char buf[16384];
-		ssize_t nr;
-		uint64_t copied = 0;
-		bool ok = true;
-		while ((nr = read(sfd, buf, sizeof(buf))) > 0 || (nr < 0 && errno == EINTR)) {
-			if (nr < 0) {
-				continue;
+		if (fstatat(dst_dirfd, de->d_name, &dst_st, AT_SYMLINK_NOFOLLOW) != 0) {
+			if (!hm_seed_needs_copy(de->d_name) && symlinkat(src_path, dst_dirfd, de->d_name) == 0) {
+				stats->files++;
+				stats->symlinks++;
+			} else {
+				(void)hm_seed_copy_file(sfd_dir, de->d_name, dst_dirfd, kMaxBytes, stats);
 			}
-			ssize_t off = 0;
-			while (off < nr) {
-				ssize_t nw = write(dfd, buf + off, (size_t)(nr - off));
-				if (nw < 0) {
-					if (errno == EINTR) {
-						continue;
-					}
-					ok = false;
-					break;
+		}
+		/* Zero-copy read-only bare fallback: metal2vulkan cache.rs reads bare pipelines-<hash> when a process
+		 * lacks its own ~<tag> seed (e.g. WidgetRenderer_Default), avoiding a 10 s cold compile stall. */
+		if (strncmp(de->d_name, "pipelines-", 10) == 0) {
+			const char *tilde = strchr(de->d_name, '~');
+			if (tilde != NULL && strcmp(tilde, "~backboardd") == 0) {
+				size_t bare_len = (size_t)(tilde - de->d_name);
+				char bare_name[256];
+				int bn = snprintf(bare_name, sizeof(bare_name), "%.*s", (int)bare_len, de->d_name);
+				if (bn > 0 && bn < (int)sizeof(bare_name) &&
+				    fstatat(sfd_dir, bare_name, &dst_st, AT_SYMLINK_NOFOLLOW) != 0 &&
+				    fstatat(dst_dirfd, bare_name, &dst_st, AT_SYMLINK_NOFOLLOW) != 0 &&
+				    symlinkat(src_path, dst_dirfd, bare_name) == 0) {
+					stats->files++;
+					stats->symlinks++;
 				}
-				off += nw;
 			}
-			if (!ok) {
-				break;
-			}
-			copied += (uint64_t)nr;
-		}
-		if (nr < 0) {
-			ok = false;
-		}
-		close(sfd);
-		if (close(dfd) != 0) {
-			ok = false;
-		}
-		if (ok && rename(tmp_path, dst_path) == 0) {
-			stats->files++;
-			stats->bytes += copied;
-		} else {
-			unlink(tmp_path);
 		}
 	}
 	closedir(dir);
@@ -3135,16 +3218,33 @@ hm_seed_m2v_cache(const char *seed_root, const char *dst_root)
 {
 	struct stat st;
 
-	if (seed_root == NULL || dst_root == NULL || lstat(seed_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+	if (seed_root == NULL || dst_root == NULL) {
 		return;
 	}
-	if (lstat(dst_root, &st) != 0 || !S_ISDIR(st.st_mode) || access(dst_root, W_OK | X_OK) != 0) {
+	int src_fd = open(seed_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (src_fd < 0) {
+		return;
+	}
+	if (fstat(src_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+		close(src_fd);
+		return;
+	}
+	int dst_fd = open(dst_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dst_fd < 0) {
+		close(src_fd);
+		return;
+	}
+	if (fstat(dst_fd, &st) != 0 || !S_ISDIR(st.st_mode) || faccessat(dst_fd, ".", W_OK | X_OK, 0) != 0) {
+		close(dst_fd);
+		close(src_fd);
 		return;
 	}
 	struct hm_seed_stats stats = { 0 };
-	hm_seed_m2v_dir(seed_root, dst_root, 0, &stats);
+	hm_seed_m2v_dir(src_fd, seed_root, dst_fd, 0, &stats);
+	close(dst_fd);
 	if (stats.files > 0) {
-		hm_print("metal2vulkan: seeded %u file(s) (%llu KB) from %s into %s\n", stats.files,
+		hm_print("metal2vulkan: seeded %u file(s) (%u symlink, %u copied, %llu KB) from %s into %s\n",
+		    stats.files, stats.symlinks, stats.copied,
 		    (unsigned long long)((stats.bytes + 1023) / 1024), seed_root, dst_root);
 	}
 }
@@ -3256,7 +3356,10 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1") && !hm_native_wanted(getprogname())) {
-		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...) */
+		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...).
+		 * Without tu_debug= (and unless tu_gmem=0 is passed), prefer GMEM in backboardd via Turnip's built-in
+		 * TU_AUTOTUNE_ALGO=prefer_gmem + TU_AUTOTUNE_FLAGS=tune_small: respects all correctness/binning_useful
+		 * guards while lifting backboardd GMEM from ~14% to ~98% without changing MESA_BUILD_ID / m2v-seed. */
 		{
 			char args[1024] = "", value[64] = "";
 			size_t size = sizeof(args) - 1;
@@ -3267,6 +3370,10 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 				value[strcspn(value, " ")] = 0;
 				setenv("TU_DEBUG", value, 1);
 				hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
+			} else if (hm_window_server() && strstr(args, "tu_gmem=0") == NULL) {
+				setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+				setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
+				hm_print("metal2vulkan: backboardd TU_AUTOTUNE_ALGO=prefer_gmem TU_AUTOTUNE_FLAGS=tune_small (tu_gmem=0 to disable)\n");
 			}
 		}
 		/*

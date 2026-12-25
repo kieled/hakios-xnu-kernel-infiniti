@@ -115,6 +115,7 @@ run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run vbat_test -I"$SRC/board" "$HERE/vbat_test.c"
+run soccp_batt_test -I"$SRC/board" "$HERE/soccp_batt_test.c"
 # the data volume's store (init/var_store.c), against libmini's header as on the phone, over a sparse file for the partition
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"
 # process 1 (init/init.c), the same way, its files under a directory of the test's and its children only noted
@@ -204,8 +205,8 @@ if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /de
 	fi
 fi
 
-# pure C11 userland core logic tests (components/power/battery_health_core.h, components/installer/zipread.h)
-for test in battery_health_test zipread_test; do
+# pure C11 userland core logic tests (components/power/battery_health_core.h, components/installer/zipread.h, components/video/src/vtpv_wire.h)
+for test in battery_health_test zipread_test vtparavirt_test; do
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$HERE/$test.c" -o "$WORK/$test"; then
 		scenarios "" "$WORK/$test"

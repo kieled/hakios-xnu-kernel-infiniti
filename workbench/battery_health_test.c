@@ -219,6 +219,44 @@ summary_formatting_and_specifiers(void)
 	CHECK(rw_bh_should_strip_unknown_specifier_id("BATTERY_SERVICE_RECOMMENDED_MSG"), "strip service recommended");
 }
 
+static void
+charge_limit_bootarg_parsing(void)
+{
+	/* Unset / absent / explicit 0 */
+	CHECK(rw_bh_parse_charge_limit(NULL) == 0u, "NULL bootargs -> unset");
+	CHECK(rw_bh_parse_charge_limit("") == 0u, "empty bootargs -> unset");
+	CHECK(rw_bh_parse_charge_limit("bootcpu=6 battery=1 vbat=1") == 0u, "absent -> unset");
+	CHECK(rw_bh_parse_charge_limit("bootcpu=6 charge_limit=0 vbat=1") == 0u, "0 -> unset");
+
+	/* Valid limits: 80, 85, 90, 95, 100 and arbitrary in-range values */
+	CHECK(rw_bh_parse_charge_limit("charge_limit=80") == 80u, "80");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=85") == 85u, "85");
+	CHECK(rw_bh_parse_charge_limit("bootcpu=6 charge_limit=90 vbat=1") == 90u, "90 mid-string");
+	CHECK(rw_bh_parse_charge_limit("\tcharge_limit=95\n") == 95u, "95 whitespace-delimited");
+	CHECK(rw_bh_parse_charge_limit("battery=1 charge_limit=100") == 100u, "100 at end");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=88") == 88u, "88 in-range");
+
+	/* Invalid / out-of-range / overflow / malformed inputs */
+	CHECK(rw_bh_parse_charge_limit("charge_limit=79") == 0u, "below min 79 -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=101") == 0u, "above max 101 -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=255") == 0u, "255 -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=-90") == 0u, "negative -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=+90") == 0u, "leading plus -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=") == 0u, "empty value -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=abc") == 0u, "non-numeric -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=90abc") == 0u, "trailing alpha -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=90%") == 0u, "trailing percent -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=90,100") == 0u, "trailing comma -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=999999999999999999999999999999") == 0u, "overflow -> unset");
+	CHECK(rw_bh_parse_charge_limit("my_charge_limit=90") == 0u, "prefix mismatch -> unset");
+	CHECK(rw_bh_parse_charge_limit("charge_limit_pct=90") == 0u, "key suffix mismatch -> unset");
+
+	/* Multiple occurrences: last token wins */
+	CHECK(rw_bh_parse_charge_limit("charge_limit=85 charge_limit=95") == 95u, "last valid wins");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=90 charge_limit=0") == 0u, "explicit 0 overrides earlier");
+	CHECK(rw_bh_parse_charge_limit("charge_limit=90 charge_limit=bad") == 0u, "later invalid resets");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -227,6 +265,7 @@ main(int argc, char **argv)
 		{ "kv_and_pd_stats_parsing", kv_and_pd_stats_parsing },
 		{ "protocol_temp_and_power", protocol_temp_and_power },
 		{ "summary_formatting_and_specifiers", summary_formatting_and_specifiers },
+		{ "charge_limit_bootarg_parsing", charge_limit_bootarg_parsing },
 	};
 
 	if (argc < 2) {

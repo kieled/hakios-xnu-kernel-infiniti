@@ -612,6 +612,10 @@ echo "/hakios/lib/libhakios-timebase.dylib audiomxd mediaserverd SpringBoard bac
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
+# Software H.264/HEVC for VideoToolbox (in-process 'vtpv' + FFmpeg n7.1, components/video/src/{vtparavirt.c,videodec.c})
+if [ -f "$T/lib/libhakios-videodec.dylib" ]; then
+	echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd replayd" >> $T/etc/inject.conf
+fi
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
@@ -738,6 +742,7 @@ printf 'd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet\nd\t755\t501\t501
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/IdentityServices\nd\t755\t501\t501\t/private/var/mobile/Library/IdentityServices/PDS\n' >> $T/etc/var.skel
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/dmd\nd\t755\t501\t501\t/private/var/mobile/Library/dmd/Policies\nd\t755\t501\t501\t/private/var/mobile/Library/dmd/ConfigurationEngine\n' >> $T/etc/var.skel
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/Application Support/CloudKitMailConversationsFlags\n' >> $T/etc/var.skel
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/Stickers\n' >> $T/etc/var.skel
 # CONSOLE_LOG="NAME ...": these programs get libhakios-console.dylib (standard error on the console; with
 # boot-arg exec_env=NAME,...:OS_ACTIVITY_DT_MODE=1 their os_log as well)
 if [ -n "${CONSOLE_LOG:-}" ]; then

@@ -108,6 +108,15 @@ AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+# Minimal English LinguisticData (~4.3 MB out of ~836 MB): avoids kbd's missing-unigram fallback storm on keyboard open
+# while keeping all other languages pruned via SKIP_SYSTEM_LIBRARY ('LinguisticData').
+LINGUISTIC_EN_KEEP = (
+    'System/Library/LinguisticData/Info.plist',
+    'System/Library/LinguisticData/RequiredAssets_en.bundle/Info.plist',
+    'System/Library/LinguisticData/RequiredAssets_en.bundle/AssetData/Unigrams-en.dat',
+    'System/Library/LinguisticData/RequiredAssets_en.bundle/AssetData/Unigrams-en.idx',
+)
+LINGUISTIC_EN_PREFIX = ('System/Library/LinguisticData/en/',)
 
 
 def entries(listing):
@@ -152,6 +161,8 @@ def wanted_file(path, size):
         return False
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
+    if path in LINGUISTIC_EN_KEEP or path.startswith(LINGUISTIC_EN_PREFIX):
+        return True
     if path.startswith(SKIP_PREFIX):
         return False
     if path.startswith('System/Library/Fonts/'):

@@ -34,6 +34,7 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_vbat_init(void);             /* bsd/dev/board/vbat.c */
+extern void hakios_soccp_batt_init(void);       /* bsd/dev/board/soccp_batt.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -112,6 +113,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_QCOM_VBAT) {
 		hakios_vbat_init();  /* boot-arg vbat=1: PMK8850 ADC5-Gen4 battery telemetry (after SPMI lock) */
+	}
+	if (CONFIG_BOARD_SOCCP_BATT) {
+		hakios_soccp_batt_init();  /* boot-arg soccp_batt=1..3: read-only SOCCP PMIC GLINK fuel gauge */
 	}
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */

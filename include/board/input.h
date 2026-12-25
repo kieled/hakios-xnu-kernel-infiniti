@@ -81,6 +81,9 @@ bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
 int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes); /* for drivers */
 void hakios_battery_init(void);        /* boot-arg battery=1: Qualcomm UEFI charger state shared by xnuloader */
 void hakios_vbat_init(void);           /* boot-arg vbat=1: PMK8850 SPMI ADC5-Gen4 battery telemetry */
+void hakios_soccp_batt_init(void);     /* boot-arg soccp_batt=1..3: read-only SOCCP PMIC GLINK fuel gauge */
+void hakios_soccp_batt_stop(void);     /* stop SOCCP polling cleanly on loader_return (never resets SOCCP) */
+bool hakios_soccp_batt_active(void);   /* true while soccp_batt published fresh telemetry within 30 s */
 #if !defined(FAKEKERNEL_H) && !defined(HAKIOS_MMIO_TEST)
 uint32_t hakios_thermal_guard(void);   /* thermal guard / Low Power Mode throttle steps (0..9) */
 #endif

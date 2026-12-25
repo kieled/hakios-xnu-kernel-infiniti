@@ -143,6 +143,34 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib \
 	-framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc \
 	-o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
+# Software H.264 + HEVC for VideoToolbox: in-process 'vtpv' paravirtual host + VTRegisterVideoDecoder fallback
+# (components/video/src/{videodec.c,vtparavirt.c,photos_save.c}; static FFmpeg n7.1 from external/ffmpeg/build.sh,
+# optional Cisco OpenH264 encoder gated behind HAKIOS_HAVE_OPENH264).
+FFP=${FFMPEG_PREFIX:-$XNUDEPS/build/ffmpeg/prefix}
+if [ ! -f "$FFP/lib/libavcodec.a" ] && [ -f "${EXT:-$XNUDEPS/build/turnip-m2v}/ffmpeg/prefix/lib/libavcodec.a" ]; then
+	FFP=${EXT:-$XNUDEPS/build/turnip-m2v}/ffmpeg/prefix
+fi
+OHP=${OPENH264_PREFIX:-$XNUDEPS/build/openh264/prefix}
+if [ -f "$FFP/lib/libavcodec.a" ]; then
+	VDEC_EXTRA_CFLAGS=()
+	VDEC_EXTRA_LIBS=()
+	if [ "${USE_OPENH264:-0}" = 1 ] && [ -f "$OHP/lib/libopenh264.a" ]; then
+		VDEC_EXTRA_CFLAGS=(-DHAKIOS_HAVE_OPENH264 -I"$OHP/include")
+		VDEC_EXTRA_LIBS=("$OHP/lib/libopenh264.a" -lc++)
+	fi
+	$DYN -Os -DHAKIOS_IOS27 "${VDEC_EXTRA_CFLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-videodec.dylib \
+		-I"$FFP/include" -I"$RN/../components/video/src" \
+		-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework AudioToolbox -framework IOSurface -lobjc \
+		-Wl,-dead_strip \
+		-Wl,-U,_VTRegisterVideoDecoder -Wl,-U,_VTVideoDecoderGetClassID -Wl,-U,_VTDecoderSessionGetPixelBufferPool \
+		-Wl,-U,_VTDecoderSessionSetPixelBufferAttributes -Wl,-U,_VTDecoderSessionEmitDecodedFrame \
+		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage \
+		-o "$O/libhakios-videodec.dylib" \
+		"$RN/../components/video/src/videodec.c" "$RN/../components/video/src/vtparavirt.c" \
+		"$RN/../components/video/src/photos_save.c" \
+		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" "${VDEC_EXTRA_LIBS[@]}" -lm
+	strip -x "$O/libhakios-videodec.dylib"
+fi
 # Standalone bluetool / btkick executable (components/bluetooth/bluetool.c)
 $DYN -fblocks -framework CoreFoundation -framework IOKit \
 	-o "$O/bluetool" "$RN/../components/bluetooth/bluetool.c"
@@ -150,7 +178,12 @@ pac_strip "$O/bluetool"
 "$LDID" -S "$O/bluetool"
 echo "  bluetool: $(file -b "$O/bluetool" | cut -c1-60)"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
-	pac_strip "$f"
-	"$LDID" -S "$f"
+	# (libhakios-videodec.dylib runs as linked without pac_strip, matching ios-hyper inj26.sh; adhoc signed with ldid -Cadhoc -S)
+	if [ "$(basename "$f")" = libhakios-videodec.dylib ]; then
+		"$LDID" -Cadhoc -S "$f"
+	else
+		pac_strip "$f"
+		"$LDID" -S "$f"
+	fi
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
 done

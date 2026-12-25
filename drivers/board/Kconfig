@@ -129,6 +129,14 @@ config QCOM_VBAT
 	  Reads PMK8850 vadc@9000 (pmih010x_vbat_sns_qbg, pmih010x_iin, pmh0101_vph_pwr)
 	  and read-only bus-1 USBIN_INT_RT_STS with 1S/2S pack normalization (board/vbat.c, vbat=1).
 
+config BOARD_SOCCP_BATT
+	bool "Read-only SOCCP PMIC GLINK fuel gauge telemetry (SM8850)"
+	default y
+	select QCOM_GLINK
+	help
+	  Strictly read-only SOCCP PMIC GLINK fuel gauge driver over SMEM partition (0, 19)
+	  and channel PMIC_RTR_SOCCP_APPS (board/soccp_batt.c, soccp_batt=1..3, default 0 off).
+
 config QCOM_THERMAL
 	bool "Temperatures (TSENS) and holding the processors and the panel back when hot"
 	default y

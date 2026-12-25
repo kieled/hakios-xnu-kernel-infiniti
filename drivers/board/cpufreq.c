@@ -562,11 +562,11 @@ static struct gov_group {
 static bool gov_on;
 static uint32_t gov_scmi_mask;
 
-/* Dynamic 3-tier DDR bandwidth scaling hysteresis: ~128 ms idle (16 * 8 ms) with leaky decay */
+/* Dynamic 3-tier DDR bandwidth scaling hysteresis: ~64 ms idle (8 * 8 ms) with leaky decay */
 #define DDR_TIER_IDLE           0u
 #define DDR_TIER_MID            1u
 #define DDR_TIER_HIGH           2u
-#define DDR_IDLE_LOOKS          16u
+#define DDR_IDLE_LOOKS          8u
 #define DDR_HIGH_TOTAL_BUSY     160u    /* >= 1.6 cores aggregate -> tier 2 (16383) */
 #define DDR_HIGH_SINGLE_BUSY    85u     /* >= 85% single core for >= 2 consecutive ticks -> tier 2 */
 #define DDR_MID_TOTAL_BUSY      80u     /* >= 0.8 cores aggregate -> tier 1 (8192) */
@@ -853,7 +853,7 @@ gov_look(const uint32_t *busy)
 				light = g->hint_row;
 			}
 			if (g->scmi && d > 0) {
-				/* Prime cluster: touch uses full hint_row at >=25% and 50% light floor at 10..24%; non-touch frame caps at 50% for >=15% */
+				/* Prime cluster: touch uses full hint_row at >=25% and 50% light floor at 10..24%; non-touch frame stays cool unless Prime busy >=40% */
 				if (touch_moving) {
 					if (most >= 25u) {
 						if (want < g->hint_row) {
@@ -864,7 +864,7 @@ gov_look(const uint32_t *busy)
 							want = light;
 						}
 					}
-				} else if (most >= 15u) {
+				} else if (most >= 40u) {
 					if (want < light) {
 						want = light;
 					}
@@ -923,9 +923,9 @@ gov_look(const uint32_t *busy)
 	}
 	/*
 	 * Dynamic 3-tier DDR bandwidth scaling:
-	 *   tier 2 (16383): touch_moving || total_busy >= 160 || (any_busy >= 85 for >= 2 ticks)
-	 *   tier 1 (8192):  non-touch frame_moving || total_busy >= 80
-	 *   tier 0 (4096):  neither holds for DDR_IDLE_LOOKS (16 ticks = 128 ms) with leaky decay
+	 *   tier 2 (16383): total_busy >= 160 || (touch_moving && total_busy >= 80) || (any_busy >= 85 for >= 2 ticks)
+	 *   tier 1 (8192):  touch_moving || frame_moving || total_busy >= 80
+	 *   tier 0 (4096):  neither holds for DDR_IDLE_LOOKS (8 ticks = 64 ms) with leaky decay
 	 */
 	if (any_busy >= DDR_HIGH_SINGLE_BUSY) {
 		if (ddr_high_busy_streak < 2u) {
@@ -935,9 +935,9 @@ gov_look(const uint32_t *busy)
 		ddr_high_busy_streak = 0;
 	}
 	uint8_t want_tier = DDR_TIER_IDLE;
-	if (touch_moving || total_busy >= DDR_HIGH_TOTAL_BUSY || ddr_high_busy_streak >= 2u) {
+	if (total_busy >= DDR_HIGH_TOTAL_BUSY || (touch_moving && total_busy >= DDR_MID_TOTAL_BUSY) || ddr_high_busy_streak >= 2u) {
 		want_tier = DDR_TIER_HIGH;
-	} else if (frame_moving || total_busy >= DDR_MID_TOTAL_BUSY) {
+	} else if (touch_moving || frame_moving || total_busy >= DDR_MID_TOTAL_BUSY) {
 		want_tier = DDR_TIER_MID;
 	}
 	if (want_tier > ddr_tier) {

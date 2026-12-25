@@ -215,6 +215,7 @@ struct vbat_looks {
 	int smoothed;                   /* per-cell uV, -1: no reading yet */
 	int shown;                      /* tenths of a percent, -1: nothing shown yet */
 	int cable;                      /* at the last look: 1, 0, -1 */
+	bool yielded_to_soccp;          /* true while yielding telemetry to live soccp_batt */
 	struct vbat_charge charge;
 	struct plug_watch watch;
 };
@@ -223,6 +224,17 @@ struct vbat_looks {
 static void
 vbat_look(struct vbat_looks *v, unsigned tick)
 {
+	if (hakios_soccp_batt_active()) {
+		if (!v->yielded_to_soccp) {
+			v->yielded_to_soccp = true;
+			say("vbat: yielding to live soccp_batt fuel-gauge telemetry\n");
+		}
+		return;
+	}
+	if (v->yielded_to_soccp) {
+		v->yielded_to_soccp = false;
+		say("vbat: soccp_batt silent >30 s: resuming SPMI ADC fallback\n");
+	}
 	unsigned detected_cells = 1u;
 	int cable = vbat_cable(), code = adc_convert(VBAT_SID, VBAT_CHANNEL);
 	int pack_uv = vbat_adc_microvolts(code, vbat_prescale);

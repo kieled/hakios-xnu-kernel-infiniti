@@ -52,11 +52,13 @@ static IMP g_orig_csp_ps_changed = NULL;
 
 /* Local persisted Optimized Battery Charging / Charge Limit state (zero XPC). */
 #define RW_OBC_PREFS_DOMAIN CFSTR("com.hakios.battery.smartcharging")
+#define RW_MCL_USER_OVERRIDE_KEY CFSTR("mclUserOverride")
 static bool g_obc_loaded = false;
 static NSUInteger g_obc_state = 1;       /* 0 = disabled, 1 = enabled, 3 = temp-disabled */
 static uint8_t g_mcl_limit = 100;        /* 80..100 */
 static NSUInteger g_mcl_state = 0;       /* 0 = disabled, 1 = enabled, 3 = temp-disabled */
 static NSUInteger g_cec_state = 0;       /* 0 = disabled */
+static void rw_bh_ensure_powerui_hooks(Class obcCls);
 
 static void
 rw_bh_log(const char *fmt, ...)
@@ -680,37 +682,6 @@ rw_csp_power_source_changed(id self, SEL _cmd)
 /* ---- 24B119 PowerUISmartChargeClient local-persistence hooks (zero XPC / zero 10 s semaphore stalls) ---- */
 
 static void
-rw_obc_load_locked(void)
-{
-    if (g_obc_loaded) {
-        return;
-    }
-    g_obc_loaded = true;
-    Boolean ok = false;
-    CFIndex v = CFPreferencesGetAppIntegerValue(CFSTR("obcState"), RW_OBC_PREFS_DOMAIN, &ok);
-    if (ok && (v == 0 || v == 1 || v == 3)) {
-        g_obc_state = (NSUInteger)v;
-    }
-    ok = false;
-    v = CFPreferencesGetAppIntegerValue(CFSTR("mclLimit"), RW_OBC_PREFS_DOMAIN, &ok);
-    if (ok && v >= 80 && v <= 100) {
-        g_mcl_limit = (uint8_t)v;
-    }
-    ok = false;
-    v = CFPreferencesGetAppIntegerValue(CFSTR("mclState"), RW_OBC_PREFS_DOMAIN, &ok);
-    if (ok && (v == 0 || v == 1 || v == 3)) {
-        g_mcl_state = (NSUInteger)v;
-    } else {
-        g_mcl_state = (g_mcl_limit < 100) ? 1 : 0;
-    }
-    ok = false;
-    v = CFPreferencesGetAppIntegerValue(CFSTR("cecState"), RW_OBC_PREFS_DOMAIN, &ok);
-    if (ok && (v == 0 || v == 1 || v == 3)) {
-        g_cec_state = (NSUInteger)v;
-    }
-}
-
-static void
 rw_obc_save_int_locked(CFStringRef key, int64_t val)
 {
     CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &val);
@@ -719,6 +690,84 @@ rw_obc_save_int_locked(CFStringRef key, int64_t val)
         CFRelease(num);
         (void)CFPreferencesAppSynchronize(RW_OBC_PREFS_DOMAIN);
     }
+}
+
+static uint8_t
+rw_bh_read_bootarg_charge_limit(void)
+{
+    char bootargs[1025];
+    size_t sz = sizeof(bootargs) - 1u;
+    if (sysctlbyname("kern.bootargs", bootargs, &sz, NULL, 0) != 0) {
+        return 0u;
+    }
+    if (sz >= sizeof(bootargs)) {
+        sz = sizeof(bootargs) - 1u;
+    }
+    bootargs[sz] = '\0';
+    return rw_bh_parse_charge_limit(bootargs);
+}
+
+static void
+rw_obc_load_locked(void)
+{
+    if (g_obc_loaded) {
+        return;
+    }
+    g_obc_loaded = true;
+    Boolean obc_ok = false;
+    CFIndex v = CFPreferencesGetAppIntegerValue(CFSTR("obcState"), RW_OBC_PREFS_DOMAIN, &obc_ok);
+    if (obc_ok && (v == 0 || v == 1 || v == 3)) {
+        g_obc_state = (NSUInteger)v;
+    } else {
+        obc_ok = false;
+    }
+    Boolean ok = false;
+    v = CFPreferencesGetAppIntegerValue(CFSTR("mclLimit"), RW_OBC_PREFS_DOMAIN, &ok);
+    if (ok && v >= (CFIndex)RW_BH_CHARGE_LIMIT_MIN && v <= (CFIndex)RW_BH_CHARGE_LIMIT_MAX) {
+        g_mcl_limit = (uint8_t)v;
+    }
+    ok = false;
+    v = CFPreferencesGetAppIntegerValue(CFSTR("mclState"), RW_OBC_PREFS_DOMAIN, &ok);
+    if (ok && (v == 0 || v == 1 || v == 3)) {
+        g_mcl_state = (NSUInteger)v;
+    } else {
+        g_mcl_state = (g_mcl_limit < 100u) ? 1u : 0u;
+    }
+    ok = false;
+    v = CFPreferencesGetAppIntegerValue(CFSTR("cecState"), RW_OBC_PREFS_DOMAIN, &ok);
+    if (ok && (v == 0 || v == 1 || v == 3)) {
+        g_cec_state = (NSUInteger)v;
+    }
+
+    /*
+     * Seed MCL state from kern.bootargs `charge_limit=N` (e.g. synced read-only from
+     * ColorOS chg_up_limit) unless the user explicitly changed Charge Limit in this RAM session.
+     */
+    Boolean user_ok = false;
+    CFIndex user_override = CFPreferencesGetAppIntegerValue(RW_MCL_USER_OVERRIDE_KEY, RW_OBC_PREFS_DOMAIN, &user_ok);
+    if (!(user_ok && user_override != 0)) {
+        uint8_t boot_limit = rw_bh_read_bootarg_charge_limit();
+        if (boot_limit >= RW_BH_CHARGE_LIMIT_MIN && boot_limit <= RW_BH_CHARGE_LIMIT_MAX) {
+            g_mcl_limit = boot_limit;
+            g_mcl_state = (boot_limit < 100u) ? 1u : 0u;
+            if (g_mcl_state == 1u && !obc_ok) {
+                g_obc_state = 0;
+                rw_obc_save_int_locked(CFSTR("obcState"), 0);
+            }
+            rw_obc_save_int_locked(CFSTR("mclLimit"), (int64_t)g_mcl_limit);
+            rw_obc_save_int_locked(CFSTR("mclState"), (int64_t)g_mcl_state);
+            rw_bh_log("seeded MCL from kern.bootargs charge_limit=%u%% (mclState=%lu obcState=%lu)",
+                      (unsigned)g_mcl_limit, (unsigned long)g_mcl_state, (unsigned long)g_obc_state);
+        }
+    }
+}
+
+static void
+rw_obc_seed_from_bootargs(void)
+{
+    pthread_mutex_lock(&g_obc_lock);
+    rw_obc_load_locked();
+    pthread_mutex_unlock(&g_obc_lock);
 }
 
 static NSUInteger
@@ -764,14 +813,19 @@ rw_mcl_get_state(void)
 static void
 rw_mcl_set_limit(uint8_t lim)
 {
-    if (lim < 80) lim = 80;
-    if (lim > 100) lim = 100;
+    if (lim < RW_BH_CHARGE_LIMIT_MIN) lim = RW_BH_CHARGE_LIMIT_MIN;
+    if (lim > RW_BH_CHARGE_LIMIT_MAX) lim = RW_BH_CHARGE_LIMIT_MAX;
     pthread_mutex_lock(&g_obc_lock);
     rw_obc_load_locked();
     g_mcl_limit = lim;
-    g_mcl_state = (lim < 100) ? 1 : 0;
+    g_mcl_state = (lim < 100u) ? 1u : 0u;
+    if (g_mcl_state == 1u) {
+        g_obc_state = 0;
+        rw_obc_save_int_locked(CFSTR("obcState"), 0);
+    }
     rw_obc_save_int_locked(CFSTR("mclLimit"), (int64_t)lim);
     rw_obc_save_int_locked(CFSTR("mclState"), (int64_t)g_mcl_state);
+    rw_obc_save_int_locked(RW_MCL_USER_OVERRIDE_KEY, 1);
     pthread_mutex_unlock(&g_obc_lock);
 }
 
@@ -786,6 +840,7 @@ rw_mcl_set_state(NSUInteger st)
         rw_obc_save_int_locked(CFSTR("mclLimit"), 100);
     }
     rw_obc_save_int_locked(CFSTR("mclState"), (int64_t)st);
+    rw_obc_save_int_locked(RW_MCL_USER_OVERRIDE_KEY, 1);
     pthread_mutex_unlock(&g_obc_lock);
 }
 
@@ -817,6 +872,7 @@ rw_obc_init_with_client_name(__attribute__((ns_consumed)) id self, SEL _cmd, id 
     if (self == nil) {
         return nil;
     }
+    rw_bh_ensure_powerui_hooks(object_getClass(self));
     if (clientName != nil && [self respondsToSelector:sel_registerName("setClientName:")]) {
         ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setClientName:"), clientName);
     }
@@ -1323,6 +1379,18 @@ rw_obc_engaged_two_bool_handler(id self, SEL _cmd, void (^handler)(BOOL, BOOL, N
     if (handler != nil) handler(NO, NO, nil);
 }
 
+/* 24B119 verified (-[PowerUISmartChargeManager isOBCEngagedOrChargeLimitedWithHandler:] 0x29f68928c):
+ * handler(BOOL engaged, NSUInteger chargeLimit, BOOL chargingOverrideAllowed, NSError *error) */
+static void
+rw_obc_engaged_or_limited_handler(id self, SEL _cmd, void (^handler)(BOOL, NSUInteger, BOOL, NSError *))
+{
+    (void)self;
+    (void)_cmd;
+    if (handler != nil) {
+        handler(NO, (NSUInteger)rw_mcl_get_limit(), NO, nil);
+    }
+}
+
 /* ---- 24B119 PowerLog.framework anti-storm hooks (prevent PerfPowerServices posix_spawn retry storms) ---- */
 
 static void
@@ -1490,6 +1558,125 @@ rw_bh_hook_class_method(Class cls, const char *sel_name, IMP repl, IMP *orig_out
 }
 
 static void
+rw_bh_install_powerui_hooks(Class obcCls, bool first_install)
+{
+    if (obcCls == Nil) {
+        return;
+    }
+    pthread_mutex_lock(&g_bh_lock);
+    int n = 0;
+    /* 24B119 PowerUI.framework verified selectors & encodings */
+    n += rw_bh_hook_inst_method(obcCls, "initWithClientName:", (IMP)rw_obc_init_with_client_name, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "initWithClientName:listenerEndpoint:", (IMP)rw_obc_init_with_client_name_ep, NULL) ? 1 : 0;
+    /* OBC */
+    n += rw_bh_hook_inst_method(obcCls, "isOBCSupported", (IMP)rw_bh_info_yes, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCSupportedWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isSmartChargingCurrentlyEnabled:", (IMP)rw_obc_is_enabled, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isSmartChargingCurrentlyEnabledWithHandler:", (IMP)rw_obc_is_enabled_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "setState:error:", (IMP)rw_obc_set_state_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableSmartCharging:", (IMP)rw_obc_enable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableSmartChargingWithHandler:", (IMP)rw_obc_enable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableSmartCharging:", (IMP)rw_obc_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableSmartChargingWithHandler:", (IMP)rw_obc_disable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableSmartCharging:", (IMP)rw_obc_temp_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableSmartChargingWithHandler:", (IMP)rw_obc_temp_disable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyEnableCharging:", (IMP)rw_obc_temp_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyEnableChargingWithHandler:", (IMP)rw_obc_temp_disable_handler, NULL) ? 1 : 0;
+    /* Charge Limit (MCL) */
+    n += rw_bh_hook_inst_method(obcCls, "isMCLSupported", (IMP)rw_bh_info_yes, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isMCLSupportedWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isMCLCurrentlyEnabled:", (IMP)rw_mcl_is_enabled, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isMCLCurrentlyEnabledWithHandler:", (IMP)rw_mcl_is_enabled_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "getMCLLimitWithError:", (IMP)rw_mcl_get_limit_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "getMCLLimitWithHandler:", (IMP)rw_mcl_get_limit_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "setMCLLimit:error:", (IMP)rw_mcl_set_limit_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "setMCLLimit:withHandler:", (IMP)rw_mcl_set_limit_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableMCL:", (IMP)rw_mcl_enable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableMCLWithHandler:", (IMP)rw_mcl_enable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableMCL:", (IMP)rw_mcl_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableMCLWithHandler:", (IMP)rw_mcl_disable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCL:", (IMP)rw_mcl_temp_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCLWithHandler:", (IMP)rw_mcl_temp_disable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyOverrideMCLTargetSoC:error:", (IMP)rw_mcl_override_soc_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyOverrideMCLTargetSoC:withHandler:", (IMP)rw_mcl_override_soc_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "availableChargeLimitsWithError:", (IMP)rw_mcl_available_limits, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "availableChargeLimitsWithHandler:", (IMP)rw_mcl_available_limits_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "currentChargeLimit:", (IMP)rw_mcl_current_limit, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "currentRecommendedChargeLimitWithError:", (IMP)rw_mcl_recommended_limit, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "currentRecommendedChargeLimitWithHandler:", (IMP)rw_mcl_recommended_limit_handler, NULL) ? 1 : 0;
+    /* Clean Energy Charging (CEC), DEoC, MCM */
+    n += rw_bh_hook_inst_method(obcCls, "isCECSupported", (IMP)rw_bh_info_no, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isCECSupportedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isCECCurrentlyEnabled:", (IMP)rw_cec_is_enabled, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isCECCurrentlyEnabledWithHandler:", (IMP)rw_cec_is_enabled_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "setCECState:error:", (IMP)rw_cec_set_state_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableCEC:", (IMP)rw_cec_enable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableCECWithHandler:", (IMP)rw_cec_enable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableCEC:", (IMP)rw_cec_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableCECWithHandler:", (IMP)rw_cec_disable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableCEC:", (IMP)rw_cec_temp_disable, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableCECWithHandler:", (IMP)rw_cec_temp_disable_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isDEoCSupported", (IMP)rw_bh_info_no, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isDEoCSupportedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isDEoCCurrentlyEnabled:", (IMP)rw_obc_zero_u64_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isDEoCCurrentlyEnabledWithHandler:", (IMP)rw_obc_zero_u64_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "setDEoCState:error:", (IMP)rw_obc_yes_state_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableDEoC:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableDEoCWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableDEoC:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableDEoCWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "shouldMCMBeDisplayed:", (IMP)rw_obc_no_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "shouldMCMBeDisplayedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isMCMCurrentlyEnabled:", (IMP)rw_obc_zero_u64_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isMCMCurrentlyEnabledWithHandler:", (IMP)rw_obc_zero_u64_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "setMCMState:error:", (IMP)rw_obc_yes_state_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableMCM:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "enableMCMWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableMCM:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "disableMCMWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCM:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCMWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
+    /* UI state, engagement, deadlines, status */
+    n += rw_bh_hook_inst_method(obcCls, "smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:", (IMP)rw_obc_ui_state, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:chargeLimit:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_limit, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:isMaxChargeLimited:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_mcl, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:asDesktopDevice:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_desktop, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngagedAsDesktopDevice:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_as_desktop, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngagedAsDesktopDeviceWithHandler:", (IMP)rw_obc_engaged_two_bool_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngagedOrChargeLimitedWithHandler:", (IMP)rw_obc_engaged_or_limited_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:", (IMP)rw_obc_no_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "legacy_client_isOBCEngagedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "fullChargeDeadline:", (IMP)rw_obc_nil_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "fullChargeDeadlineWithHandler:", (IMP)rw_obc_nil_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "cecFullChargeDeadline:", (IMP)rw_obc_nil_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "cecFullChargeDeadlineWithHandler:", (IMP)rw_obc_nil_handler, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "status", (IMP)rw_obc_empty_dict, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "powerLogStatus", (IMP)rw_obc_empty_dict, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "getDEoCPredictions:", (IMP)rw_obc_empty_dict_err, NULL) ? 1 : 0;
+    n += rw_bh_hook_inst_method(obcCls, "lastUsedLeewayWithError:", (IMP)rw_obc_zero_num_err, NULL) ? 1 : 0;
+    pthread_mutex_unlock(&g_bh_lock);
+    if (first_install) {
+        rw_bh_log("hooked PowerUISmartChargeClient (%d methods, local OBC/MCL persistence, mclLimit=%u%%)",
+                  n, (unsigned)rw_mcl_get_limit());
+    }
+}
+
+/* Re-assert PowerUISmartChargeClient hooks if battery_fast.c (libhakios-tweaks.dylib) overwrote them
+ * during NSBundle -load after our dyld add-image callback ran. */
+static void
+rw_bh_ensure_powerui_hooks(Class obcCls)
+{
+    if (obcCls == Nil) {
+        return;
+    }
+    Method m = class_getInstanceMethod(obcCls, sel_registerName("isMCLSupported"));
+    if (m != NULL && method_getImplementation(m) != (IMP)rw_bh_info_yes) {
+        bool first = __sync_bool_compare_and_swap(&g_bh_hooked_obc, 0, 1);
+        rw_bh_install_powerui_hooks(obcCls, first);
+    }
+}
+
+static void
 rw_bh_try_install_hooks(void)
 {
     if (access(RW_BH_DISABLE_FLAG, F_OK) == 0) {
@@ -1604,100 +1791,14 @@ rw_bh_try_install_hooks(void)
             rw_bh_log("hooked ChargingStateProvider (%d methods)", n);
         }
     }
-    if (!__atomic_load_n(&g_bh_hooked_obc, __ATOMIC_ACQUIRE)) {
+    {
         Class obcCls = objc_getClass("PowerUISmartChargeClient");
-        if (obcCls != Nil && __sync_bool_compare_and_swap(&g_bh_hooked_obc, 0, 1)) {
-            int n = 0;
-            /* 24B119 PowerUI.framework verified selectors & encodings */
-            n += rw_bh_hook_inst_method(obcCls, "initWithClientName:", (IMP)rw_obc_init_with_client_name, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "initWithClientName:listenerEndpoint:", (IMP)rw_obc_init_with_client_name_ep, NULL) ? 1 : 0;
-            /* OBC */
-            n += rw_bh_hook_inst_method(obcCls, "isOBCSupported", (IMP)rw_bh_info_yes, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCSupportedWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isSmartChargingCurrentlyEnabled:", (IMP)rw_obc_is_enabled, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isSmartChargingCurrentlyEnabledWithHandler:", (IMP)rw_obc_is_enabled_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "setState:error:", (IMP)rw_obc_set_state_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableSmartCharging:", (IMP)rw_obc_enable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableSmartChargingWithHandler:", (IMP)rw_obc_enable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableSmartCharging:", (IMP)rw_obc_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableSmartChargingWithHandler:", (IMP)rw_obc_disable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableSmartCharging:", (IMP)rw_obc_temp_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableSmartChargingWithHandler:", (IMP)rw_obc_temp_disable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyEnableCharging:", (IMP)rw_obc_temp_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyEnableChargingWithHandler:", (IMP)rw_obc_temp_disable_handler, NULL) ? 1 : 0;
-            /* Charge Limit (MCL) */
-            n += rw_bh_hook_inst_method(obcCls, "isMCLSupported", (IMP)rw_bh_info_yes, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isMCLSupportedWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isMCLCurrentlyEnabled:", (IMP)rw_mcl_is_enabled, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isMCLCurrentlyEnabledWithHandler:", (IMP)rw_mcl_is_enabled_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "getMCLLimitWithError:", (IMP)rw_mcl_get_limit_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "getMCLLimitWithHandler:", (IMP)rw_mcl_get_limit_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "setMCLLimit:error:", (IMP)rw_mcl_set_limit_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "setMCLLimit:withHandler:", (IMP)rw_mcl_set_limit_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableMCL:", (IMP)rw_mcl_enable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableMCLWithHandler:", (IMP)rw_mcl_enable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableMCL:", (IMP)rw_mcl_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableMCLWithHandler:", (IMP)rw_mcl_disable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCL:", (IMP)rw_mcl_temp_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCLWithHandler:", (IMP)rw_mcl_temp_disable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyOverrideMCLTargetSoC:error:", (IMP)rw_mcl_override_soc_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyOverrideMCLTargetSoC:withHandler:", (IMP)rw_mcl_override_soc_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "availableChargeLimitsWithError:", (IMP)rw_mcl_available_limits, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "availableChargeLimitsWithHandler:", (IMP)rw_mcl_available_limits_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "currentChargeLimit:", (IMP)rw_mcl_current_limit, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "currentRecommendedChargeLimitWithError:", (IMP)rw_mcl_recommended_limit, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "currentRecommendedChargeLimitWithHandler:", (IMP)rw_mcl_recommended_limit_handler, NULL) ? 1 : 0;
-            /* Clean Energy Charging (CEC), DEoC, MCM */
-            n += rw_bh_hook_inst_method(obcCls, "isCECSupported", (IMP)rw_bh_info_no, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isCECSupportedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isCECCurrentlyEnabled:", (IMP)rw_cec_is_enabled, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isCECCurrentlyEnabledWithHandler:", (IMP)rw_cec_is_enabled_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "setCECState:error:", (IMP)rw_cec_set_state_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableCEC:", (IMP)rw_cec_enable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableCECWithHandler:", (IMP)rw_cec_enable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableCEC:", (IMP)rw_cec_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableCECWithHandler:", (IMP)rw_cec_disable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableCEC:", (IMP)rw_cec_temp_disable, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableCECWithHandler:", (IMP)rw_cec_temp_disable_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isDEoCSupported", (IMP)rw_bh_info_no, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isDEoCSupportedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isDEoCCurrentlyEnabled:", (IMP)rw_obc_zero_u64_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isDEoCCurrentlyEnabledWithHandler:", (IMP)rw_obc_zero_u64_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "setDEoCState:error:", (IMP)rw_obc_yes_state_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableDEoC:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableDEoCWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableDEoC:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableDEoCWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "shouldMCMBeDisplayed:", (IMP)rw_obc_no_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "shouldMCMBeDisplayedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isMCMCurrentlyEnabled:", (IMP)rw_obc_zero_u64_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isMCMCurrentlyEnabledWithHandler:", (IMP)rw_obc_zero_u64_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "setMCMState:error:", (IMP)rw_obc_yes_state_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableMCM:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "enableMCMWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableMCM:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "disableMCMWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCM:", (IMP)rw_obc_yes_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "temporarilyDisableMCMWithHandler:", (IMP)rw_obc_supported_yes_handler, NULL) ? 1 : 0;
-            /* UI state, engagement, deadlines, status */
-            n += rw_bh_hook_inst_method(obcCls, "smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:", (IMP)rw_obc_ui_state, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:chargeLimit:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_limit, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:isMaxChargeLimited:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_mcl, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:asDesktopDevice:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_desktop, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngagedAsDesktopDevice:chargingOverrideAllowed:withError:", (IMP)rw_obc_engaged_as_desktop, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngagedAsDesktopDeviceWithHandler:", (IMP)rw_obc_engaged_two_bool_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngagedOrChargeLimitedWithHandler:", (IMP)rw_obc_engaged_two_bool_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "isOBCEngaged:", (IMP)rw_obc_no_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "legacy_client_isOBCEngagedWithHandler:", (IMP)rw_obc_supported_no_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "fullChargeDeadline:", (IMP)rw_obc_nil_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "fullChargeDeadlineWithHandler:", (IMP)rw_obc_nil_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "cecFullChargeDeadline:", (IMP)rw_obc_nil_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "cecFullChargeDeadlineWithHandler:", (IMP)rw_obc_nil_handler, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "status", (IMP)rw_obc_empty_dict, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "powerLogStatus", (IMP)rw_obc_empty_dict, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "getDEoCPredictions:", (IMP)rw_obc_empty_dict_err, NULL) ? 1 : 0;
-            n += rw_bh_hook_inst_method(obcCls, "lastUsedLeewayWithError:", (IMP)rw_obc_zero_num_err, NULL) ? 1 : 0;
-            rw_bh_log("hooked PowerUISmartChargeClient (%d methods, local OBC/MCL persistence)", n);
+        if (obcCls != Nil) {
+            if (__sync_bool_compare_and_swap(&g_bh_hooked_obc, 0, 1)) {
+                rw_bh_install_powerui_hooks(obcCls, true);
+            } else {
+                rw_bh_ensure_powerui_hooks(obcCls);
+            }
         }
     }
     if (!__atomic_load_n(&g_bh_hooked_powerlog, __ATOMIC_ACQUIRE) && rw_bh_powerlog_absent()) {
@@ -1780,6 +1881,7 @@ rw_battery_health_init(void)
     if (access(RW_BH_DISABLE_FLAG, F_OK) == 0) {
         return;
     }
+    rw_obc_seed_from_bootargs();
     rw_bh_try_install_hooks();
     [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
                                                       object:nil

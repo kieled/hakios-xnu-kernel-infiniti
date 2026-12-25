@@ -7749,15 +7749,15 @@ gen8_set_perf_level(uint32_t perf_idx)
 	return ok;
 }
 
-#define GPU_GOV_MS                20u
+#define GPU_GOV_MS                16u
 #define GPU_GOV_IDLE_MS           600u
-#define GPU_GOV_BOOST_MS          150u
-#define GPU_GOV_BOOST_IDX         8u    /* 461 MHz on SM8850 Bin 1 */
-#define GPU_GOV_WAKE_IDX          6u    /* 382 MHz on wake from idle_sleep */
-#define GPU_GOV_DOWN_HYST         3u    /* 3 ticks (60 ms) before stepping down */
-#define GPU_GOV_THERMAL_START     12u   /* ignore mild CPU-driven thermal steps 0..11 */
+#define GPU_GOV_BOOST_MS          200u
+#define GPU_GOV_BOOST_IDX         11u   /* 646 MHz on SM8850 Bin 1 */
+#define GPU_GOV_WAKE_IDX          9u    /* 500 MHz on wake from idle_sleep */
+#define GPU_GOV_DOWN_HYST         8u    /* 8 ticks (~128 ms at 16 ms) before stepping down */
+#define GPU_GOV_THERMAL_START     7u    /* ~35% of 20: begin GPU thermal capping alongside CPU braking */
 #define GPU_GOV_THERMAL_CRIT      18u   /* critical thermal: allow dropping below active floor */
-#define GPU_GOV_THERMAL_FLOOR_IDX 11u   /* 646 MHz active floor while th_s < GPU_GOV_THERMAL_CRIT */
+#define GPU_GOV_THERMAL_FLOOR_IDX 8u    /* 461 MHz active floor while th_s < GPU_GOV_THERMAL_CRIT */
 
 void hakios_gpu_boost(void);
 
@@ -7771,10 +7771,10 @@ hakios_gpu_boost(void)
 }
 
 /*
- * Compute the thermal-capped GPU OPP ceiling. Global thermal step th_s is driven primarily by CPU
- * hotspots; keep GPU unthrottled on mild steps (0..11 when th_of >= 20, or proportionally ~60% when
- * th_of < 20), scale from start..th_of with an active floor at idx 11 (~646 MHz on SM8850) unless
- * thermal reaches critical (step >= 18 when th_of >= 20, or ~90% when th_of < 20).
+ * Compute the thermal-capped GPU OPP ceiling. Begin stepping the GPU ceiling down smoothly at ~35%
+ * of th_of (step 7 of 20, or step 4 of 11 when narrowed by scmi_max/scmi_prime_max) down to an
+ * active floor at idx 8 (~461 MHz on SM8850 Bin 1), lifting that floor below critical thermal
+ * (step >= 18 when th_of >= 20, or ~90% when th_of < 20).
  */
 static uint32_t
 gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, uint32_t th_of, uint32_t th_g)
@@ -7783,7 +7783,7 @@ gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, uint32_t 
 
 	if (th_of != 0) {
 		uint32_t start = th_of >= 20u ? GPU_GOV_THERMAL_START :
-		    MIN(th_of, MAX(1u, (th_of * 60u + 50u) / 100u));
+		    MIN(th_of, MAX(1u, (th_of * 35u + 50u) / 100u));
 		uint32_t crit = th_of >= 20u ? GPU_GOV_THERMAL_CRIT :
 		    MIN(th_of, MAX(start + 1u, (th_of * 90u + 50u) / 100u));
 
