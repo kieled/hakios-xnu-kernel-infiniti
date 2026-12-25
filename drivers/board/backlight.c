@@ -73,6 +73,7 @@
 #include "backlight_core.h"
 #include "colour_core.h"
 #include "board.h"
+#include "cache.h"
 #include "log.h"
 
 #define say hakios_say
@@ -994,7 +995,7 @@ hakios_display_colour(const int64_t matrix[9])
 		}
 		wr(block, neutral ? 0u : 1u);
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	/* taken at the start of the next frame the display sends the panel; preserve any pending pipe flush bits */
 	wr(ctl0 + DD_CTL_DSPP_FLUSH(0), DD_DSPP_PCC);
 	wr(ctl0 + DD_CTL_DSPP_FLUSH(1), DD_DSPP_PCC);
