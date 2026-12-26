@@ -238,16 +238,29 @@ int ufshc_switch_in(bool prove __unused) { switched_in++; if (while_switching_in
 int ufshc_switch_out(const char *why __unused) { switched_out++; return 0; }
 bool ufshc_list_in(void) { return list_in; }
 #define DARWIN_ON_ITS_UNIT 0x100000ull         /* (where darwin begins on its unit, as a GPT would say) */
-static unsigned ro_latched_calls, native_writes, native_syncs, windows_set_calls, writes_enable_calls;
+static unsigned ro_latched_calls, native_writes, native_syncs, windows_set_calls, writes_enable_calls, writes_enable_true_calls;
 static uint64_t native_write_bytes, stub_write_refused;
 static bool stub_ro_latched, stub_writes_enabled, stub_native_write_ok, stub_readback_corrupt;
+static int stub_write_io_error, stub_flush_io_error, stub_media_publish_error;
 static struct ufshc_window stub_win[16];
 static uint32_t stub_win_n;
-#define STUB_WRITTEN_MAX 16
+#define STUB_WRITTEN_MAX 512
 static uint8_t stub_written_buf[STUB_WRITTEN_MAX][4096];
 static uint64_t stub_written_lba[STUB_WRITTEN_MAX];
+static uint8_t stub_written_lun[STUB_WRITTEN_MAX];
 static uint32_t stub_written_n;
 static int (*stub_native_read_fn)(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
+
+static const uint8_t *
+stub_find_written(uint8_t lun, uint64_t lba)
+{
+	for (uint32_t i = stub_written_n; i-- > 0;) {
+		if (stub_written_lun[i] == lun && stub_written_lba[i] == lba) {
+			return stub_written_buf[i];
+		}
+	}
+	return NULL;
+}
 
 int
 ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
@@ -256,16 +269,29 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 	if (native_error != 0) {
 		return native_error;
 	}
-	if (len == 4096) {
-		for (uint32_t i = stub_written_n; i-- > 0;) {
-			if (offset == stub_written_lba[i] * 4096) {
-				memcpy(dst, stub_written_buf[i], 4096);
+	if (offset % 4096 == 0 && len % 4096 == 0 && len > 0) {
+		for (uint64_t at = 0; at < len; at += 4096) {
+			uint64_t lba = (offset + at) / 4096;
+			const uint8_t *w = stub_find_written(lun, lba);
+
+			if (w != NULL) {
+				memcpy(dst + at, w, 4096);
 				if (stub_readback_corrupt) {
-					dst[0] ^= 0xff;
+					dst[at] ^= 0xff;
 				}
-				return 0;
+			} else if (stub_native_read_fn != NULL) {
+				int err = stub_native_read_fn(lun, offset + at, dst + at, 4096);
+
+				if (err != 0) {
+					return err;
+				}
+			} else {
+				for (uint64_t i = 0; i < 4096; i++) {
+					dst[at + i] = made_up(2, offset + at - DARWIN_ON_ITS_UNIT + i);
+				}
 			}
 		}
+		return 0;
 	}
 	if (stub_native_read_fn != NULL) {
 		return stub_native_read_fn(lun, offset, dst, len);
@@ -326,6 +352,9 @@ void
 ufshc_writes_enable(bool on)
 {
 	writes_enable_calls++;
+	if (on) {
+		writes_enable_true_calls++;
+	}
 	stub_writes_enabled = on && !stub_ro_latched && stub_win_n > 0;
 }
 bool ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64_t end __unused) { return false; }
@@ -381,12 +410,35 @@ ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
 		stub_write_refused++;
 		return EPERM;
 	}
+	if (stub_write_io_error != 0) {
+		return stub_write_io_error;
+	}
 	native_writes++;
 	native_write_bytes += blocks * 4096;
-	if (blocks == 1 && src != NULL && stub_written_n < STUB_WRITTEN_MAX) {
-		memcpy(stub_written_buf[stub_written_n], src, 4096);
-		stub_written_lba[stub_written_n] = lba;
-		stub_written_n++;
+	if (src != NULL) {
+		for (uint64_t b = 0; b < blocks; b++) {
+			uint64_t blba = lba + b;
+			uint32_t slot = stub_written_n;
+
+			for (uint32_t j = 0; j < stub_written_n; j++) {
+				if (stub_written_lun[j] == lun && stub_written_lba[j] == blba) {
+					slot = j;
+					break;
+				}
+			}
+			if (slot == stub_written_n) {
+				if (stub_written_n >= STUB_WRITTEN_MAX) {
+					failures++;
+					fprintf(stderr, "FAIL %s:%d: stub_written_buf overflow (%u >= %u)\n",
+					    __FILE__, __LINE__, stub_written_n, STUB_WRITTEN_MAX);
+					return ENOSPC;
+				}
+				stub_written_n++;
+			}
+			memcpy(stub_written_buf[slot], src + b * 4096, 4096);
+			stub_written_lba[slot] = blba;
+			stub_written_lun[slot] = lun;
+		}
 	}
 	return 0;
 }
@@ -399,13 +451,33 @@ ufshc_sync(uint8_t lun __unused)
 	if (!stub_writes_enabled) {
 		return EPERM;
 	}
+	if (stub_flush_io_error != 0) {
+		return stub_flush_io_error;
+	}
 	native_syncs++;
 	return 0;
 }
 int ufshc_flush(uint8_t lun) { return ufshc_sync(lun); }
 /* Settings' disk0 (BoardMedia.cpp) and the data volume's last commit (fs/apfs/apfs_rw.c): neither is here */
-static unsigned apfs_sync_calls;
-int hakios_media_publish(const char *bsd_name __unused, uint64_t bytes __unused, uint32_t block_size __unused, int major __unused, int minor __unused) { return 0; }
+static unsigned apfs_sync_calls, media_pub_calls;
+static char media_pub_name[32];
+static uint64_t media_pub_bytes;
+static uint32_t media_pub_bs;
+static int media_pub_major, media_pub_minor;
+int
+hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, int major, int minor)
+{
+	media_pub_calls++;
+	if (stub_media_publish_error != 0) {
+		return stub_media_publish_error;
+	}
+	snprintf(media_pub_name, sizeof(media_pub_name), "%s", bsd_name ? bsd_name : "");
+	media_pub_bytes = bytes;
+	media_pub_bs = block_size;
+	media_pub_major = major;
+	media_pub_minor = minor;
+	return 0;
+}
 void apfs_rw_sync_all(void) { apfs_sync_calls++; }
 
 static void
@@ -1542,11 +1614,22 @@ gpt_put_entry(uint8_t *arr, uint32_t idx, uint32_t esz, const char *name, uint64
 	}
 }
 
+static uint8_t sim_gpt_hdr[4096];
+static uint8_t sim_gpt_arr[4096 * 4];
+static uint8_t sim_lp_block[16384];
+static uint64_t sim_lp_lun_lba;
+static uint64_t sim_ext0_lba;
+static bool sim_good_magic = true;
+
 static void
 gpt_build_header(uint8_t *hdr, uint32_t hsz, uint64_t part_lba, uint32_t num_entries, uint32_t entry_size)
 {
-	uint32_t crc;
+	uint32_t crc, arr_crc = 0;
 
+	if (num_entries <= 256 && entry_size <= 4096 &&
+	    (uint64_t)num_entries * entry_size <= sizeof(sim_gpt_arr)) {
+		arr_crc = crc32(0, sim_gpt_arr, (size_t)((uint64_t)num_entries * entry_size));
+	}
 	memset(hdr, 0, 4096);
 	memcpy(hdr, "EFI PART", 8);
 	put_le32(hdr + 8, 0x00010000u);
@@ -1555,16 +1638,10 @@ gpt_build_header(uint8_t *hdr, uint32_t hsz, uint64_t part_lba, uint32_t num_ent
 	put_le64(hdr + 72, part_lba);
 	put_le32(hdr + 80, num_entries);
 	put_le32(hdr + 84, entry_size);
+	put_le32(hdr + 88, arr_crc);
 	crc = crc32(0, hdr, hsz <= 4096 ? hsz : 92);
 	put_le32(hdr + 16, crc);
 }
-
-static uint8_t sim_gpt_hdr[4096];
-static uint8_t sim_gpt_arr[4096 * 4];
-static uint8_t sim_lp_block[16384];
-static uint64_t sim_lp_lun_lba;
-static uint64_t sim_ext0_lba;
-static bool sim_good_magic = true;
 
 static int
 sim_lun0_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
@@ -1632,6 +1709,22 @@ gpt_find_lun0_valid_and_rejects(void)
 	sim_gpt_hdr[16] ^= 0x01;
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "bad CRC32 rejected");
 
+	/* Corrupt partition entry array byte (header CRC32 valid, array CRC32 mismatch) */
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+	sim_gpt_arr[128 * 2 + 17] ^= 0x80;
+	mlba = mblks = dlba = dblks = 0;
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "corrupt GPT partition array byte rejected");
+	CHECK(mlba == 0 && mblks == 0 && dlba == 0 && dblks == 0, "fail-closed: outputs not populated on array CRC32 mismatch");
+	CHECK(logged("bad GPT partition entry array CRC32"), "logged array CRC32 mismatch: %s", log_text);
+	sim_gpt_arr[128 * 2 + 17] ^= 0x80;
+
+	/* Corrupt PartitionEntryArrayCRC32 field with recomputed valid header CRC32 */
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+	sim_gpt_hdr[88] ^= 0x01;
+	memset(sim_gpt_hdr + 16, 0, 4);
+	put_le32(sim_gpt_hdr + 16, crc32(0, sim_gpt_hdr, 92));
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "corrupt header PartitionEntryArrayCRC32 rejected");
+
 	/* Bad header_size (< 92) */
 	gpt_build_header(sim_gpt_hdr, 64, 2, 16, 128);
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "header_size < 92 rejected");
@@ -1644,19 +1737,22 @@ gpt_find_lun0_valid_and_rejects(void)
 	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 64);
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "entry_size < 128 rejected");
 
-	/* Restore valid header, mutate partition ranges: start==0, end<start, 64-bit overflow, overlap */
-	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+	/* Restore valid header, mutate partition ranges (recomputing valid array+header CRC32 each time) */
 	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 0, 100);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "first_lba==0 rejected");
 
 	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 1000, 999);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "last_lba < first_lba rejected");
 
 	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 1000, 17383);
 	gpt_put_entry(sim_gpt_arr, 4, 128, "userdata", 5001964, (UINT64_MAX / 4096) + 10);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "64-bit byte overflow rejected");
 
 	gpt_put_entry(sim_gpt_arr, 4, 128, "userdata", 15000, 30000);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
 	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "overlapping metadata/userdata rejected");
 
 	stub_native_read_fn = NULL;
@@ -1841,6 +1937,631 @@ native_gpt_dsu_dryrun_and_scratch_e2e(void)
 	stub_native_read_fn = NULL;
 }
 
+/* ---- M7.3-A: Native LUN 0 GPT dual-partition DSU /private/var (userdata_gsi) tests ---- */
+
+static uint8_t sim_lp_block2[16384];
+static uint64_t sim_lp_lun_lba2;
+static uint64_t sim_sys_lba0, sim_var_lba0;
+static uint8_t sim_sys_blk0[4096], sim_var_blk0[4096];
+
+struct sim_lp_ext_spec {
+	uint64_t sector_off;            /* 512B sector offset inside userdata */
+	uint64_t sector_cnt;            /* 512B sector count */
+};
+
+static void
+sim_build_dual_dsu_lp(uint8_t *dst_lp, const struct sim_lp_ext_spec *sys_ex, uint32_t sys_n,
+    const struct sim_lp_ext_spec *var_ex, uint32_t var_n)
+{
+	uint8_t *p = dst_lp;
+	uint8_t *h = p + 4096;
+	uint8_t *t = h + 128;
+	uint32_t total_ex = sys_n + var_n;
+	uint32_t num_parts = (sys_n > 0 ? 1u : 0u) + (var_n > 0 ? 1u : 0u);
+	uint32_t part_idx = 0, ext_idx = 0;
+
+	memset(dst_lp, 0, 16384);
+	put_le32(p, UFS_LP_GEOMETRY);
+	put_le32(h, UFS_LP_HEADER);
+	put_le32(h + 8, 128);
+	put_le32(h + 44, num_parts * 52 + total_ex * 24);
+	put_le32(h + 80, 0);            /* partitions offset */
+	put_le32(h + 84, num_parts);    /* num partitions */
+	put_le32(h + 88, 52);           /* partition entry size */
+	put_le32(h + 92, num_parts * 52); /* extents offset */
+	put_le32(h + 96, total_ex);     /* num extents */
+	put_le32(h + 100, 24);          /* extent entry size */
+
+	if (sys_n > 0) {
+		uint8_t *pe = t + part_idx * 52;
+
+		memcpy(pe, "system_gsi", sizeof("system_gsi"));
+		put_le32(pe + 40, ext_idx);
+		put_le32(pe + 44, sys_n);
+		for (uint32_t i = 0; i < sys_n; i++) {
+			uint8_t *e = t + num_parts * 52 + (ext_idx + i) * 24;
+
+			put_le64(e, sys_ex[i].sector_cnt);
+			put_le32(e + 8, 0);
+			put_le64(e + 12, sys_ex[i].sector_off);
+			put_le32(e + 20, 0);
+		}
+		part_idx++;
+		ext_idx += sys_n;
+	}
+	if (var_n > 0) {
+		uint8_t *pe = t + part_idx * 52;
+
+		memcpy(pe, "userdata_gsi", sizeof("userdata_gsi"));
+		put_le32(pe + 40, ext_idx);
+		put_le32(pe + 44, var_n);
+		for (uint32_t i = 0; i < var_n; i++) {
+			uint8_t *e = t + num_parts * 52 + (ext_idx + i) * 24;
+
+			put_le64(e, var_ex[i].sector_cnt);
+			put_le32(e + 8, 0);
+			put_le64(e + 12, var_ex[i].sector_off);
+			put_le32(e + 20, 0);
+		}
+	}
+}
+
+static uint8_t
+sim_dsu_var_byte(uint64_t lba, uint64_t byte_in_blk)
+{
+	return (uint8_t)((lba * 37 + byte_in_blk * 13 + 0x5a) & 0xff);
+}
+
+static int
+sim_dsu_var_read_fn(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	if (lun != 0 || len == 0) {
+		return EIO;
+	}
+	for (uint64_t i = 0; i < len; ) {
+		uint64_t cur = offset + i;
+		uint64_t lba = cur / 4096;
+		uint64_t in = cur % 4096;
+		uint64_t take = MIN(4096 - in, len - i);
+		const uint8_t *w = stub_find_written(lun, lba);
+		uint8_t blk[4096];
+
+		if (w != NULL) {
+			memcpy(dst + i, w + in, (size_t)take);
+		} else {
+			if (lba == 1) {
+				memcpy(blk, sim_gpt_hdr, 4096);
+			} else if (lba >= 2 && lba < 6) {
+				memcpy(blk, sim_gpt_arr + (lba - 2) * 4096, 4096);
+			} else if (sim_lp_lun_lba != 0 && lba >= sim_lp_lun_lba && lba < sim_lp_lun_lba + 4) {
+				memcpy(blk, sim_lp_block + (lba - sim_lp_lun_lba) * 4096, 4096);
+			} else if (sim_lp_lun_lba2 != 0 && lba >= sim_lp_lun_lba2 && lba < sim_lp_lun_lba2 + 4) {
+				memcpy(blk, sim_lp_block2 + (lba - sim_lp_lun_lba2) * 4096, 4096);
+			} else if (sim_sys_lba0 != 0 && lba == sim_sys_lba0) {
+				memcpy(blk, sim_sys_blk0, 4096);
+			} else if (sim_var_lba0 != 0 && lba == sim_var_lba0) {
+				memcpy(blk, sim_var_blk0, 4096);
+			} else {
+				for (uint64_t b = 0; b < 4096; b++) {
+					blk[b] = sim_dsu_var_byte(lba, b);
+				}
+			}
+			memcpy(dst + i, blk + in, (size_t)take);
+		}
+		i += take;
+	}
+	return 0;
+}
+
+static void
+sim_dsu_var_setup_gpt(uint64_t meta_first, uint64_t meta_last, uint64_t data_first, uint64_t data_last)
+{
+	memset(sim_gpt_arr, 0, sizeof(sim_gpt_arr));
+	gpt_put_entry(sim_gpt_arr, 0, 128, "metadata", meta_first, meta_last);
+	gpt_put_entry(sim_gpt_arr, 1, 128, "userdata", data_first, data_last);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+}
+
+/* Dual-partition lp_metadata (system_gsi + userdata_gsi) + ownership magic guards (positive & negative) */
+static void
+dsu_var_dual_lp_and_magic_guards(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned c = which ? (unsigned)atoi(which) : 0;
+	static const struct sim_lp_ext_spec sys_ex[1] = { { 100000ULL * 8, 16ULL * 8 } };
+	static const struct sim_lp_ext_spec var_ex[2] = {
+		{ 500000ULL * 8, 8ULL * 8 },
+		{ 600000ULL * 8, 8ULL * 8 },
+	};
+	const uint64_t data_first = 5001964ULL;
+	uint8_t dummy[4096];
+
+	sim_dsu_var_setup_gpt(1000, 1127, data_first, 61848570ULL);
+	sim_lp_lun_lba = 1010;
+	sim_lp_lun_lba2 = (c == 1) ? 1050 : 0;
+	sim_build_dual_dsu_lp(sim_lp_block, sys_ex, 1, var_ex, 2);
+	if (sim_lp_lun_lba2 != 0) {
+		memcpy(sim_lp_block2, sim_lp_block, sizeof(sim_lp_block));
+	}
+	sim_sys_lba0 = data_first + 100000ULL;
+	sim_var_lba0 = data_first + 500000ULL;
+	memset(sim_sys_blk0, 0, sizeof(sim_sys_blk0));
+	memset(sim_var_blk0, 0, sizeof(sim_var_blk0));
+
+	switch (c) {
+	case 0: /* Positive: HAKIOS-DSU-OP15\0 + HAKIOS-VAR-INIT0 (var_apfs=1) */
+		memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+		memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	case 1: /* Positive: NXSB + NXSB with identical second lp_metadata copy (var_apfs=format) */
+		memcpy(sim_sys_blk0 + 32, "NXSB", 4);
+		memcpy(sim_var_blk0 + 32, "NXSB", 4);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=format");
+		break;
+	case 2: /* Positive: HAKIOS-DSU-OP15\0 + NXSB */
+		memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+		memcpy(sim_var_blk0 + 32, "NXSB", 4);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	case 3: /* Negative: Android GSI ext4 in system_gsi */
+		sim_sys_blk0[1080] = 0x53;
+		sim_sys_blk0[1081] = 0xef;
+		memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	case 4: /* Negative: zeroed system_gsi block 0 */
+		memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	case 5: /* Negative: Android ext4 in userdata_gsi */
+		memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+		sim_var_blk0[1080] = 0x53;
+		sim_var_blk0[1081] = 0xef;
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	case 6: /* Negative: zeroed userdata_gsi block 0 */
+		memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	case 7: /* Negative: system_gsi missing NUL terminator in byte 15 */
+		memcpy(sim_sys_blk0, "HAKIOS-DSU-OP15X", 16);
+		memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	default: /* Negative: userdata_gsi off-by-1 magic */
+		memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+		memcpy(sim_var_blk0, "HAKIOS-VAR-INIT1", 16);
+		loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+		break;
+	}
+
+	board = "phone-cmd";            /* !UFS_OWN (same as OnePlus 15 infiniti) */
+	/* On cases != 2, mirror OnePlus 15's GPT (no "darwin" partition) so ufs_dsu_var_setup() publishes disk0 */
+	if (c != 2) {
+		snprintf(page->part[DARWIN].name, sizeof(page->part[DARWIN].name), "vendor_boot");
+		page->write_part_plus_one = 0;
+	}
+	native_error = 0;
+	stub_native_read_fn = sim_dsu_var_read_fn;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	/* Undo init's belt-and-suspenders RO latch (since stub ufshc_probe returns false) and simulate native LUN 0 active */
+	stub_ro_latched = false;
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	if (c <= 2) {
+		uint32_t bs = 0, wr = 0;
+		uint64_t cnt = 0;
+		int req_err;
+
+		CHECK(ufs_var_dsu_on && ufs_nwr_on && !ufs_ro_latched && !stub_ro_latched,
+		    "case %u: DSU var active (var_dsu=%u nwr=%u ro=%u)", c, ufs_var_dsu_on, ufs_nwr_on, ufs_ro_latched);
+		CHECK(ufs_write_part == -1, "case %u: ufs_write_part stays -1 (%d)", c, ufs_write_part);
+		CHECK(windows_set_calls == 1 && ufshc_can_write(), "case %u: sealed write-once on LUN 0", c);
+		CHECK(ufs_var_bytes() == 16ULL * 4096, "case %u: var_bytes == 64 KiB (%llu)", c, (unsigned long long)ufs_var_bytes());
+		CHECK(ufs_is_var(makedev(ufs_bmajor, UFS_VAR_MINOR)) && ufs_is_var(makedev(ufs_cmajor, UFS_VAR_MINOR)),
+		    "case %u: UFS_VAR_MINOR recognized", c);
+		if (c != 2) {
+			CHECK(media_pub_calls == 1 && strcmp(media_pub_name, "disk0") == 0 &&
+			    media_pub_bytes == 16ULL * 4096 && media_pub_bs == 4096 && media_pub_minor == (int)UFS_VAR_MINOR,
+			    "case %u: IOMedia disk0 published for UFS_VAR_MINOR (calls=%u name=%s bytes=%llu minor=%d)",
+			    c, media_pub_calls, media_pub_name, (unsigned long long)media_pub_bytes, media_pub_minor);
+		} else {
+			/* Case 2 kept GPT "darwin" so disk0 was already published once and not duplicated */
+			CHECK(media_pub_calls == 1 && media_pub_minor == DARWIN,
+			    "case 2: existing GPT darwin disk0 not duplicated (calls=%u minor=%d)", media_pub_calls, media_pub_minor);
+		}
+		CHECK(fake_disk_open("ufs_darwin_var", FREAD | FWRITE) == 0 &&
+		    fake_dev_open("rufs_darwin_var", FREAD | FWRITE) == 0, "case %u: var block & char devices open RW", c);
+		CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCGETBLOCKSIZE, &bs) == 0 && bs == 4096, "case %u: bs=4096", c);
+		CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCGETBLOCKCOUNT, &cnt) == 0 && cnt == 16, "case %u: cnt=16", c);
+		CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCISWRITABLE, &wr) == 0 && wr == 1, "case %u: writable=1", c);
+		CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCSYNCHRONIZECACHE, NULL) == 0 && native_syncs == 1,
+		    "case %u: DKIOCSYNCHRONIZECACHE calls ufshc_flush(0)", c);
+		/* No other /dev/ufs_* or /dev/rufs_* may open for write, and mailbox BLOCK_OP_WRITE is blocked on !UFS_OWN */
+		CHECK(fake_disk_open(c != 2 ? "ufs_vendor_boot" : "ufs_darwin", FREAD | FWRITE) == EROFS &&
+		    fake_dev_open(c != 2 ? "rufs_vendor_boot" : "rufs_darwin", FREAD | FWRITE) == EROFS &&
+		    fake_dev_open("rufs_super", FREAD | FWRITE) == EROFS, "case %u: other devices stay RO", c);
+		memset(dummy, 0xaa, sizeof(dummy));
+		lck_mtx_lock(&ufs_lock);
+		req_err = ufs_request(BLOCK_OP_WRITE, DARWIN, WRITE_FIRST, 1, NULL, dummy);
+		lck_mtx_unlock(&ufs_lock);
+		CHECK(req_err == EPERM && writes_asked == 0, "case %u: ufs_request(BLOCK_OP_WRITE) refused on !UFS_OWN", c);
+		CHECK(logged("sealed write-once on LUN 0"), "case %u: startup log printed: %s", c, log_text);
+	} else {
+		CHECK(!ufs_var_dsu_on && !ufs_nwr_on && ufs_ro_latched && stub_ro_latched,
+		    "case %u: bad magic failed closed to RO (var_dsu=%u ro=%u)", c, ufs_var_dsu_on, ufs_ro_latched);
+		CHECK(windows_set_calls == 0 && !ufshc_can_write() && native_writes == 0 && writes_asked == 0,
+		    "case %u: 0 seals and 0 writes", c);
+		CHECK(fake_disk_open("ufs_darwin_var", FREAD) == -1 && fake_dev_open("rufs_darwin_var", FREAD) == -1,
+		    "case %u: /dev/ufs_darwin_var not published", c);
+		CHECK(media_pub_calls == 0, "case %u: disk0 not published", c);
+	}
+	stub_native_read_fn = NULL;
+}
+
+/* Rejects overlapping system_gsi/userdata_gsi, internal overlap, unaligned extent, OOB extent, and conflicting lp copies */
+static void
+dsu_var_rejects_bad_extents(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned c = which ? (unsigned)atoi(which) : 0;
+	const uint64_t data_first = 5001964ULL;
+	const uint64_t data_blks = 1000000ULL;
+	struct sim_lp_ext_spec sys_ex[2];
+	struct sim_lp_ext_spec var_ex[2];
+	uint32_t sys_n = 1, var_n = 2;
+
+	sim_dsu_var_setup_gpt(1000, 1127, data_first, data_first + data_blks - 1);
+	sim_lp_lun_lba = 1010;
+	sim_lp_lun_lba2 = 0;
+
+	/* Default valid extents before per-case fault injection */
+	sys_ex[0] = (struct sim_lp_ext_spec){ 100000ULL * 8, 16ULL * 8 };
+	var_ex[0] = (struct sim_lp_ext_spec){ 500000ULL * 8, 8ULL * 8 };
+	var_ex[1] = (struct sim_lp_ext_spec){ 600000ULL * 8, 8ULL * 8 };
+
+	switch (c) {
+	case 0: /* Overlap between system_gsi and userdata_gsi */
+		var_ex[1] = (struct sim_lp_ext_spec){ 100008ULL * 8, 16ULL * 8 };
+		break;
+	case 1: /* Internal overlap inside userdata_gsi */
+		var_ex[1] = (struct sim_lp_ext_spec){ 500004ULL * 8, 8ULL * 8 };
+		break;
+	case 2: /* Unaligned userdata_gsi extent (not 4K-aligned: sector_off % 8 != 0) */
+		var_ex[1] = (struct sim_lp_ext_spec){ 600000ULL * 8 + 4, 8ULL * 8 };
+		break;
+	case 3: /* Out-of-bounds userdata_gsi extent (exceeds userdata GPT size) */
+		var_ex[1] = (struct sim_lp_ext_spec){ (data_blks - 4) * 8, 8ULL * 8 };
+		break;
+	default: /* Conflicting second lp_metadata copy in metadata partition */
+		sim_lp_lun_lba2 = 1050;
+		break;
+	}
+
+	sim_build_dual_dsu_lp(sim_lp_block, sys_ex, sys_n, var_ex, var_n);
+	if (c == 4) {
+		struct sim_lp_ext_spec var_ex_alt[2] = {
+			{ 500000ULL * 8, 8ULL * 8 },
+			{ 700000ULL * 8, 8ULL * 8 },
+		};
+		sim_build_dual_dsu_lp(sim_lp_block2, sys_ex, sys_n, var_ex_alt, 2);
+	}
+	sim_sys_lba0 = data_first + (sys_ex[0].sector_off / 8);
+	sim_var_lba0 = data_first + (var_ex[0].sector_off / 8);
+	memset(sim_sys_blk0, 0, sizeof(sim_sys_blk0));
+	memset(sim_var_blk0, 0, sizeof(sim_var_blk0));
+	memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+	memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+
+	loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+	board = "phone-cmd";
+	native_error = 0;
+	stub_native_read_fn = sim_dsu_var_read_fn;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	stub_ro_latched = false;
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	CHECK(!ufs_var_dsu_on && !ufs_nwr_on && ufs_ro_latched && stub_ro_latched,
+	    "case %u: bad extent rejected & RO latched (var_dsu=%u ro=%u log=%s)", c, ufs_var_dsu_on, ufs_ro_latched, log_text);
+	CHECK(windows_set_calls == 0 && !ufshc_can_write() && native_writes == 0 && writes_asked == 0,
+	    "case %u: 0 seals and 0 writes", c);
+	CHECK(fake_disk_open("ufs_darwin_var", FREAD) == -1 && fake_dev_open("rufs_darwin_var", FREAD) == -1,
+	    "case %u: no var devices published", c);
+	stub_native_read_fn = NULL;
+}
+
+/* Non-monotonic out-of-LBA-order userdata_gsi extents: sorting, sealing, binary-search bounds, multi-extent R/W & RMW */
+static void
+dsu_var_multi_extent_rw_and_sort(void)
+{
+	const uint64_t data_first = 5001964ULL;
+	static const struct sim_lp_ext_spec sys_ex[1] = { { 100000ULL * 8, 4ULL * 8 } };
+	/* Logical order has physical LBAs intentionally out-of-order: +900000, +600000, +750000, +650000 */
+	static const struct sim_lp_ext_spec var_ex[4] = {
+		{ 900000ULL * 8, 4ULL * 8 },    /* logical blocks 0..3 */
+		{ 600000ULL * 8, 4ULL * 8 },    /* logical blocks 4..7 */
+		{ 750000ULL * 8, 4ULL * 8 },    /* logical blocks 8..11 */
+		{ 650000ULL * 8, 4ULL * 8 },    /* logical blocks 12..15 */
+	};
+	static uint8_t wbuf[10 * 4096], rbuf[16 * 4096], rmw_buf[4096], rmw_chk[4096];
+	size_t done = 0, resid = 0;
+
+	sim_dsu_var_setup_gpt(1000, 1127, data_first, 61848570ULL);
+	sim_lp_lun_lba = 1010;
+	sim_lp_lun_lba2 = 0;
+	sim_build_dual_dsu_lp(sim_lp_block, sys_ex, 1, var_ex, 4);
+	sim_sys_lba0 = data_first + 100000ULL;
+	sim_var_lba0 = data_first + 900000ULL;
+	memset(sim_sys_blk0, 0, sizeof(sim_sys_blk0));
+	memset(sim_var_blk0, 0, sizeof(sim_var_blk0));
+	memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+	memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+
+	loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+	board = "phone-cmd";
+	native_error = 0;
+	stub_native_read_fn = sim_dsu_var_read_fn;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	stub_ro_latched = false;
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	CHECK(ufs_var_dsu_on && windows_set_calls == 1 && stub_win_n == 4, "4 windows sealed: win_n=%u", stub_win_n);
+	/* Verify physical LBAs were sorted strictly ascending before sealing */
+	CHECK(stub_win[0].lun == 0 && stub_win[0].first == data_first + 600000ULL && stub_win[0].blocks == 4, "w[0] sorted +600000");
+	CHECK(stub_win[1].lun == 0 && stub_win[1].first == data_first + 650000ULL && stub_win[1].blocks == 4, "w[1] sorted +650000");
+	CHECK(stub_win[2].lun == 0 && stub_win[2].first == data_first + 750000ULL && stub_win[2].blocks == 4, "w[2] sorted +750000");
+	CHECK(stub_win[3].lun == 0 && stub_win[3].first == data_first + 900000ULL && stub_win[3].blocks == 4, "w[3] sorted +900000");
+
+	/* Whitelist checks: accept inside extents, reject gaps, system_gsi, and other LUNs */
+	CHECK(ufshc_write_check(stub_win, stub_win_n, 0, data_first + 600000ULL, 4) == 0, "inside ext1 ok");
+	CHECK(ufshc_write_check(stub_win, stub_win_n, 0, data_first + 900003ULL, 1) == 0, "last block ext0 ok");
+	CHECK(ufshc_write_check(stub_win, stub_win_n, 0, data_first + 600004ULL, 1) == EPERM, "gap after ext1 refused");
+	CHECK(ufshc_write_check(stub_win, stub_win_n, 0, data_first + 100000ULL, 1) == EPERM, "system_gsi refused");
+	CHECK(ufshc_write_check(stub_win, stub_win_n, 1, data_first + 600000ULL, 1) == EPERM, "LUN 1 refused");
+
+	/* Multi-extent char write: 10 blocks from logical block 2 -> spans ext0 [2..3], ext1 [0..3], ext2 [0..3] */
+	for (size_t i = 0; i < sizeof(wbuf); i++) {
+		wbuf[i] = (uint8_t)((i * 29 + (i >> 12) * 17 + 3) & 0xff);
+	}
+	CHECK(fake_dev_pwrite("rufs_darwin_var", wbuf, sizeof(wbuf), AT(2), &done) == 0 && done == sizeof(wbuf),
+	    "char pwrite spanning 3 extents succeeded: done=%zu", done);
+	CHECK(writes_asked == 0 && native_writes == 3 && native_syncs == 1,
+	    "split into 3 native writes + 1 flush, 0 mailbox writes: nw=%u sync=%u mb=%u",
+	    native_writes, native_syncs, writes_asked);
+
+	/* Read back across extent boundaries via char device (unaligned offset + spanning ext0..ext2) */
+	memset(rbuf, 0, sizeof(rbuf));
+	CHECK(fake_dev_pread("rufs_darwin_var", rbuf, sizeof(wbuf) - 1024, AT(2) + 512, &done) == 0 &&
+	    done == sizeof(wbuf) - 1024 && memcmp(rbuf, wbuf + 512, sizeof(wbuf) - 1024) == 0,
+	    "unaligned char pread across 3 extents matches byte-for-byte");
+
+	/* Block device read across ext0..ext2 */
+	memset(rbuf, 0, sizeof(rbuf));
+	CHECK(fake_disk_read("ufs_darwin_var", 2, rbuf, sizeof(wbuf), &resid) == 0 && resid == 0 &&
+	    memcmp(rbuf, wbuf, sizeof(wbuf)) == 0, "block read across 3 extents matches byte-for-byte");
+
+	/* Block device write spanning ext2 [2..3] -> ext3 [0..1] (4 blocks starting at logical block 10) */
+	for (size_t i = 0; i < 4 * 4096; i++) {
+		wbuf[i] = (uint8_t)((i * 41 + 0x91) & 0xff);
+	}
+	CHECK(fake_disk_write("ufs_darwin_var", 10, wbuf, 4 * 4096, &resid) == 0 && resid == 0,
+	    "block write spanning ext2->ext3 succeeded");
+	CHECK(writes_asked == 0 && native_writes == 5, "2 more native writes (total 5), 0 mailbox writes: nw=%u mb=%u",
+	    native_writes, writes_asked);
+	memset(rbuf, 0, sizeof(rbuf));
+	CHECK(fake_disk_read("ufs_darwin_var", 10, rbuf, 4 * 4096, &resid) == 0 && resid == 0 &&
+	    memcmp(rbuf, wbuf, 4 * 4096) == 0, "block readback of ext2->ext3 matches");
+
+	/* Sub-block RMW write via ufs_var_io() spanning ext1 block 3 -> ext2 block 0 (offset 7*4096 + 512, len 4096) */
+	for (size_t i = 0; i < sizeof(rmw_buf); i++) {
+		rmw_buf[i] = (uint8_t)(0xc0 ^ (i & 0x3f));
+	}
+	CHECK(ufs_var_io(true, 7 * 4096 + 512, rmw_buf, sizeof(rmw_buf)) == 0, "sub-block RMW spanning ext1->ext2 ok");
+	memset(rmw_chk, 0, sizeof(rmw_chk));
+	CHECK(ufs_var_io(false, 7 * 4096 + 512, rmw_chk, sizeof(rmw_chk)) == 0 &&
+	    memcmp(rmw_chk, rmw_buf, sizeof(rmw_buf)) == 0, "sub-block RMW readback matches byte-for-byte");
+
+	/* hakios_ufs_var_flush() routes directly to ufshc_flush(0) */
+	CHECK(hakios_ufs_var_flush() == 0 && native_syncs == 2, "hakios_ufs_var_flush synced LUN 0: syncs=%u", native_syncs);
+	CHECK(writes_asked == 0, "mailbox never touched during entire multi-extent R/W run");
+	stub_native_read_fn = NULL;
+}
+
+/* RO latch default when var_apfs is absent/0, ufs_ro=1, ufs_ro=0 not explicit, ufs_nwr=0, or ufs_scratch_test=1 */
+static void
+dsu_var_ro_latch_defaults(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned c = which ? (unsigned)atoi(which) : 0;
+	static const struct sim_lp_ext_spec sys_ex[1] = { { 100000ULL * 8, 16ULL * 8 } };
+	static const struct sim_lp_ext_spec var_ex[1] = { { 500000ULL * 8, 16ULL * 8 } };
+	const uint64_t data_first = 5001964ULL;
+
+	sim_dsu_var_setup_gpt(1000, 1127, data_first, 61848570ULL);
+	sim_lp_lun_lba = 1010;
+	sim_lp_lun_lba2 = 0;
+	sim_build_dual_dsu_lp(sim_lp_block, sys_ex, 1, var_ex, 1);
+	sim_sys_lba0 = data_first + 100000ULL;
+	sim_var_lba0 = data_first + 500000ULL;
+	memset(sim_sys_blk0, 0, sizeof(sim_sys_blk0));
+	memset(sim_var_blk0, 0, sizeof(sim_var_blk0));
+	memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+	memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+
+	switch (c) {
+	case 0: loader("ufs_nwr=1 ufs_ro=0"); break;
+	case 1: loader("ufs_nwr=1 ufs_ro=0 var_apfs=0"); break;
+	case 2: loader("ufs_nwr=1 ufs_ro=1 var_apfs=1"); break;
+	case 3: loader("ufs_nwr=1 var_apfs=1"); break;
+	case 4: loader("ufs_ro=0 var_apfs=1"); break;
+	default: loader("ufs_nwr=1 ufs_ro=0 var_apfs=1 ufs_scratch_test=1"); break;
+	}
+	board = "phone-cmd";
+	native_error = 0;
+	stub_native_read_fn = sim_dsu_var_read_fn;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	/* Keep stub_ro_latched untouched here to verify init itself latched RO immediately for cases 0..4! */
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	CHECK(!ufs_var_dsu_on, "case %u: ufs_var_dsu_on stayed false", c);
+	CHECK(ufs_ro_latched && stub_ro_latched && ro_latched_calls >= 1,
+	    "case %u: RO latched (ro=%u stub=%u calls=%u)", c, ufs_ro_latched, stub_ro_latched, ro_latched_calls);
+	CHECK(windows_set_calls == 0 && native_writes == 0 && writes_asked == 0,
+	    "case %u: 0 seals and 0 writes", c);
+	CHECK(fake_disk_open("ufs_darwin_var", FREAD) == -1 && fake_dev_open("rufs_darwin_var", FREAD) == -1,
+	    "case %u: /dev/ufs_darwin_var not published", c);
+	stub_native_read_fn = NULL;
+}
+
+/* Native DSU write or flush I/O error latches RO fail-closed; benign EINVAL does not latch RO */
+static void
+dsu_var_io_error_latches_ro(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned c = which ? (unsigned)atoi(which) : 0;
+	const uint64_t data_first = 5001964ULL;
+	static const struct sim_lp_ext_spec sys_ex[1] = { { 100000ULL * 8, 8ULL * 8 } };
+	static const struct sim_lp_ext_spec var_ex[1] = { { 500000ULL * 8, 8ULL * 8 } };
+	static uint8_t buf[4096];
+	size_t done = 0;
+
+	sim_dsu_var_setup_gpt(1000, 1127, data_first, 61848570ULL);
+	sim_lp_lun_lba = 1010;
+	sim_lp_lun_lba2 = 0;
+	sim_build_dual_dsu_lp(sim_lp_block, sys_ex, 1, var_ex, 1);
+	sim_sys_lba0 = data_first + 100000ULL;
+	sim_var_lba0 = data_first + 500000ULL;
+	memset(sim_sys_blk0, 0, sizeof(sim_sys_blk0));
+	memset(sim_var_blk0, 0, sizeof(sim_var_blk0));
+	memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+	memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+
+	loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+	board = "phone-cmd";
+	snprintf(page->part[DARWIN].name, sizeof(page->part[DARWIN].name), "vendor_boot");
+	page->write_part_plus_one = 0;
+	native_error = 0;
+	stub_native_read_fn = sim_dsu_var_read_fn;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	stub_ro_latched = false;
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	CHECK(ufs_var_dsu_on && !ufs_ro_latched && ufshc_can_write(), "case %u: DSU var active before error", c);
+	memset(buf, 0x5a, sizeof(buf));
+
+	/* Benign EINVAL (unaligned offset) must NOT latch RO */
+	CHECK(ufs_var_write_blocks(512, buf, 4096) == EINVAL, "case %u: unaligned write returns EINVAL", c);
+	CHECK(!ufs_ro_latched && !stub_ro_latched && ufshc_can_write(), "case %u: EINVAL did not latch RO", c);
+
+	if (c == 0) {
+		/* Inject hardware write I/O error -> must latch RO immediately */
+		stub_write_io_error = EIO;
+		CHECK(fake_dev_pwrite("rufs_darwin_var", buf, sizeof(buf), 0, &done) == EIO,
+		    "write I/O error propagated as EIO");
+		CHECK(ufs_ro_latched && stub_ro_latched && !ufshc_can_write(),
+		    "write I/O error latched RO (ro=%u stub=%u)", ufs_ro_latched, stub_ro_latched);
+		CHECK(logged("native write failed"), "write error logged: %s", log_text);
+		stub_write_io_error = 0;
+	} else {
+		/* Inject hardware flush I/O error -> must latch RO immediately */
+		stub_flush_io_error = EIO;
+		CHECK(hakios_ufs_var_flush() == EIO, "flush I/O error propagated as EIO");
+		CHECK(ufs_ro_latched && stub_ro_latched && !ufshc_can_write(),
+		    "flush I/O error latched RO (ro=%u stub=%u)", ufs_ro_latched, stub_ro_latched);
+		CHECK(logged("native flush failed"), "flush error logged: %s", log_text);
+		stub_flush_io_error = 0;
+	}
+
+	/* Subsequent writes and flushes must be refused with EPERM */
+	CHECK(fake_dev_pwrite("rufs_darwin_var", buf, sizeof(buf), 0, &done) == EPERM,
+	    "case %u: subsequent char write refused with EPERM", c);
+	CHECK(ufs_var_write_blocks(0, buf, sizeof(buf)) == EPERM,
+	    "case %u: subsequent block write refused with EPERM", c);
+	CHECK(hakios_ufs_var_flush() == EPERM,
+	    "case %u: subsequent flush refused with EPERM", c);
+	stub_native_read_fn = NULL;
+}
+
+/* Publication failure in ufs_dsu_var_setup() cleans up created nodes, never enables writes, and latches RO */
+static void
+dsu_var_publish_failure_fails_closed(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned c = which ? (unsigned)atoi(which) : 0;
+	const uint64_t data_first = 5001964ULL;
+	static const struct sim_lp_ext_spec sys_ex[1] = { { 100000ULL * 8, 8ULL * 8 } };
+	static const struct sim_lp_ext_spec var_ex[1] = { { 500000ULL * 8, 8ULL * 8 } };
+	void *blocker = NULL;
+
+	sim_dsu_var_setup_gpt(1000, 1127, data_first, 61848570ULL);
+	sim_lp_lun_lba = 1010;
+	sim_lp_lun_lba2 = 0;
+	sim_build_dual_dsu_lp(sim_lp_block, sys_ex, 1, var_ex, 1);
+	sim_sys_lba0 = data_first + 100000ULL;
+	sim_var_lba0 = data_first + 500000ULL;
+	memset(sim_sys_blk0, 0, sizeof(sim_sys_blk0));
+	memset(sim_var_blk0, 0, sizeof(sim_var_blk0));
+	memcpy(sim_sys_blk0, UFS_DSU_SYS_MAGIC, UFS_DSU_SYS_MAGIC_LEN);
+	memcpy(sim_var_blk0, UFS_DSU_VAR_MAGIC, UFS_DSU_VAR_MAGIC_LEN);
+
+	loader("ufs_nwr=1 ufs_ro=0 var_apfs=1");
+	board = "phone-cmd";
+	snprintf(page->part[DARWIN].name, sizeof(page->part[DARWIN].name), "vendor_boot");
+	page->write_part_plus_one = 0;
+	native_error = 0;
+	stub_native_read_fn = sim_dsu_var_read_fn;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	stub_ro_latched = false;
+	ufs_native_on = true;
+	writes_enable_true_calls = 0;
+
+	if (c == 0) {
+		/* Block devfs node collision -> first devfs_make_node() returns NULL */
+		blocker = devfs_make_node(makedev(ufs_bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
+		CHECK(blocker != NULL, "case 0: pre-created blocker node");
+	} else if (c == 1) {
+		/* Char devfs node collision -> second devfs_make_node() returns NULL; first node must be removed */
+		blocker = devfs_make_node(makedev(ufs_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
+		CHECK(blocker != NULL, "case 1: pre-created blocker node");
+	} else {
+		/* IOMedia publish failure -> both devfs nodes must be removed */
+		stub_media_publish_error = ENOMEM;
+	}
+
+	ufs_nw_setup();
+
+	CHECK(!ufs_var_dsu_on && !ufs_nwr_on && ufs_ro_latched && stub_ro_latched && !ufshc_can_write(),
+	    "case %u: publication failure latched RO (var_dsu=%u ro=%u stub=%u)", c, ufs_var_dsu_on, ufs_ro_latched, stub_ro_latched);
+	CHECK(ufs_dsu_var_ext == NULL && ufs_dsu_var_n == 0 && ufs_dsu_var_bytes == 0,
+	    "case %u: DSU var extents freed and zeroed", c);
+	CHECK(writes_enable_true_calls == 0 && native_writes == 0,
+	    "case %u: ufshc_writes_enable(true) never called before publication succeeded (calls=%u)", c, writes_enable_true_calls);
+	if (c == 1) {
+		CHECK(fake_disk_open("ufs_darwin_var", FREAD) == -1,
+		    "case 1: partially created block node removed via devfs_remove()");
+	} else if (c == 2) {
+		CHECK(fake_disk_open("ufs_darwin_var", FREAD) == -1 && fake_dev_open("rufs_darwin_var", FREAD) == -1,
+		    "case 2: both devfs nodes removed via devfs_remove() after hakios_media_publish failure");
+	}
+	if (blocker != NULL) {
+		devfs_remove(blocker);
+	}
+	stub_media_publish_error = 0;
+	stub_native_read_fn = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1870,6 +2591,12 @@ main(int argc, char **argv)
 		{ "scratch_magic_and_size_guard", scratch_magic_and_size_guard, 1 },
 		{ "dsu_split_64mib_excludes_lower_half", dsu_split_64mib_excludes_lower_half, 1 },
 		{ "native_gpt_dsu_dryrun_and_scratch_e2e", native_gpt_dsu_dryrun_and_scratch_e2e, 4 },
+		{ "dsu_var_dual_lp_and_magic_guards", dsu_var_dual_lp_and_magic_guards, 9 },
+		{ "dsu_var_rejects_bad_extents", dsu_var_rejects_bad_extents, 5 },
+		{ "dsu_var_multi_extent_rw_and_sort", dsu_var_multi_extent_rw_and_sort, 1 },
+		{ "dsu_var_ro_latch_defaults", dsu_var_ro_latch_defaults, 6 },
+		{ "dsu_var_io_error_latches_ro", dsu_var_io_error_latches_ro, 2 },
+		{ "dsu_var_publish_failure_fails_closed", dsu_var_publish_failure_fails_closed, 3 },
 	};
 
 	if (argc < 2) {

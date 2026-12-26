@@ -109,6 +109,9 @@ pac_strip "$OBJ/installerd"
 # Shutdown persistence guard (init/var_store_guard.c): catches SIGTERM / SpringBoard power-off and triggers var_store save
 $DYN -o "$OBJ/var_store_guard" "$RN/../init/var_store_guard.c"
 pac_strip "$OBJ/var_store_guard"
+# Keychain persistence self-test (components/sep/keychain_test.c): add/find/update/delete against securityd
+$DYN -O2 -framework CoreFoundation -framework Security -o "$OBJ/keychain_test" "$RN/../components/sep/keychain_test.c"
+pac_strip "$OBJ/keychain_test"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -146,6 +149,8 @@ cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/keychain_test" "$T/bin/keychain_test"
+"$LDID" "-S$RN/../components/sep/keychain_test.entitlements" "$T/bin/keychain_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -224,7 +229,7 @@ cp "$IOS/var.skel" "$T/etc/var.skel"
 # (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes; MKAPFS=, or the one on the PATH). Its size is
 # darwin's from block 3145728 (board/ufs.c, UFS_VAR_FIRST) to its end, as the board's storage { } has it; VAR_BLOCKS=
 # another. A volume smaller than the stretch works, and Settings shows it as the phone's free space.
-MKAPFS=${MKAPFS:-$(command -v mkapfs || echo mkapfs)}
+MKAPFS=${MKAPFS:-$(command -v mkapfs || true)}
 board_dts="$IOS_REPO/arch/arm64/boot/dts/${BOARD:-none}/board.dts"
 if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
 	first=$(sed -n 's/.*first-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
@@ -232,11 +237,7 @@ if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
 	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 3145728))
 fi
 VAR_BLOCKS=${VAR_BLOCKS:-2097147}
-if [ -x "$MKAPFS" ]; then
-	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS"
-else
-	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
-fi
+python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS"
 zone=$(timedatectl show -p Timezone --value 2> /dev/null || readlink /etc/localtime 2> /dev/null | sed 's#.*/zoneinfo/##' || true)
 zone=${zone:-UTC}
 sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \

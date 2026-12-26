@@ -903,11 +903,33 @@ PE_parse_boot_argn(const char *name, void *value, int size)
 	return false;
 }
 
-/* (the kernel's own: a string argument, as PE_parse_boot_argn() takes one) */
+/* (the kernel's own: a string argument, always copied verbatim as ASCII even when it starts with digits) */
 bool
 PE_parse_boot_arg_str(const char *name, char *value, int size)
 {
-	return PE_parse_boot_argn(name, value, size);
+	size_t n = strlen(name);
+
+	if (size <= 0) {
+		return false;
+	}
+	for (const char *a = boot_args; *a != 0;) {
+		const char *end = strchr(a, ' ');
+		size_t length = end ? (size_t)(end - a) : strlen(a);
+
+		if (length > n && strncmp(a, name, n) == 0 && a[n] == '=') {
+			size_t vlen = length - n - 1;
+			size_t copy = vlen < (size_t)(size - 1) ? vlen : (size_t)(size - 1);
+
+			memcpy(value, a + n + 1, copy);
+			value[copy] = 0;
+			return true;
+		}
+		a += length;
+		while (*a == ' ') {
+			a++;
+		}
+	}
+	return false;
 }
 
 /* sysctl: a table by name ("_hw_backlight.level") */
