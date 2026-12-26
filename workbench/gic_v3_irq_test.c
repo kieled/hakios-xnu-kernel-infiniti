@@ -343,6 +343,70 @@ distributor_too_small(void)
 	CHECK(gicd_base == 0, "nothing mapped");
 }
 
+static unsigned spi_hits;
+static uint32_t spi_last_intid;
+
+static void
+spi_test_handler(void *ctx, uint32_t intid)
+{
+	(void)ctx;
+	gic_v3_spi_mask(intid);
+	spi_hits++;
+	spi_last_intid = intid;
+}
+
+/* SPI attach/mask/unmask/detach (e.g. SM8850 touch PDC pin 104 -> SPI 615 / INTID 647) and bounds guards. */
+static void
+spi_mask_unmask_bounds(void)
+{
+	const uint32_t touch_intid = 647u;      /* GIC SPI 615 + 32 */
+	const uint32_t bank = touch_intid / 32u;
+	const uint32_t bit = 1u << (touch_intid % 32u);
+
+	controller(0x1f);
+	CHECK(init(), "bring-up panicked: %s", panic_text);
+	CHECK(gic_v3_spi_attach(touch_intid, false, spi_test_handler, NULL) == KERN_SUCCESS, "attach INTID 647");
+	CHECK((reg32(gicd_mem, GICD_ISENABLER(bank)) & bit) != 0u, "attach enabled INTID 647");
+	CHECK(((reg32(gicd_mem, GICD_ICFGR(touch_intid / 16u)) >> ((touch_intid % 16u) * 2u)) & 3u) == 0u,
+	    "INTID 647 configured level-triggered");
+
+	/* Clear register shadow and verify explicit mask / unmask */
+	set32(gicd_mem, GICD_ICENABLER(bank), 0u);
+	set32(gicd_mem, GICD_ISENABLER(bank), 0u);
+	gic_v3_spi_mask(touch_intid);
+	CHECK(reg32(gicd_mem, GICD_ICENABLER(bank)) == bit, "mask wrote GICD_ICENABLER(%u) bit %#x", bank, bit);
+	gic_v3_spi_unmask(touch_intid);
+	CHECK(reg32(gicd_mem, GICD_ISENABLER(bank)) == bit, "unmask wrote GICD_ISENABLER(%u) bit %#x", bank, bit);
+
+	/* Oneshot ISR dispatch invokes handler (which masks INTID 647) and ends interrupt */
+	set32(gicd_mem, GICD_ICENABLER(bank), 0u);
+	nwrites = 0;
+	iar_count = iar_next = 0;
+	iar_queue[iar_count++] = touch_intid;
+	take_interrupts();
+	CHECK(spi_hits == 1u && spi_last_intid == touch_intid, "handler ran once for INTID 647");
+	CHECK(gic_v3_spi_count(touch_intid) == 1u, "SPI count incremented");
+	CHECK(reg32(gicd_mem, GICD_ICENABLER(bank)) == bit, "oneshot ISR masked INTID 647");
+	CHECK(written("ICC_EOIR1_EL1", touch_intid), "INTID 647 ended");
+
+	/* Out-of-bounds INTIDs (< 32 or >= 1020) are ignored without writing distributor enable registers */
+	set32(gicd_mem, GICD_ICENABLER(0), 0u);
+	set32(gicd_mem, GICD_ISENABLER(0), 0u);
+	gic_v3_spi_mask(0u);
+	gic_v3_spi_mask(31u);
+	gic_v3_spi_mask(1020u);
+	gic_v3_spi_mask(4096u);
+	gic_v3_spi_unmask(0u);
+	gic_v3_spi_unmask(31u);
+	gic_v3_spi_unmask(1020u);
+	gic_v3_spi_unmask(4096u);
+	CHECK(reg32(gicd_mem, GICD_ICENABLER(0)) == 0u && reg32(gicd_mem, GICD_ISENABLER(0)) == 0u,
+	    "out-of-bounds mask/unmask ignored");
+
+	gic_v3_spi_detach(touch_intid);
+	CHECK(gic_v3_spi_count(touch_intid) == 0u, "detached");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -350,6 +414,7 @@ main(int argc, char **argv)
 		{ "espi_ended", espi_ended }, { "lpi_ended", lpi_ended }, { "special_not_ended", special_not_ended },
 		{ "restart_after_shutdown", restart_after_shutdown }, { "bad_stride_refused", bad_stride_refused },
 		{ "stride_past_the_end", stride_past_the_end }, { "distributor_too_small", distributor_too_small },
+		{ "spi_mask_unmask_bounds", spi_mask_unmask_bounds },
 	};
 
 	if (argc < 2) {

@@ -232,7 +232,7 @@ gic_distributor_settle(void)
 void
 gic_v3_spi_mask(uint32_t intid)
 {
-	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN && intid <= gic_intid_most) {
 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
 		gic_distributor_settle();
 	}
@@ -241,8 +241,9 @@ gic_v3_spi_mask(uint32_t intid)
 void
 gic_v3_spi_unmask(uint32_t intid)
 {
-	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN && intid <= gic_intid_most) {
 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+		__builtin_arm_dsb(DSB_SY);
 	}
 }
 

@@ -86,7 +86,12 @@
  */
 
 #import <Foundation/Foundation.h>
+#ifndef HM_M2V_ONLY
+#define HM_M2V_ONLY 0
+#endif
+#if !HM_M2V_ONLY
 #include "mtlb_llvm35_upgrade.h"
+#endif
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -109,8 +114,13 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "hm_policy.h"
+#include "hm_m2v_cache.h"
+#include "hm_telemetry.h"
+#if !HM_M2V_ONLY
 #include "hakios-metal/hakios_metal.h"
 #include "ca_paths.h"
+#endif
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -403,6 +413,7 @@ hm_adopt(Class cls, Protocol *protocol, const char *name)
 	}
 }
 
+#if !HM_M2V_ONLY
 /* an ivar of Apple's, by name, in the Metal this process runs: never an offset written down */
 static Ivar
 hm_ivar(const char *className, const char *ivarName)
@@ -431,6 +442,7 @@ hm_now(void)
 	}
 	return (double)mach_absolute_time() * timebase.numer / timebase.denom / 1e9;
 }
+#endif /* !HM_M2V_ONLY */
 
 /* --- the private base classes, by name only ---------------------------------------------------------------- */
 
@@ -441,6 +453,7 @@ hm_now(void)
 - (instancetype)init;
 @end
 
+#if !HM_M2V_ONLY
 @interface _MTLObjectWithLabel : NSObject
 - (instancetype)init;
 - (NSString *)label;   /* the base's own: ivar _label under _labelLock */
@@ -488,6 +501,7 @@ hm_now(void)
 @interface _MTLSamplerState : NSObject
 - (instancetype)initWithDevice:(id)device samplerDescriptor:(id)descriptor;
 @end
+#endif /* !HM_M2V_ONLY */
 
 /*
  * The one struct Metal reads out of a device by raw pointer. Name and field types are Apple's own, from the type
@@ -515,6 +529,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 /* --- the classes ------------------------------------------------------------------------------------------- */
 
+#if !HM_M2V_ONLY
 @class HakiosMetalCommandQueue;
 @class HakiosMetalCommandBuffer;
 
@@ -525,6 +540,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error;
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
 @end
+#endif /* !HM_M2V_ONLY */
 
 /* and this one (MTLPipelineLibraryBuilder::newLibraryWithFile), reading the .pipelinelib directory */
 @interface _MTLDevice (HakiosMetalPipelineLibrary)
@@ -533,15 +549,20 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 @interface HakiosMetalDevice : _MTLDevice {
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
+#if !HM_M2V_ONLY
 	hakios_metal_device *_gpu;               /* hakios-metal's device: the kernel's HakiosGPU client */
+#endif
 	struct MTLTargetDeviceArch _target;      /* answered by pointer: see -targetDeviceInfo */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
 }
+#if !HM_M2V_ONLY
 - (hakios_metal_device *)hakiosDevice;
+#endif
 @end
 
+#if !HM_M2V_ONLY
 @interface HakiosMetalBuffer : _MTLResource {
 	HakiosMetalDevice *_device;
 	hakios_metal_buffer *_buffer;
@@ -1469,6 +1490,7 @@ hm_strict(void)
 	}
 	return strict != 0;
 }
+#endif /* !HM_M2V_ONLY */
 
 /*
  * CoreAnimation's shaders, chosen (hakios): this image is the iPhone X's, whose QuartzCore carries no default.metallib
@@ -1702,6 +1724,7 @@ hm_ca_nearest(NSString *frag)
 	return best;
 }
 
+#if !HM_M2V_ONLY
 /* The module to compile for FUNCTION (of the pipeline labelled PIPELINE, vertex stage or not): its variant when
  * CoreAnimation's labels name one, else what the function itself has. */
 static NSData *
@@ -1785,6 +1808,7 @@ hm_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	}
 	return variant != nil ? variant : own;
 }
+#endif /* !HM_M2V_ONLY */
 
 /* The same choice for UniXNU's Metal on Vulkan (metal_m2v=1), whose functions are its own objects: by the function's name,
  * its label and the pipeline's (native_bridge_metal_variant_hook, NativeBridgeMetalFrontend.mm: variantFunction()). */
@@ -1830,6 +1854,7 @@ hm_m2v_variant(const char *name, const char *label, const char *pipeline, int ve
 	return [variant bytes];         /* (the dictionary keeps it for good) */
 }
 
+#if !HM_M2V_ONLY
 static void
 hm_dump_function(const char *label, id function, const char *key, const hakios_metal_constant *constants, unsigned count)
 {
@@ -1907,6 +1932,7 @@ hm_dump_refused(const char *label, id function)
 {
 	hm_dump_function(label, function, "metal_dump=refused", NULL, 0);
 }
+#endif /* !HM_M2V_ONLY */
 
 @implementation HakiosMetalDevice
 
@@ -1925,6 +1951,7 @@ hm_ensure_spi(Class cls)
 
 HM_REFUSES_OUT_LOUD
 
+#if !HM_M2V_ONLY
 /* An argument encoder for buffer INDEX of FUNCTION, from what the function's AIR says the set holds; nil, said, when it has
  * no set there or the front end refused it. */
 static id
@@ -2223,6 +2250,7 @@ ca_prof_start(void)
 		hm_print("ca-prof: every thread looked at every %u us\n", ca_prof_us);
 	});
 }
+#endif /* !HM_M2V_ONLY */
 
 /* UniXNU's Metal on Vulkan (NativeBridgeMetalFrontend.h), there when the bundle is linked with it (M2V=1) */
 extern id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
@@ -2243,160 +2271,23 @@ hm_m2v_missing(const char *class, const char *selector)
 	hm_print("metal2vulkan: no -[%s %s]\n", class, selector);
 }
 
-/*
- * The processes shown the device besides the window server: those whose Metal was seen to work (a comma-separated
- * list; cameracaptured and PosterBoard, on the boot line's metal_procs= until 2026-11-25: the line is full).
- *
- * Not com.apple.WebKit.GPU and not mediaplaybackd (looked at 2026-11-25, Safari playing nothing): without a device
- * they are the two that lose least. WebKit's only callers of MTLCreateSystemDefaultDevice are WebGL, WebGPU and its 3D
- * meshes; in MediaToolbox, CoreMedia, AVFCore and the audio frameworks there is none, and VideoToolbox's pixel
- * transfer falls back (a decoded 420v picture was on the screen right after mediaplaybackd's refusal,
- * boot-r5-freeze.log). With one, what any web page draws reaches the GPU that the window server draws with.
- * metal_procs=com.apple.WebKit.GPU,mediaplaybackd tries it.
- *
- * Not MediaRemoteUI: it dies without one (a trap on a nil MediaCoreUI.MetalContext.shared, each time something plays),
- * but the 16.5 boot that gave it one had resprings all the time, cause not found.
- *
- * iconservicesagent was tried: it draws icons with RenderBox (SwiftUI's renderer) and IconRendering's
- * effects, and with the device its home screen icons came out with parts of their symbols missing -- RenderBox's
- * custom effects call visible functions this plug-in does not link (custom_fn, custom_blend) -- where without one it
- * draws them whole on the processor. metal_procs=iconservicesagent shows it the device again, to work on that.
- */
-/* (2026-11-26) faceunlockd: Face ID's engine (components/faceid) -- Vision's CoreImage died without a device on 16.5 (SIGSEGV,
- * 11-20: faceprobe/faceunlockd were in metal-apps); it runs Vision on the CPU, the device only for CoreImage's context */
-/* (2026-11-26 r9) Preferences: Settings' Face ID enrolment draws its crosshairs with an MTKView
- * (-[BKUIPearlCrossHairsRenderingView drawRect:] -> MTLSPathBufferData, SIGSEGV far 0x20 without a device, boot-r9-tests1.log) */
-/* (2026-11-28 wallpaper) the poster extensions: they draw their posters' snapshots -- the gallery's tiles ("Add New
- * Wallpaper") and Settings > Wallpaper's previews -- with CoreAnimation on Metal in their own processes, and without a
- * device every tile and preview stayed empty (boot-r9-wp27-c.log: each of them "not shown the device"); AegirPoster
- * (Astronomy) aborted 40 times in -[NUNICalliopeResourceManager _generatePipelineCshName:] (no pipeline without a
- * device). The lock screen's own wallpaper is CollectionsPoster's too: if it goes wrong, this list is where to look.
- * (2026-11-28 ~18:35) MercuryPosterExtension kept OUT of default HM_POSTERS for upstream safety on older A660/non-SM8850
- * boards (where it hit metal2vulkan's 3 s GPU wait limit on early bringup); boards with Adreno 840v2 (SM8850 / OnePlus 15,
- * 2-ring preemption + 100% GMEM + IFPC) opt in via boot-arg metal_procs=MercuryPosterExtension (metal_not=MercuryPosterExtension
- * overrides).
- * (2026-12-25) CollectionsPoster taken OUT of default HM_POSTERS: on iOS 27 its texture asks for ASTC format 204
- * (MTLPixelFormatASTC_4x4_sRGB), which metal2vulkan refuses every frame (c0/0 d0 p0 x1 R0 D0) while spinning 1.7-3.1 s
- * CPU/10 s and churning 47+ 1242x2688 IOSurfaces; lock screen wallpaper renders cleanly via libhakios-wallpaper.dylib +
- * backboardd without it (metal_procs=CollectionsPoster re-enables). */
-#define HM_POSTERS      "EmojiPosterExtension,GradientPosterExtension," \
-                        "PhotosPosterProvider,AegirPoster,ClockPosterExtension"
-/* (2026-11-28 ~19:40) Maps: without a device its map stays empty ("Maps is not shown the device", boot-r9-wp27-l-apps.log);
- * listed to see whether its Metal map draws (metal_not=Maps takes it out again) */
-/* (2026-12-04) com.apple.WebKit.GPU: the 11-25 note above was wrong for 27. Its remote layer tree draws page layers with
- * CoreAnimation on Metal, and without a device those layers stayed empty: YouTube's video title, the player's
- * previous/next arrows and full-screen button (owner, 12-04). With metal_procs=com.apple.WebKit.GPU all of them came back
- * (owner: "video titles and playback buttons and full screen button are there now"), sound and playback unchanged;
- * metal_not=com.apple.WebKit.GPU undoes. mediaplaybackd stays out. */
-/* (2026-12-10) MediaRemoteUI: the lock screen's Now Playing player. Without a device it trapped (signal 5, brk #1 at
- * MediaRemoteUI +0x21e38, right after "MediaRemoteUI is not shown the device") as soon as it was shown: the player flashed
- * for a moment, then the lock screen kept only its empty glass container (owner, 12-10). */
-/* (2026-12-12) Weather: on the boot line's metal_procs=Weather since 12-08 (its animated backgrounds); built in here at the
- * owner's word ("it should be built into the image"), the boot line drops it. */
-/* (2026-12-25) WidgetRenderer_Default: Home Screen / Lock Screen widget renderer; enabled by default so widgets
- * render on Metal GPU (metal_not=WidgetRenderer_Default takes it out again).
- * ScreenshotServicesService, MarkupPrivateExtension (ios-hyper 1d7ffdf2): screenshot preview and Markup in
- * Photos/Files abort in PencilKit (PKMetalResourceHandler nil paint_kernel) without a Metal device. */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,WidgetRenderer_Default,ScreenshotServicesService,MarkupPrivateExtension," HM_POSTERS
-
-/*
- * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
- * through the kernel's kHakiosHost (BoardGPU.cpp hostBuffer): TU_DARWIN_HOST_IMPORT=1 in them alone. Without it Turnip
- * answers every such import "unsupported" (RW_HOST 0xe00002c7), metal2vulkan refuses the buffer (HostMemory
- * NotRepresentable) and the frontend gives the caller nil. PosterBoard met that drawing the Wallpaper pane's poster
- * picture (boot-r9-wp27-a.log: an 880x1912 BGRA no-copy buffer, 6733824 bytes, refused). Never the window server: there
- * every live import is named in every submission and pushed out of the cache, which froze the 16.5 phone (tu_host=1, all
- * processes, stays the test of that). CollectionsPoster and MercuryPosterExtension are listed for runs that show them
- * the device (metal_procs=); a process not shown the device never gets here. Boot-arg tu_host=0: none.
- */
-#define HM_HOST_IMPORT  "PosterBoard,CollectionsPoster,MercuryPosterExtension," HM_POSTERS
-
-/* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
-static bool
-hm_window_server(void)
-{
-	static int is = -1;
-
-	if (is < 0) {
-		const char *name = getprogname();
-
-		is = name != NULL && strcmp(name, "backboardd") == 0;
-	}
-	return is != 0;
-}
-
-/* whether NAME is one of the words of LIST (commas between them, its end a space or the string's) */
-static bool
-hm_listed(const char *list, const char *name)
-{
-	size_t length = strlen(name), word;
-
-	for (const char *at = list; at != NULL && *at != 0 && *at != ' '; at += word + (at[word] == ',')) {
-		word = strcspn(at, ", ");
-		if (word == length && strncmp(at, name, length) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/*
- * Whether this process is an app of the owner's: its executable is in an app bundle container, where the installer puts
- * apps (components/installer) and where Apple's does. Such an app has no other road: one that asks for a device and gets
- * none crashes (X, Spotify and Subway Surfers did on 16.5, each working once it was shown the device). The system's own
- * programs and extensions keep the road they take without one, each shown the device by name once it was seen to work.
- * An extension inside an app (.appex) is left out: a widget's renderer runs while nobody looks at it.
- */
-static bool
-hm_owner_app(void)
-{
-	char path[1024];
-	uint32_t size = sizeof(path);
-
-	return _NSGetExecutablePath(path, &size) == 0 && strstr(path, "/containers/Bundle/Application/") != NULL &&
-	       strstr(path, ".appex/") == NULL;
-}
-
-/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, the owner's
- * apps (metal_apps=0: not those), or every process with metal_all=1. metal_not=NAME,NAME takes any but the window server
- * out again. */
+/* Process gating, allowlists (HM_POSTERS / HM_SHOWN / HM_HOST_IMPORT), and boot-arg helpers live in hm_policy.h/.c. */
 static bool
 hm_shown(const char *name)
 {
 	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
-	const char *at;
+	bool cam_disabled = false;
+	bool shown;
 
-	if (name == NULL) {
-		return false;
-	}
-	if (strcmp(name, "backboardd") == 0) {
-		return true;
-	}
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-		args[0] = 0;
-	}
-	if ((at = strstr(args, "metal_not=")) != NULL && hm_listed(at + 10, name)) {
-		return false;
-	}
-	if ((at = strstr(args, "metal_procs=")) != NULL && hm_listed(at + 12, name)) {
-		return true;
-	}
-	if (strcmp(name, "cameracaptured") == 0 && (at = strstr(args, "cam=0")) != NULL &&
-	    (at == args || at[-1] == ' ') && (at[5] == 0 || at[5] == ' ')) {
+	(void)hm_read_bootargs(args, sizeof(args));
+	shown = hm_policy_should_show(name, args, native_bridge_metal_open != NULL, hm_owner_app(), &cam_disabled);
+	if (cam_disabled) {
 		HM_ONCE("cameracaptured is not shown the device: cam=0 (metal_procs=cameracaptured to override)\n");
-		return false;
 	}
-	if (native_bridge_metal_open != NULL && strstr(args, "metal_m2v=1") != NULL &&
-	    strcmp(name, "iconservicesagent") == 0) {
-		return true;
-	}
-	if (strstr(args, "metal_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
-		return true;
-	}
-	return strstr(args, "metal_apps=0") == NULL && hm_owner_app();
+	return shown;
 }
 
+#if !HM_M2V_ONLY
 /*
  * Boot-arg metal_native=NAME,NAME: those programs (never the window server) are given hakios-metal's own device on the
  * Adreno 840 (gen8.hpp: command stream, compiler and kernel requests ours, no Vulkan in between) instead of
@@ -2406,11 +2297,10 @@ static bool
 hm_native_wanted(const char *name)
 {
 	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
 	const char *at;
 	hakios_metal_device *gpu;
 
-	if (name == NULL || hm_window_server() || sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+	if (name == NULL || hm_window_server() || !hm_read_bootargs(args, sizeof(args)) ||
 	    (at = strstr(args, "metal_native=")) == NULL || !hm_listed(at + 13, name)) {
 		return false;
 	}
@@ -2424,15 +2314,7 @@ hm_native_wanted(const char *name)
 	hm_print("metal_native: hakios-metal's own device on the A8XX\n");
 	return true;
 }
-
-static bool
-hm_boot_arg_set(const char *what)
-{
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
-
-	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
-}
+#endif /* !HM_M2V_ONLY */
 
 /*
  * (hakios frames, 2026-11-28) An application's CAMetalLayer drawables, counted -- apps that draw through a CAMetalLayer (Subway
@@ -3004,247 +2886,13 @@ hmd_install(void)
 	    hmd_unstick_on ? "on" : "off");
 }
 
-/*
- * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
- * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
- * without a second look at where they came from, so no one else may write there. A process shown the device compiles
- * its own stages (hm_shown(): iconservicesagent and the others of metal_procs=, as mobile), so the cache is per user:
- * one that finds the directory another user's goes on to the next. A directory of its own that an older build made open
- * to all (01777) is closed again; a stage someone else left in it is not this user's or root's, and the loader
- * (compiler.cpp: stageCacheLoad) passes over it and compiles the stage again.
- */
-static bool
-hm_own_cache_dir(const char *dir)
-{
-	struct stat st;
-
-	mkdir(dir, 0700);
-	if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
-		return false;
-	}
-	if ((st.st_mode & 07077) != 0 && chmod(dir, 0700) != 0) {
-		return false;
-	}
-	return access(dir, W_OK | X_OK) == 0;
-}
-
-struct hm_seed_stats {
-	unsigned files;
-	unsigned symlinks;
-	unsigned copied;
-	uint64_t bytes;
-	unsigned seq;
-};
-
-/*
- * Files opened O_RDWR / mmap(MAP_SHARED) / flock in-place MUST be copied into the writable per-process
- * cache dir; immutable cache blobs (Turnip disk_cache objects <xx>/<hash>, metal2vulkan g1/{linked,renders,
- * translations} entries, and pipelines-*) are read-only and updated via temp+rename / evicted via unlink, so
- * symlinks into /hakios/share/m2v-seed avoid synchronously copying ~36 MB / 2,618 files on every process launch.
- */
-static bool
-hm_seed_needs_copy(const char *name)
-{
-	return strcmp(name, "index") == 0 || strcmp(name, "state") == 0;
-}
-
-static bool
-hm_seed_copy_file(int src_dirfd, const char *name, int dst_dirfd,
-    uint64_t max_bytes, struct hm_seed_stats *stats)
-{
-	if (stats->bytes >= max_bytes) {
-		return false;
-	}
-	uint64_t remaining = max_bytes - stats->bytes;
-	int sfd = openat(src_dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (sfd < 0) {
-		return false;
-	}
-	struct stat st;
-	if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-	    (uint64_t)st.st_size > remaining) {
-		close(sfd);
-		return false;
-	}
-	char tmp_name[64];
-	int tn = snprintf(tmp_name, sizeof(tmp_name), ".seed.%d.%u.tmp", (int)getpid(), stats->seq++);
-	if (tn <= 0 || tn >= (int)sizeof(tmp_name)) {
-		close(sfd);
-		return false;
-	}
-	int dfd = openat(dst_dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-	if (dfd < 0) {
-		close(sfd);
-		return false;
-	}
-	char buf[16384];
-	ssize_t nr;
-	uint64_t copied = 0;
-	bool ok = true;
-	for (;;) {
-		nr = read(sfd, buf, sizeof(buf));
-		if (nr < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			ok = false;
-			break;
-		}
-		if (nr == 0) {
-			break;
-		}
-		/* Enforce remaining byte budget strictly inside the copy loop (guards concurrent file growth). */
-		if ((uint64_t)nr > remaining - copied) {
-			ok = false;
-			break;
-		}
-		ssize_t off = 0;
-		while (off < nr) {
-			ssize_t nw = write(dfd, buf + off, (size_t)(nr - off));
-			if (nw < 0) {
-				if (errno == EINTR) {
-					continue;
-				}
-				ok = false;
-				break;
-			}
-			off += nw;
-		}
-		if (!ok) {
-			break;
-		}
-		copied += (uint64_t)nr;
-	}
-	close(sfd);
-	if (close(dfd) != 0) {
-		ok = false;
-	}
-	if (ok && renameat(dst_dirfd, tmp_name, dst_dirfd, name) == 0) {
-		stats->files++;
-		stats->copied++;
-		stats->bytes += copied;
-		return true;
-	}
-	unlinkat(dst_dirfd, tmp_name, 0);
-	return false;
-}
-
+/* Per-user cache directory checks and /hakios/share/m2v-seed seeding live in hm_m2v_cache.h/.c. */
 static void
-hm_seed_m2v_dir(int src_dirfd, const char *src_dir_path, int dst_dirfd, int depth, struct hm_seed_stats *stats)
+hm_seed_m2v_cache_logged(const char *seed_root, const char *dst_root)
 {
-	static const unsigned kMaxFiles = 16384;
-	static const uint64_t kMaxBytes = 256ULL << 20;
-	DIR *dir = fdopendir(src_dirfd);
-	struct dirent *de;
+	struct hm_seed_stats stats;
 
-	if (dir == NULL) {
-		close(src_dirfd);
-		return;
-	}
-	int sfd_dir = dirfd(dir);
-	while ((de = readdir(dir)) != NULL) {
-		if (stats->files >= kMaxFiles || stats->bytes >= kMaxBytes) {
-			break;
-		}
-		if (de->d_name[0] == '.' && (de->d_name[1] == 0 || (de->d_name[1] == '.' && de->d_name[2] == 0))) {
-			continue;
-		}
-		struct stat st;
-		if (fstatat(sfd_dir, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-			continue;
-		}
-		char src_path[1024];
-		int sn = snprintf(src_path, sizeof(src_path), "%s/%s", src_dir_path, de->d_name);
-		if (sn <= 0 || sn >= (int)sizeof(src_path)) {
-			continue;
-		}
-		if (S_ISDIR(st.st_mode)) {
-			if (depth < 3) {
-				int child_src = openat(sfd_dir, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-				if (child_src < 0) {
-					continue;
-				}
-				if (mkdirat(dst_dirfd, de->d_name, 0700) != 0 && errno != EEXIST) {
-					close(child_src);
-					continue;
-				}
-				int child_dst = openat(dst_dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-				if (child_dst < 0) {
-					close(child_src);
-					continue;
-				}
-				struct stat dst_st;
-				if (fstat(child_dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
-					hm_seed_m2v_dir(child_src, src_path, child_dst, depth + 1, stats);
-				} else {
-					close(child_src);
-				}
-				close(child_dst);
-			}
-			continue;
-		}
-		if (!S_ISREG(st.st_mode)) {
-			continue;
-		}
-		struct stat dst_st;
-		if (fstatat(dst_dirfd, de->d_name, &dst_st, AT_SYMLINK_NOFOLLOW) != 0) {
-			if (!hm_seed_needs_copy(de->d_name) && symlinkat(src_path, dst_dirfd, de->d_name) == 0) {
-				stats->files++;
-				stats->symlinks++;
-			} else {
-				(void)hm_seed_copy_file(sfd_dir, de->d_name, dst_dirfd, kMaxBytes, stats);
-			}
-		}
-		/* Zero-copy read-only bare fallback: metal2vulkan cache.rs reads bare pipelines-<hash> when a process
-		 * lacks its own ~<tag> seed (e.g. WidgetRenderer_Default), avoiding a 10 s cold compile stall. */
-		if (strncmp(de->d_name, "pipelines-", 10) == 0) {
-			const char *tilde = strchr(de->d_name, '~');
-			if (tilde != NULL && strcmp(tilde, "~backboardd") == 0) {
-				size_t bare_len = (size_t)(tilde - de->d_name);
-				char bare_name[256];
-				int bn = snprintf(bare_name, sizeof(bare_name), "%.*s", (int)bare_len, de->d_name);
-				if (bn > 0 && bn < (int)sizeof(bare_name) &&
-				    fstatat(sfd_dir, bare_name, &dst_st, AT_SYMLINK_NOFOLLOW) != 0 &&
-				    fstatat(dst_dirfd, bare_name, &dst_st, AT_SYMLINK_NOFOLLOW) != 0 &&
-				    symlinkat(src_path, dst_dirfd, bare_name) == 0) {
-					stats->files++;
-					stats->symlinks++;
-				}
-			}
-		}
-	}
-	closedir(dir);
-}
-
-static void
-hm_seed_m2v_cache(const char *seed_root, const char *dst_root)
-{
-	struct stat st;
-
-	if (seed_root == NULL || dst_root == NULL) {
-		return;
-	}
-	int src_fd = open(seed_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (src_fd < 0) {
-		return;
-	}
-	if (fstat(src_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
-		close(src_fd);
-		return;
-	}
-	int dst_fd = open(dst_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (dst_fd < 0) {
-		close(src_fd);
-		return;
-	}
-	if (fstat(dst_fd, &st) != 0 || !S_ISDIR(st.st_mode) || faccessat(dst_fd, ".", W_OK | X_OK, 0) != 0) {
-		close(dst_fd);
-		close(src_fd);
-		return;
-	}
-	struct hm_seed_stats stats = { 0 };
-	hm_seed_m2v_dir(src_fd, seed_root, dst_fd, 0, &stats);
-	close(dst_fd);
+	hm_seed_m2v_cache(seed_root, dst_root, &stats);
 	if (stats.files > 0) {
 		hm_print("metal2vulkan: seeded %u file(s) (%u symlink, %u copied, %llu KB) from %s into %s\n",
 		    stats.files, stats.symlinks, stats.copied,
@@ -3292,51 +2940,13 @@ hm_enable_ca_triple_buffer(void)
 	}
 }
 
-static size_t (*hm_tu_render_stats_fn(void))(char *, size_t)
-{
-	static size_t (*fn)(char *, size_t);
-	static bool looked_up;
-
-	if (!looked_up) {
-		looked_up = true;
-		fn = (size_t (*)(char *, size_t))dlsym(RTLD_DEFAULT, "tu_pandora_render_stats");
-		if (fn == NULL) {
-			void *h = dlopen("/hakios/lib/libvulkan_freedreno.dylib", RTLD_NOLOAD | RTLD_LAZY);
-			if (h != NULL) {
-				fn = (size_t (*)(char *, size_t))dlsym(h, "tu_pandora_render_stats");
-				dlclose(h);
-			}
-		}
-	}
-	return fn;
-}
-
 static void
-hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
+hm_log_tu_render_stats(struct hm_tu_render_stats *state, const char *prefix, int seconds, bool only_changed)
 {
-	size_t (*fn)(char *, size_t) = hm_tu_render_stats_fn();
-	static char prev[512];
-	char buf[512] = "";
+	char line[600];
 
-	if (fn == NULL || fn(buf, sizeof(buf)) == 0 || buf[0] == 0) {
-		return;
-	}
-	if (only_changed && strcmp(buf, prev) == 0) {
-		return;
-	}
-	strlcpy(prev, buf, sizeof(prev));
-	unsigned long long gmem = 0, sysmem = 0;
-	(void)sscanf(buf, "gmem %llu", &gmem);
-	const char *sp = strstr(buf, "sysmem ");
-	if (sp != NULL) {
-		(void)sscanf(sp, "sysmem %llu", &sysmem);
-	}
-	unsigned long long total = gmem + sysmem;
-	if (total > 0) {
-		hm_print("%s %d: TU (gmem %.1f%%) %s\n", prefix, seconds,
-		    (100.0 * (double)gmem) / (double)total, buf);
-	} else {
-		hm_print("%s %d: TU %s\n", prefix, seconds, buf);
+	if (hm_poll_tu_render_stats(state, prefix, seconds, only_changed, line, sizeof(line))) {
+		hm_print("%s\n", line);
 	}
 }
 
@@ -3358,7 +2968,11 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 	hm_enable_ca_triple_buffer();
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
-	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1") && !hm_native_wanted(getprogname())) {
+	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1")
+#if !HM_M2V_ONLY
+	    && !hm_native_wanted(getprogname())
+#endif
+	) {
 		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG (sysmem, gmem, forcebin, ...).
 		 * Runtime A/B override: /private/var/tmp/tu_autotune (e.g. "prefer_gmem tune_small", "default",
 		 * "bandwidth", "prefer_sysmem", or "debug:sysmem") takes precedence per process spawn so A/B
@@ -3368,8 +2982,6 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 		 * metal_m2v=1 clients such as com.apple.WebKit.GPU (tu_gmem_apps=0 restricts to backboardd). */
 		{
 			char args[1024] = "", value[64] = "", ovbuf[128] = "";
-			size_t size = sizeof(args) - 1;
-			const char *at;
 			const char *pname = getprogname() ? getprogname() : "?";
 			bool overridden = false;
 			int ovfd = open("/private/var/tmp/tu_autotune", O_RDONLY);
@@ -3378,52 +2990,34 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 				ssize_t n = read(ovfd, ovbuf, sizeof(ovbuf) - 1);
 				close(ovfd);
 				if (n > 0) {
+					struct hm_tu_autotune_override ov;
+
 					ovbuf[n] = 0;
-					ovbuf[strcspn(ovbuf, "\r\n")] = 0;
-					char *p = ovbuf;
-					while (*p == ' ' || *p == '\t') {
-						p++;
-					}
-					if (*p != 0) {
+					if (hm_policy_parse_tu_autotune(ovbuf, &ov)) {
 						overridden = true;
-						if (strcmp(p, "default") == 0) {
+						if (ov.kind == HM_TU_OV_DEFAULT) {
 							unsetenv("TU_AUTOTUNE_ALGO");
 							unsetenv("TU_AUTOTUNE_FLAGS");
 							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune=default (autotune unset)\n", pname);
-						} else if (strncmp(p, "debug:", 6) == 0 && p[6] != 0) {
-							setenv("TU_DEBUG", p + 6, 1);
-							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune TU_DEBUG=%s\n", pname, p + 6);
-						} else {
-							char *sp = p + strcspn(p, " \t");
-							char *flags = NULL;
-							if (*sp != 0) {
-								*sp++ = 0;
-								while (*sp == ' ' || *sp == '\t') {
-									sp++;
-								}
-								if (*sp != 0) {
-									flags = sp;
-								}
-							}
-							setenv("TU_AUTOTUNE_ALGO", p, 1);
-							if (flags != NULL) {
-								setenv("TU_AUTOTUNE_FLAGS", flags, 1);
+						} else if (ov.kind == HM_TU_OV_DEBUG) {
+							setenv("TU_DEBUG", ov.value, 1);
+							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune TU_DEBUG=%s\n", pname, ov.value);
+						} else if (ov.kind == HM_TU_OV_ALGO) {
+							setenv("TU_AUTOTUNE_ALGO", ov.value, 1);
+							if (ov.flags[0] != '\0') {
+								setenv("TU_AUTOTUNE_FLAGS", ov.flags, 1);
 							} else {
 								unsetenv("TU_AUTOTUNE_FLAGS");
 							}
 							hm_print("metal2vulkan: %s /private/var/tmp/tu_autotune TU_AUTOTUNE_ALGO=%s%s%s\n",
-							    pname, p, flags ? " TU_AUTOTUNE_FLAGS=" : "", flags ? flags : "");
+							    pname, ov.value, ov.flags[0] != '\0' ? " TU_AUTOTUNE_FLAGS=" : "", ov.flags);
 						}
 					}
 				}
 			}
 			if (!overridden) {
-				if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-					args[0] = 0;
-				}
-				if ((at = strstr(args, "tu_debug=")) != NULL) {
-					strlcpy(value, at + 9, sizeof(value));
-					value[strcspn(value, " ")] = 0;
+				(void)hm_read_bootargs(args, sizeof(args));
+				if (hm_boot_arg_extract_value(args, "tu_debug=", value, sizeof(value))) {
 					setenv("TU_DEBUG", value, 1);
 					hm_print("metal2vulkan: %s TU_DEBUG=%s\n", pname, value);
 				} else if (strstr(args, "tu_gmem=0") == NULL &&
@@ -3452,15 +3046,10 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 		 */
 		{
 			char args[1024] = "", value[16] = "";
-			size_t size = sizeof(args) - 1;
-			const char *at;
+			enum hm_tu_host_mode host_mode;
 
-			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-				args[0] = 0;
-			}
-			if ((at = strstr(args, "m2v_block=")) != NULL) {
-				strlcpy(value, at + 10, sizeof(value));
-				value[strcspn(value, " ")] = 0;
+			(void)hm_read_bootargs(args, sizeof(args));
+			if (hm_boot_arg_extract_value(args, "m2v_block=", value, sizeof(value))) {
 				if (strcmp(value, "0") == 0) {
 					unsetenv("METAL2VULKAN_BLOCK_MB");
 					hm_print("metal2vulkan: METAL2VULKAN_BLOCK_MB unset (m2v_block=0: runtime default)\n");
@@ -3473,9 +3062,7 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 				hm_print("metal2vulkan: METAL2VULKAN_BLOCK_MB=%s (default)\n",
 				    getenv("METAL2VULKAN_BLOCK_MB"));
 			}
-			if ((at = strstr(args, "m2v_pools=")) != NULL) {
-				strlcpy(value, at + 10, sizeof(value));
-				value[strcspn(value, " ")] = 0;
+			if (hm_boot_arg_extract_value(args, "m2v_pools=", value, sizeof(value))) {
 				if (strcmp(value, "0") == 0) {
 					unsetenv("METAL2VULKAN_SPARE_COMMAND_POOLS");
 					hm_print("metal2vulkan: METAL2VULKAN_SPARE_COMMAND_POOLS unset (m2v_pools=0: runtime default)\n");
@@ -3494,11 +3081,12 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 				setenv("METAL2VULKAN_INLINE_MEMORYLESS", "0", 1);
 				hm_print("metal2vulkan: METAL2VULKAN_INLINE_MEMORYLESS=0 (m2v_ml_inline=0: memoryless passes not inline)\n");
 			}
-			if (strstr(args, "tu_host=1") != NULL) {
+			host_mode = hm_policy_tu_host_mode(getprogname(), args, hm_window_server());
+			if (host_mode == HM_TU_HOST_BOOTARG) {
 				setenv("TU_DARWIN_HOST_IMPORT", "1", 1);
 				hm_print("metal2vulkan: TU_DARWIN_HOST_IMPORT=1 (tu_host=1: no-copy buffers imported, pushed out of the "
 				    "cache at every submission)\n");
-			} else if (strstr(args, "tu_host=0") == NULL && !hm_window_server() && hm_listed(HM_HOST_IMPORT, getprogname())) {
+			} else if (host_mode == HM_TU_HOST_LISTED) {
 				/* (2026-11-28, wallpaper) the programs of HM_HOST_IMPORT import their no-copy buffers (see HM_HOST_IMPORT) */
 				setenv("TU_DARWIN_HOST_IMPORT", "1", 1);
 				hm_print("metal2vulkan: TU_DARWIN_HOST_IMPORT=1 for %s (HM_HOST_IMPORT; tu_host=0: not)\n", getprogname());
@@ -3548,20 +3136,16 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 						/* each distinct line once (digits aside), at most 120 of them */
 						static uint32_t seen[512];
 						static int distinct;
-						uint32_t h = 2166136261u;
-						for (const char *c = line; *c; c++) {
-							if (*c < '0' || *c > '9') h = (h ^ (uint8_t)*c) * 16777619u;
-						}
+						uint32_t h = hm_stderr_line_hash(line);
 						bool fresh = true;
 						for (int i = 0; i < distinct; i++) {
 							if (seen[i] == h) { fresh = false; break; }
 						}
 						if (fresh && distinct < 512) seen[distinct++] = h;
-						if (fresh && (lines++ < 40 || ((strstr(line, "metal2vulkan:") != NULL || strstr(line, "TU: ") != NULL ||
-						    strstr(line, "native-metal") != NULL) && distinct < 160))) {
+						if (fresh && (lines++ < 40 || (hm_stderr_line_is_important(line) && distinct < 160))) {
 							hm_print("stderr: %s", line);
 						}
-						if (strcasestr(line, "error") || strcasestr(line, "refus") || strcasestr(line, "warn")) {
+						if (hm_stderr_line_is_error_like(line)) {
 							strlcpy(hm_m2v_last_stderr, line, sizeof(hm_m2v_last_stderr));
 						}
 					}
@@ -3596,7 +3180,7 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 				cache = own;
 			}
 		}
-		hm_seed_m2v_cache("/hakios/share/m2v-seed", cache);
+		hm_seed_m2v_cache_logged("/hakios/share/m2v-seed", cache);
 		id device = native_bridge_metal_open("/hakios/lib/libvulkan_freedreno.dylib", cache, 0, hm_m2v_missing);
 		if (device == nil && getenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL") == NULL) {
 			/* (2026-12-07) a cache directory it cannot write is no reason to have no GPU: once more, every cache read and
@@ -3634,44 +3218,22 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 				const char *prog = getprogname();
 				const bool is_ws = hm_window_server();
-				const bool is_webkit_gpu = prog != NULL && strstr(prog, "WebKit.GPU") != NULL;
-				int tele_secs = 0;
-				bool tele_explicit_off = false;
-				bool tele_all = false;
-				{
-					char args[1024] = "";
-					size_t size = sizeof(args) - 1;
-					const char *at;
-
-					if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
-						if ((at = strstr(args, "m2v_tele=")) != NULL) {
-							tele_secs = atoi(at + 9);
-							if (tele_secs <= 0) {
-								tele_explicit_off = true;
-								tele_secs = 0;
-							}
-						}
-						tele_all = strstr(args, "m2v_tele_all=1") != NULL;
-					}
-				}
-				/*
-				 * m2v_tele=S only increases polling cadence for backboardd, WebKit.GPU (needed by GPU GMEM benches),
-				 * or explicit m2v_tele_all=1; all other Metal clients stay at 30 s change-only polling so m2v_tele
-				 * never wakes SpringBoard/Widgets/PosterBoard/Preferences every 5 s.
-				 */
-				const bool tele_enabled = tele_secs > 0 && (is_ws || is_webkit_gpu || tele_all);
-				const int every = tele_enabled ? (tele_secs / 5 > 0 ? tele_secs / 5 : 1) : 0;
-				const bool others = !is_ws && !tele_enabled;
+				char args[1024] = "";
+				struct hm_tele_policy tp;
+				struct hm_tu_render_stats tu_stats_state = { { 0 } };
 				int tele_tick = 0, tu_tick = 0;
+
+				(void)hm_read_bootargs(args, sizeof(args));
+				hm_policy_tele_config(prog, args, is_ws, &tp);
 
 				for (;;) {
 					char status[600] = "", formats[300] = "";
 					static char said[600];
 					/* (another process is many of them: a wake-up every half minute, and a line only when it did
 					 * something since; cameracaptured wrote the same one every 5 s all day) */
-					sleep(others ? 30 : 5);
+					sleep(tp.others ? 30 : 5);
 					native_bridge_metal_status(status, sizeof(status));
-					if (others && strcmp(status, said) == 0) {
+					if (tp.others && strcmp(status, said) == 0) {
 						continue;
 					}
 					strlcpy(said, status, sizeof(said));
@@ -3685,10 +3247,9 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 					 * cache pushes), V and T (pipeline makings), L (texture shadow copies), N (no-copy buffers)
 					 */
 					{
-						if (every > 0 && ++tele_tick % every == 0) {
+						if (tp.every > 0 && ++tele_tick % tp.every == 0) {
 							if (native_bridge_metal_telemetry != NULL) {
 								static char rows[8192];
-								static const char *const wanted[] = {"MEM ", "PS ", "RM ", "H ", "G ", "J ", "V ", "T ", "L ", "N ", "SH ", "ST ", "SC ", "SCb"};
 
 								rows[0] = 0;
 								native_bridge_metal_telemetry(rows, sizeof(rows));
@@ -3696,17 +3257,14 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 									if ((next = strchr(row, '\n')) != NULL) {
 										*next++ = 0;
 									}
-									for (size_t w = 0; w < sizeof(wanted) / sizeof(wanted[0]); w++) {
-										if (strncmp(row, wanted[w], strlen(wanted[w])) == 0) {
-											hm_print("m2v-tele %d: %s\n", tele_tick * 5, row);
-											break;
-										}
+									if (hm_telemetry_row_wanted(row)) {
+										hm_print("m2v-tele %d: %s\n", tele_tick * 5, row);
 									}
 								}
 							}
-							hm_log_tu_render_stats("m2v-tele", tele_tick * 5, false);
-						} else if (every == 0 && !tele_explicit_off && is_ws && ++tu_tick % 3 == 0) {
-							hm_log_tu_render_stats("m2v-tu", tu_tick * 5, true);
+							hm_log_tu_render_stats(&tu_stats_state, "m2v-tele", tele_tick * 5, false);
+						} else if (tp.every == 0 && !tp.tele_explicit_off && is_ws && ++tu_tick % 3 == 0) {
+							hm_log_tu_render_stats(&tu_stats_state, "m2v-tu", tu_tick * 5, true);
 						}
 					}
 					if (hm_m2v_last_stderr[0] != 0) {
@@ -3768,8 +3326,19 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 		}
 		char problem[256] = "";
 		native_bridge_metal_first_problem(problem, sizeof(problem));
+#if HM_M2V_ONLY
+		hm_print("no metal2vulkan device (%s): HM_M2V_ONLY=1 build has no legacy A6xx fallback\n", problem);
+		return nil;
+#else
 		hm_print("no metal2vulkan device (%s): hakios-metal's instead\n", problem);
+#endif
 	}
+#if HM_M2V_ONLY
+	(void)port;
+	hm_print("no device: HM_M2V_ONLY=1 build requires boot-arg metal_m2v=1 (legacy A6xx backend not compiled in)\n");
+	return nil;
+}
+#else
 	hm_library_stand_ins();
 	ca_prof_start();
 	/* (hakios) the window server's compiled stages kept on disk (hakios-metal: compileStage's cache), so that a
@@ -3846,12 +3415,15 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 		 _targetName);
 	return self;
 }
+#endif /* !HM_M2V_ONLY */
 
 - (void)dealloc
 {
+#if !HM_M2V_ONLY
 	if (_gpu != NULL) {
 		hakios_metal_close(_gpu);
 	}
+#endif
 	if (_acceleratorService != IO_OBJECT_NULL) {
 		IOObjectRelease(_acceleratorService);
 	}
@@ -3860,7 +3432,9 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 	[super dealloc];
 }
 
+#if !HM_M2V_ONLY
 - (hakios_metal_device *)hakiosDevice { return _gpu; }
+#endif
 
 /* The profile is what -[_MTLDevice initLimits] switches on: measured on the phone, 0, 1 and 4 to 9 fill the limits
  * table and 2, 3 and 10 to 12 abort inside Apple on _limits.maxColorAttachments > 0. 0 claims only Apple1 and Common1
@@ -3937,6 +3511,7 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 
 - (NSString *)name { return _name != nil ? _name : @"Adreno (hakios-metal; no GPU)"; }
 
+#if !HM_M2V_ONLY
 /* what, then the images and offsets of the calls that led here: for finding whose object a refusal or a free is */
 static void
 hm_print_callers(const char *what)
@@ -3956,6 +3531,7 @@ hm_print_callers(const char *what)
 	}
 	hm_print("%s\n", line);
 }
+#endif /* !HM_M2V_ONLY */
 
 /* A pipeline library (a .pipelinelib directory: pipelines.desc naming each pipeline's functions, formats and state, and
  * one file of compiled pipelines per Apple GPU) is how ActivityRingsUI -- the Fitness widget's rings -- and QuartzCore
@@ -4041,6 +3617,7 @@ hm_print_callers(const char *what)
 	return library;
 }
 
+#if !HM_M2V_ONLY
 - (uint64_t)registryID
 {
 	uint64_t entry = 0;
@@ -5877,9 +5454,11 @@ hm_refuse_sampler(NSString *why)
 {
 	return [[HakiosMetalEvent alloc] initWithDevice:(id<MTLDevice>)self];
 }
+#endif /* !HM_M2V_ONLY */
 
 @end
 
+#if !HM_M2V_ONLY
 /* ============================================================================================================
  * The buffer: hakios-metal's GPU memory with its CPU mapping
  * ============================================================================================================ */
@@ -11356,3 +10935,4 @@ HM_REFUSES_OUT_LOUD
 }
 
 @end
+#endif /* !HM_M2V_ONLY */

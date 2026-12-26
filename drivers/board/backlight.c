@@ -51,6 +51,7 @@
  *   bl_level=N         the level at boot (default 600)
  *   bl_auto=1          automatic brightness from the start
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
+ *   bl_dcs_off=1       opt-in command-mode DCS 0x28 display-off on dark and 0x29 display-on on wake/quiesce (default 0)
  *
  * Adding a device: backlight { } in its arch/arm64/boot/dts/NAME/board.dts -- the panel's
  * qcom,mdss-dsi-bl-min-level / -max-level, qcom,mdss-dsi-bl-inverted-dbv (MSB first), the panel's mode --
@@ -200,6 +201,14 @@ static uint32_t soft_floor = 24;
 static bool broken;                             /* backend dcs: something went wrong, nothing more is written */
 static uint32_t unsent;                         /* backend dcs: commands not sent in time, one after another */
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
+static volatile uint32_t dcs_off_enabled;       /* boot-arg bl_dcs_off=1: send HS-mode DCS 0x28/0x29 on command-mode dark/wake (default 0) */
+static volatile bool dcs_panel_off;             /* true while panel was sent DCS 0x28 and not yet restored with 0x29 */
+static volatile bool bl_quiescing;              /* set by hakios_backlight_quiesce() to drain runtime DCS sends */
+static volatile uint32_t dcs_in_flight;         /* runtime DCS sends currently touching DSI registers/FIFO */
+static volatile uint64_t dcs_wake_us;           /* timestamp of last DCS 0x29 display-on completion (colour flush grace window) */
+#if !defined(FAKEKERNEL_H)
+static bool dcs_te_checked;                     /* one-time INTF_FRAME_COUNT TE check after first DCS 0x28 */
+#endif
 static int poke;                                /* the thread's wait channel */
 static void (*soft_redraw)(void);
 
@@ -230,6 +239,13 @@ __attribute__((weak)) void
 hakios_synaptics_backlight_changed(bool off __unused)
 {
 }
+
+bool hakios_display_scan(uint32_t *frame, uint32_t *line);
+__attribute__((weak)) bool
+hakios_display_scan(uint32_t *frame __unused, uint32_t *line __unused)
+{
+	return false;
+}
 #endif
 
 static void
@@ -243,6 +259,8 @@ bl_set_off(bool off)
 		hakios_thermal_backlight_changed(off);
 		hakios_cpufreq_backlight_changed(off);
 		hakios_synaptics_backlight_changed(off);
+#elif defined(HAKIOS_BACKLIGHT_TEST_NOTIFY)
+		hakios_thermal_backlight_changed(off);
 #endif
 	}
 }
@@ -408,22 +426,31 @@ static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
 
 static bool
-dcs_send(uint32_t raw)
+dcs_send_words(const uint32_t words[4], unsigned n, uint32_t length, const char *what, uint32_t value, bool for_quiesce)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
-	bool sent, error;
+	uint32_t control, dma_control;
+	bool sent, error, ok = false;
 	uint64_t began = now_us();
 
+	if (!for_quiesce) {
+		if (__atomic_load_n(&bl_quiescing, __ATOMIC_ACQUIRE)) {
+			return false;
+		}
+		__atomic_fetch_add(&dcs_in_flight, 1u, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&bl_quiescing, __ATOMIC_SEQ_CST)) {
+			__atomic_fetch_sub(&dcs_in_flight, 1u, __ATOMIC_RELEASE);
+			return false;
+		}
+	}
 	/* (`broken' is the caller's to look at: the run's end tries once more even so) */
 	if (n == 0 || !dsi_reachable(true)) {
-		return false;
+		goto out;
 	}
 	control = rd(dsi + DSI_CTRL);
 	if (!(control & DSI_CTRL_ENABLE)) {
 		say("backlight: dcs: the controller has been switched off: no more commands this run\n");
 		broken = true;
-		return false;
+		goto out;
 	}
 	if (profile.video_mode) {
 		/* between two frames: the end of one, then the command in the blanking after it */
@@ -478,19 +505,63 @@ dcs_send(uint32_t raw)
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
-		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
-		return false;
+		say("backlight: dcs: %s %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", what, value,
+		    rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
+		goto out;
 	}
 	unsent = 0;
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
+		say("backlight: dcs: the controller reports an error after %s %u (int %#x)\n", what, value,
+		    rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
 	(void)began;
-	return true;
+	ok = true;
+out:
+	if (!for_quiesce) {
+		__atomic_fetch_sub(&dcs_in_flight, 1u, __ATOMIC_RELEASE);
+	}
+	return ok;
+}
+
+static bool
+dcs_send_mode(uint32_t raw, bool for_quiesce)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+
+	return dcs_send_words(words, n, length, "brightness", raw, for_quiesce);
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	return dcs_send_mode(raw, false);
+}
+
+/*
+ * Send HS-mode zero-parameter MIPI DCS display-off (0x28) or display-on (0x29).
+ * Strictly refuses any other command (in particular, NEVER sends 0x10 sleep-in).
+ */
+static bool
+dcs_send_short0_mode(uint8_t cmd, bool for_quiesce)
+{
+	uint32_t words[4], length = 0;
+	unsigned n;
+
+	if (cmd != DCS_SET_DISPLAY_OFF && cmd != DCS_SET_DISPLAY_ON) {
+		return false;
+	}
+	n = bl_dcs_short0_words(cmd, 0, words, &length);
+	return dcs_send_words(words, n, length, cmd == DCS_SET_DISPLAY_OFF ? "DCS 0x28" : "DCS 0x29", cmd, for_quiesce);
+}
+
+static bool
+dcs_send_short0(uint8_t cmd)
+{
+	return dcs_send_short0_mode(cmd, false);
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -531,8 +602,8 @@ apply(uint32_t level)
 }
 
 /*
- * The display off: the panel dark (a DSI panel at brightness 0: black, and back at once; the software light:
- * every pixel black). Not the panel's display-off command, which would need its power-on sequence again.
+ * The display off: the panel dark (a DSI panel at brightness 0, plus optional HS-mode DCS 0x28 display-off
+ * on command-mode panels when bl_dcs_off=1 — NEVER 0x10 sleep-in; the software light: every pixel black).
  * False, as apply()'s, when the panel could not be told.
  */
 static bool
@@ -541,13 +612,39 @@ apply_dark(void)
 	shown_level = 0;
 	switch (profile.backend) {
 	case BL_DCS:
-		if (shown_raw == 0) {
-			break;
+		if (shown_raw != 0) {
+			if (broken || !dcs_send(0)) {
+				return false;
+			}
+			shown_raw = 0;
 		}
-		if (broken || !dcs_send(0)) {
-			return false;
+		if (__atomic_load_n(&dcs_off_enabled, __ATOMIC_ACQUIRE) != 0u && !profile.video_mode &&
+		    !__atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE)) {
+			if (broken) {
+				return false;
+			}
+			/* Mark panel off before sending 0x28 so a panic mid-send still triggers 0x29 in quiesce(). */
+			__atomic_store_n(&dcs_panel_off, true, __ATOMIC_RELEASE);
+			if (!dcs_send_short0(DCS_SET_DISPLAY_OFF)) {
+				__atomic_store_n(&dcs_panel_off, false, __ATOMIC_RELEASE);
+				return false;
+			}
+			delay_for_interval(20, NSEC_PER_MSEC);
+#if !defined(FAKEKERNEL_H)
+			if (!dcs_te_checked) {
+				uint32_t f0 = 0, l0 = 0, f1 = 0, l1 = 0;
+
+				dcs_te_checked = true;
+				if (hakios_display_scan(&f0, &l0)) {
+					delay_for_interval(50, NSEC_PER_MSEC);
+					if (hakios_display_scan(&f1, &l1)) {
+						say("backlight: dcs: TE check under 0x28: frame %u -> %u (%s)\n",
+						    f0, f1, f1 != f0 ? "TE alive" : "TE stalled");
+					}
+				}
+			}
+#endif
 		}
-		shown_raw = 0;
 		break;
 	case BL_SOFT:
 		if (soft_dim != 0) {
@@ -608,6 +705,27 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			continue;
 		}
 		dark = false;
+		if (__atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE)) {
+			if (profile.backend == BL_DCS && !profile.video_mode) {
+				if (broken || !dcs_send_short0(DCS_SET_DISPLAY_ON)) {
+					broken = true;
+					__atomic_store_n(&dcs_off_enabled, 0u, __ATOMIC_RELEASE);
+					/* Keep dcs_panel_off true and do not fall through to apply brightness or report the panel lit. */
+					assert_wait(&poke, THREAD_UNINT);
+					if (pokes != seen) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+						continue;
+					}
+					thread_block(THREAD_CONTINUE_NULL);
+					continue;
+				}
+				delay_for_interval(20, NSEC_PER_MSEC);
+				__atomic_store_n(&dcs_wake_us, now_us(), __ATOMIC_RELEASE);
+				__atomic_store_n(&dcs_panel_off, false, __ATOMIC_RELEASE);
+			} else {
+				__atomic_store_n(&dcs_panel_off, false, __ATOMIC_RELEASE);
+			}
+		}
 		bl_set_off(false);
 
 		if (by_hand) {
@@ -670,12 +788,13 @@ hakios_backlight_set_redraw(void (*redraw)(void))
 	soft_redraw = redraw;
 }
 
-/* lock-free accessor: true iff the panel backlight is currently dark (hw.backlight.power == 0 / apply_dark active) */
+/* lock-free accessor: true iff the panel backlight is currently dark (hw.backlight.power == 0 / apply_dark active, or DCS 0x28 still off) */
 bool
 hakios_backlight_is_off(void)
 {
-	return __atomic_load_n(&bl_off, __ATOMIC_ACQUIRE) != 0u &&
-	    __atomic_load_n(&power, __ATOMIC_ACQUIRE) == 0u;
+	return __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE) ||
+	    (__atomic_load_n(&bl_off, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&power, __ATOMIC_ACQUIRE) == 0u);
 }
 
 /* the thermal limiter (bsd/dev/board/thermal.c): the most the panel may show, 0 to 1000 */
@@ -745,7 +864,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 			return 0;
 		}
 		__atomic_store_n(&power, value, __ATOMIC_RELEASE);
-		if (value != 0u) {
+		if (value != 0u && !__atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE)) {
 			bl_set_off(false);
 		}
 	} else if (arg1 == &ambient_mlx) {
@@ -808,8 +927,12 @@ hakios_backlight_init(void)
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
-	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
-	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
+	if (PE_parse_boot_argn("bl_dcs_off", &value, sizeof(value))) {
+		__atomic_store_n(&dcs_off_enabled, value != 0 ? 1u : 0u, __ATOMIC_RELEASE);
+	}
+	say("backlight: board %s, backend %s%s, level %u%s%s\n", profile.board, bl_backend_names[profile.backend],
+	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "",
+	    __atomic_load_n(&dcs_off_enabled, __ATOMIC_ACQUIRE) ? ", dcs_off=1" : "");
 	if (profile.backend == BL_DCS) {
 		if (!dcs_start() || mode < 2) {
 			profile.backend = BL_NONE;
@@ -840,9 +963,27 @@ static bool colour_gcc_cbcr_ours, colour_dispcc_cbcr_ours;
 void
 hakios_backlight_quiesce(void)
 {
-	bl_set_off(false);
+	/*
+	 * Called from loader_return() with preemption disabled: never call bl_set_off()
+	 * (which notifies thermal -> lck_mtx_lock(&prime_park_lock)). Drain any in-flight
+	 * runtime DCS send boundedly without a mutex before sending quiesce DCS commands.
+	 */
+	__atomic_store_n(&bl_off, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&bl_quiescing, true, __ATOMIC_SEQ_CST);
+	for (uint32_t waited = 0; waited < 20000u &&
+	    __atomic_load_n(&dcs_in_flight, __ATOMIC_SEQ_CST) != 0u; waited += 100u) {
+		delay(100);
+	}
+	if (profile.backend == BL_DCS && !profile.video_mode &&
+	    __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE)) {
+		if (dcs_send_short0_mode(DCS_SET_DISPLAY_ON, true)) {
+			delay(20000);
+			__atomic_store_n(&dcs_panel_off, false, __ATOMIC_RELEASE);
+			say("backlight: at the run's end: panel display on (DCS 0x29)\n");
+		}
+	}
 	if (profile.backend == BL_DCS && profile.raw_restore != 0) {
-		if (dcs_send(profile.raw_restore)) {
+		if (dcs_send_mode(profile.raw_restore, true)) {
 			say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
 		}
 	}
@@ -1010,6 +1151,10 @@ hakios_display_colour(const int64_t matrix[9])
 	if (!on || stuck || (neutral && !shown)) {
 		goto no;
 	}
+	if (hakios_backlight_is_off() || __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE)) {
+		/* Do not touch DSPP/CTL or latch `stuck' while the display is intentionally dark/off. */
+		goto no;
+	}
 	if (neutral == !shown && (neutral || memcmp(pcc, set, sizeof(set)) == 0)) {
 		lck_mtx_unlock(&colour_lock);
 		return true;
@@ -1029,11 +1174,17 @@ hakios_display_colour(const int64_t matrix[9])
 		}
 	}
 	/* (the one before never taken, a tenth of a second and more after it: no more of them this run, the pictures go first) */
-	if (changed != 0 && (rd(ctl0 + DD_CTL_FLUSH) & DD_FLUSH_DSPP) != 0 && now_us() - last > 100000) {
-		stuck = true;
-		say("colour: the display did not take change %u (flush %#x): left alone from here on\n", changed,
-		    rd(ctl0 + DD_CTL_FLUSH));
-		goto no;
+	{
+		uint64_t now = now_us();
+		uint64_t wake = __atomic_load_n(&dcs_wake_us, __ATOMIC_ACQUIRE);
+		uint64_t ref = wake > last ? wake : last;
+
+		if (changed != 0 && (rd(ctl0 + DD_CTL_FLUSH) & DD_FLUSH_DSPP) != 0 && now > ref && now - ref > 100000) {
+			stuck = true;
+			say("colour: the display did not take change %u (flush %#x): left alone from here on\n", changed,
+			    rd(ctl0 + DD_CTL_FLUSH));
+			goto no;
+		}
 	}
 	if (changed == 0) {
 		say("colour: the mixers' colour blocks as they were: %#x and %#x (0: off), first numbers %#x and %#x\n",

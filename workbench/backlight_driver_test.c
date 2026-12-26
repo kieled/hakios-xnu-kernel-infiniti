@@ -37,6 +37,10 @@ struct dsi_model {
 	/* what the panel was sent */
 	uint32_t sent[4096];
 	unsigned sent_n;
+	struct { uint8_t type; uint32_t value; } events[4096];
+	unsigned events_n;
+	uint8_t short0[64];
+	unsigned short0_n;
 	unsigned errors;                /* something done out of the protocol */
 	char error[160];
 	unsigned accesses;
@@ -116,12 +120,27 @@ model_trigger(void)
 		if (wc != 3 || (b[3] & 0x40) == 0 || b[4] != 0x51) {
 			model_error("long write that is not 0x51 with two bytes");
 		}
-		m.sent[m.sent_n++ % 4096] = (uint32_t)b[5] << 8 | b[6];     /* the panels here: MSB first (0: dark) */
+		uint32_t raw = (uint32_t)b[5] << 8 | b[6];     /* the panels here: MSB first (0: dark) */
+		m.sent[m.sent_n++ % 4096] = raw;
+		m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ 0x51, raw };
 	} else if (type == 0x15) {
 		if (b[0] != 0x51) {
 			model_error("short write that is not 0x51");
 		}
 		m.sent[m.sent_n++ % 4096] = b[1];
+		m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ 0x51, b[1] };
+	} else if (type == 0x05) {
+		if (b[1] != 0x00) {
+			model_error("short0 write with non-zero second byte");
+		}
+		if (b[0] == 0x10) {
+			model_error("DCS 0x10 sleep-in is forbidden");
+		}
+		if (b[0] != 0x28 && b[0] != 0x29) {
+			model_error("unexpected DCS short0 command");
+		}
+		m.short0[m.short0_n++ % 64] = b[0];
+		m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ b[0], b[0] };
 	} else {
 		model_error("neither a DCS short nor a long write");
 	}
@@ -278,8 +297,18 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 
 /* ---- the driver, and the board table it reads (arch/arm64/boot/dts/, through tools/boards.py) -------------- */
 
+static volatile uint32_t thermal_bl_changed_calls;
+static volatile bool thermal_bl_last_off;
+void
+hakios_thermal_backlight_changed(bool off)
+{
+	__atomic_store_n(&thermal_bl_last_off, off, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&thermal_bl_changed_calls, 1u, __ATOMIC_ACQ_REL);
+}
+
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
+#define HAKIOS_BACKLIGHT_TEST_NOTIFY 1
 #include "board/backlight.c"
 
 /* ---- the scenarios ------------------------------------------------------------------------------ */
@@ -1090,6 +1119,221 @@ backlight_is_off_accessor(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* Default bl_dcs_off=0: dark, wake, and quiesce NEVER emit DCS 0x28 or 0x29. */
+static void
+dcs_off_default_never_emits(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && get("raw") == 0, 2000, "dark");
+	set("power", 1);
+	EVENTUALLY(get("raw") == lit, 2000, "awake");
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off(), 2000, "dark before quiesce");
+	hakios_backlight_quiesce();
+	CHECK(m.short0_n == 0, "default bl_dcs_off=0 must never emit 0x28/0x29 (got %u)", m.short0_n);
+	CHECK(last_sent() == 0x133, "quiesce restored brightness: %u", last_sent());
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* Opt-in bl_dcs_off=1 on command-mode panel: exact 0x51(0) -> 0x28 -> 0x29 -> 0x51(raw), and quiesce sends 0x29 before 0x51(restore). */
+static void
+dcs_off_sequence_and_quiesce(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+	unsigned ev_before;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 bl_dcs_off=1";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+	CHECK(m.short0_n == 0, "no 0x28/0x29 while lit");
+
+	/* Enter dark -> 0x51(0) then 0x28 */
+	ev_before = m.events_n;
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && m.short0_n == 1, 2000, "entered dark + 0x28: short0=%u", m.short0_n);
+	settle();
+	CHECK(m.short0[0] == 0x28, "first short0 is 0x28 (got %#x)", m.short0[0]);
+	CHECK(m.events_n >= ev_before + 2 &&
+	    m.events[ev_before].type == 0x51 && m.events[ev_before].value == 0 &&
+	    m.events[ev_before + 1].type == 0x28,
+	    "dark emitted 0x51(0) then 0x28");
+
+	/* Wake -> 0x29 strictly BEFORE 0x51(lit) */
+	ev_before = m.events_n;
+	set("power", 1);
+	EVENTUALLY(get("raw") == lit && m.short0_n == 2, 2000, "woke + 0x29 + brightness: raw=%u short0=%u",
+	    get("raw"), m.short0_n);
+	settle();
+	CHECK(m.short0[1] == 0x29, "second short0 is 0x29 (got %#x)", m.short0[1]);
+	CHECK(m.events_n >= ev_before + 2 &&
+	    m.events[ev_before].type == 0x29 &&
+	    m.events[ev_before + 1].type == 0x51 && m.events[ev_before + 1].value == lit,
+	    "wake emitted 0x29 BEFORE 0x51(%u)", lit);
+
+	/* Dark again + quiesce -> unconditionally sends 0x29 BEFORE 0x51(0x133) */
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && m.short0_n == 3, 2000, "dark again before quiesce");
+	settle();
+	ev_before = m.events_n;
+	hakios_backlight_quiesce();
+	CHECK(m.short0_n == 4 && m.short0[3] == 0x29, "quiesce emitted 0x29 (short0_n=%u)", m.short0_n);
+	CHECK(m.events_n == ev_before + 2 &&
+	    m.events[ev_before].type == 0x29 &&
+	    m.events[ev_before + 1].type == 0x51 && m.events[ev_before + 1].value == 0x133,
+	    "quiesce emitted 0x29 strictly BEFORE 0x51(0x133)");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* bl_dcs_off=1 on a video-mode panel must NOT emit 0x28/0x29. */
+static void
+dcs_off_video_mode_ignored(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 8, 2047);
+
+	phone("phone-video", true);
+	boot_args = "backlight=2 bl_level=500 bl_dcs_off=1";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "video lit");
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && get("raw") == 0, 2000, "video dark");
+	set("power", 1);
+	EVENTUALLY(get("raw") == lit, 2000, "video awake");
+	hakios_backlight_quiesce();
+	CHECK(m.short0_n == 0, "video mode never emits 0x28/0x29 (got %u)", m.short0_n);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* While display is dark under bl_dcs_off=1, pending DD_FLUSH_DSPP does NOT latch colour `stuck'. */
+static void
+dcs_off_colour_no_stuck_latch(void)
+{
+	static struct hakios_board dpu13_board;
+	const int64_t one = 1ll << 32;
+	const int64_t warm[9] = { one, 0, 0, 0, (one * 3) / 4, 0, 0, 0, one / 2 };
+	const int64_t warmer[9] = { one, 0, 0, 0, (one * 2) / 3, 0, 0, 0, one / 3 };
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 bl_dcs_off=1";
+	dpu13_board = *hakios_board();
+	dpu13_board.display.dpu_version = 13;
+	dpu13_board.display.ctl0 = DPU13_CTL0_BASE;
+	found = &dpu13_board;
+	looked = true;
+	dpu13.active = true;
+	dpu13.ctl_flush = 0;
+
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == bl_level_to_raw(500, 1, 2047), 2000, "lit");
+	CHECK(hakios_display_colour(warm), "initial colour matrix applied");
+	/* Leave DD_FLUSH_DSPP set while entering dark (simulating paused TE under 0x28) */
+	CHECK((dpu13.ctl_flush & DD_FLUSH_DSPP) != 0, "DSPP flush bit pending");
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && m.short0_n == 1, 2000, "dark + 0x28");
+	usleep(150000);                         /* > 100 ms stuck window */
+	CHECK(!hakios_display_colour(warmer), "colour skipped while dark");
+	CHECK(!logged("left alone from here on"), "colour must NOT latch stuck while dark: %s", log_text);
+
+	/* Wake panel (0x29), clear flush as TE resumes, and verify colour still works */
+	set("power", 1);
+	EVENTUALLY(get("raw") == bl_level_to_raw(500, 1, 2047) && m.short0_n == 2, 2000, "woke + 0x29");
+	dpu13.ctl_flush = 0;
+	CHECK(hakios_display_colour(warmer), "colour matrix succeeds after wake from 0x28");
+	CHECK(!logged("left alone from here on"), "still not stuck after wake");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* Astra #2: if DCS 0x29 wake fails (or controller is already broken), mark broken=true, leave dcs_panel_off=true,
+ * and NEVER fall through to apply brightness or report the panel lit. */
+static void
+dcs_off_wake_failure_keeps_state_consistent(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+	unsigned sent_before;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 bl_dcs_off=1";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+
+	/* Enter dark -> 0x51(0) + 0x28 */
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && m.short0_n == 1 &&
+	    __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE), 2000, "dark + 0x28");
+	settle();
+
+	/* Make controller deaf so DCS 0x29 wake fails */
+	m.deaf = true;
+	sent_before = m.sent_n;
+	set("power", 1);
+	EVENTUALLY(broken, 2000, "failed 0x29 wake marked backend broken");
+	settle();
+	CHECK(__atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE),
+	    "dcs_panel_off must stay true when DCS 0x29 wake fails");
+	CHECK(hakios_backlight_is_off(),
+	    "panel must remain reported off when DCS 0x29 wake fails");
+	CHECK(m.sent_n == sent_before && get("raw") == 0 && get("shown") == 0,
+	    "must NOT fall through to apply brightness (sent %u vs %u, raw=%u shown=%u)",
+	    m.sent_n, sent_before, get("raw"), get("shown"));
+
+	/* Subsequent slider poke while broken + dcs_panel_off=true still does not apply brightness */
+	set("level", 800);
+	usleep(150000);
+	CHECK(m.sent_n == sent_before && __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE) && get("raw") == 0,
+	    "poke while broken leaves dcs_panel_off=true and sends no brightness");
+
+	/* Quiesce with controller answering again still sends 0x29 + raw_restore and clears dcs_panel_off */
+	m.deaf = false;
+	hakios_backlight_quiesce();
+	CHECK(!__atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE) && !hakios_backlight_is_off(),
+	    "quiesce restored panel on (dcs_panel_off=%u off=%u)",
+	    __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE), hakios_backlight_is_off());
+	CHECK(last_sent() == 0x133, "quiesce restored loader brightness: %u", last_sent());
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* Astra #3 + loader_return fix: hakios_backlight_quiesce() sets bl_quiescing, drains dcs_in_flight without a mutex,
+ * rejects subsequent runtime DCS sends, and does NOT call hakios_thermal_backlight_changed() (prime_park_lock). */
+static void
+quiesce_drains_and_skips_thermal_notify(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+	uint32_t notify_before;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 bl_dcs_off=1";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+
+	/* Enter dark -> triggers bl_set_off(true) -> increments thermal_bl_changed_calls */
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off() && m.short0_n == 1, 2000, "dark + 0x28");
+	settle();
+	notify_before = __atomic_load_n(&thermal_bl_changed_calls, __ATOMIC_ACQUIRE);
+	CHECK(notify_before >= 1u && __atomic_load_n(&thermal_bl_last_off, __ATOMIC_ACQUIRE),
+	    "entering dark notified thermal (calls=%u)", notify_before);
+
+	/* Quiesce must NOT invoke thermal callback (would take _prime_park_lock with preemption disabled) */
+	hakios_backlight_quiesce();
+	CHECK(__atomic_load_n(&bl_quiescing, __ATOMIC_ACQUIRE), "bl_quiescing latched by quiesce");
+	CHECK(__atomic_load_n(&dcs_in_flight, __ATOMIC_ACQUIRE) == 0u, "dcs_in_flight drained to 0");
+	CHECK(!hakios_backlight_is_off(), "bl_off cleared by quiesce");
+	CHECK(__atomic_load_n(&thermal_bl_changed_calls, __ATOMIC_ACQUIRE) == notify_before,
+	    "quiesce must NOT call hakios_thermal_backlight_changed (before=%u after=%u)",
+	    notify_before, __atomic_load_n(&thermal_bl_changed_calls, __ATOMIC_ACQUIRE));
+	CHECK(!dcs_send(1000) && !dcs_send_short0(DCS_SET_DISPLAY_OFF),
+	    "runtime DCS sends bail cleanly once bl_quiescing is set");
+	CHECK(last_sent() == 0x133 && m.short0_n == 2 && m.short0[1] == 0x29,
+	    "quiesce still sent 0x29 + raw_restore (last=%u short0_n=%u)", last_sent(), m.short0_n);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1110,6 +1354,12 @@ main(int argc, char **argv)
 		{ "colour_ctl_flush_and_quiesce_clocks", colour_ctl_flush_and_quiesce_clocks },
 		{ "auto_sleeps_and_dedups_writes", auto_sleeps_and_dedups_writes },
 		{ "backlight_is_off_accessor", backlight_is_off_accessor },
+		{ "dcs_off_default_never_emits", dcs_off_default_never_emits },
+		{ "dcs_off_sequence_and_quiesce", dcs_off_sequence_and_quiesce },
+		{ "dcs_off_video_mode_ignored", dcs_off_video_mode_ignored },
+		{ "dcs_off_colour_no_stuck_latch", dcs_off_colour_no_stuck_latch },
+		{ "dcs_off_wake_failure_keeps_state_consistent", dcs_off_wake_failure_keeps_state_consistent },
+		{ "quiesce_drains_and_skips_thermal_notify", quiesce_drains_and_skips_thermal_notify },
 	};
 
 	if (argc < 2) {

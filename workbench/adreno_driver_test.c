@@ -382,14 +382,12 @@ test_adreno_thread_start(thread_continue_t fn, void *arg, thread_t *thread)
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
-#define get adreno_get
-#define set adreno_set
 #define kernel_thread_start test_adreno_thread_start
 #include "board/board.c"
 #include "board/adreno.c"
+#include "board/adreno_gen8.c"
+#include "board/adreno_gov.c"
 #undef kernel_thread_start
-#undef get
-#undef set
 
 static bool
 read_gen8_preempt_on(void)
@@ -407,9 +405,9 @@ phone(void)
 {
 	board = "phone-video";
 	fake_delay_divisor = 100;
-	gpu_profile = adreno_profile_for_board();
-	CHECK(gpu_profile != NULL && blocks_of_board(), "the test's phone has a GPU and says where its blocks are");
-	CHECK(gcc.phys == GCC && gpucc.phys == GPUCC && gmu.phys == GMU && smmu.phys == SMMU,
+	adreno_gpu_profile = adreno_profile_for_board();
+	CHECK(adreno_gpu_profile != NULL && blocks_of_board(), "the test's phone has a GPU and says where its blocks are");
+	CHECK(adreno_gcc.phys == GCC && adreno_gpucc.phys == GPUCC && adreno_gmu.phys == GMU && adreno_smmu.phys == SMMU,
 	    "the model is where the phone's SoC file puts the blocks");
 	pause_ms = 0;
 	*reg(GCC + GCC_GPU_CFG_AHB_CBCR) = CBCR_ENABLE;         /* (step 3: the clock controller's registers answer) */
@@ -427,18 +425,18 @@ static void
 quiesce_second_stream(void)
 {
 	phone();
-	need(&smmu);
-	smmu_page = 0x1000;
-	smmu_pages = 16;
-	core_space_is_on = second_stream_is_on = true;
+	adreno_need(&adreno_smmu);
+	adreno_smmu_page = 0x1000;
+	adreno_smmu_pages = 16;
+	adreno_core_space_is_on = adreno_second_stream_is_on = true;
 	*reg(SMMU + SMMU_SMR(CORE_MATCH)) = SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | CORE_STREAM;
 	*reg(SMMU + SMMU_SMR(SECOND_MATCH)) = SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | 1;
-	*reg(SMMU + SMMU_S2CR(SECOND_MATCH)) = core_space.context;
-	*reg(SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR) = SMMU_SCTLR_ON | core_space.control;
+	*reg(SMMU + SMMU_S2CR(SECOND_MATCH)) = adreno_core_space.context;
+	*reg(SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR) = SMMU_SCTLR_ON | adreno_core_space.control;
 	hakios_adreno_quiesce();
 
 	int smr = written(SMMU + SMMU_SMR(SECOND_MATCH), 0, 0), s2cr = written(SMMU + SMMU_S2CR(SECOND_MATCH), SMMU_S2CR_FAULT, 0);
-	int sctlr = written(SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR, 0, 0);
+	int sctlr = written(SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR, 0, 0);
 
 	CHECK(*reg(SMMU + SMMU_SMR(SECOND_MATCH)) == 0 && *reg(SMMU + SMMU_S2CR(SECOND_MATCH)) == SMMU_S2CR_FAULT,
 	    "the second stream matches nothing and faults: smr %#x, s2cr %#x", *reg(SMMU + SMMU_SMR(SECOND_MATCH)),
@@ -505,16 +503,16 @@ unmap_makes_no_tables(void)
 {
 	phone();
 	CHECK(hakios_gpu_map(0x01000000, 0x80000000, false), "a page is mapped");
-	CHECK(core_space.table_count == 3, "with three tables (%u)", core_space.table_count);
+	CHECK(adreno_core_space.table_count == 3, "with three tables (%u)", adreno_core_space.table_count);
 	hakios_gpu_unmap(0x40000000, 0x10000);
-	CHECK(core_space.table_count == 3, "an unmap where nothing was mapped makes none (%u tables)", core_space.table_count);
-	CHECK(core_space.root[1] == 0, "nor an entry in the root for them: %#llx", (unsigned long long)core_space.root[1]);
+	CHECK(adreno_core_space.table_count == 3, "an unmap where nothing was mapped makes none (%u tables)", adreno_core_space.table_count);
+	CHECK(adreno_core_space.root[1] == 0, "nor an entry in the root for them: %#llx", (unsigned long long)adreno_core_space.root[1]);
 	hakios_gpu_unmap(0x01200000, 0x1000);
-	CHECK(core_space.table_count == 3, "nor where the level above has a table and the level below none (%u)",
-	    core_space.table_count);
+	CHECK(adreno_core_space.table_count == 3, "nor where the level above has a table and the level below none (%u)",
+	    adreno_core_space.table_count);
 	hakios_gpu_unmap(0x01000000, 0x1000);
-	CHECK(core_space.table_count == 3 && core_space.tables[2].table[0] == 0, "the page mapped is unmapped (%#llx)",
-	    (unsigned long long)core_space.tables[2].table[0]);
+	CHECK(adreno_core_space.table_count == 3 && adreno_core_space.tables[2].table[0] == 0, "the page mapped is unmapped (%#llx)",
+	    (unsigned long long)adreno_core_space.tables[2].table[0]);
 	allocations = 0;
 	fail_allocation = 0;
 	hakios_gpu_unmap(0x7f00000000ull, 0x4000);
@@ -529,7 +527,7 @@ static void
 stale_stop_measures_ahb(void)
 {
 	phone();
-	step = newest_step = 4;
+	adreno_step = adreno_newest_step = 4;
 	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = CBCR_ENABLE;
 	*reg(GPUCC + GPUCC_HUB_AON_CBCR) = CBCR_ENABLE;
@@ -553,7 +551,7 @@ static void
 stale_stop_without_ahb(void)
 {
 	phone();
-	step = newest_step = 4;
+	adreno_step = adreno_newest_step = 4;
 	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = CBCR_ENABLE;
 	*reg(GPUCC + GPUCC_HUB_AON_CBCR) = CBCR_ENABLE;
@@ -602,7 +600,7 @@ static void
 stop_with_cx_not_ours(void)
 {
 	phone();
-	step = newest_step = 4;
+	adreno_step = adreno_newest_step = 4;
 	*reg(GPUCC + GPUCC_CX_GDSCR) = 0;
 	*reg(GPUCC + GPUCC_CX_HW_CTRL) = GDSC_POWER_ON;         /* (on by the other register, which a collapse does not change here) */
 	CHECK(step_cx_power(), "step 4 goes on with CX as it is");
@@ -616,23 +614,23 @@ static void
 queues(void)
 {
 	phone();
-	step = newest_step = 17;
-	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	adreno_step = adreno_newest_step = 17;
+	adreno_hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
-		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		adreno_hfi->queue[i].words = HFI_QUEUE_WORDS;
 	}
 }
 
 static void
 answer(uint32_t *words, unsigned count)
 {
-	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(1));
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(1));
 
 	for (unsigned i = 0; i < count; i++) {
-		data[hfi->queue[1].write % HFI_QUEUE_WORDS] = words[i];
-		hfi->queue[1].write = (hfi->queue[1].write + 1) % HFI_QUEUE_WORDS;
+		data[adreno_hfi->queue[1].write % HFI_QUEUE_WORDS] = words[i];
+		adreno_hfi->queue[1].write = (adreno_hfi->queue[1].write + 1) % HFI_QUEUE_WORDS;
 	}
-	hfi->queue[1].write = (hfi->queue[1].write + 3) / 4 * 4 % HFI_QUEUE_WORDS;
+	adreno_hfi->queue[1].write = (adreno_hfi->queue[1].write + 3) / 4 * 4 % HFI_QUEUE_WORDS;
 }
 
 /* an answer of two words has no verdict: it is not a yes; one of three with a 0 in its third is */
@@ -648,7 +646,7 @@ short_answer(void)
 	answered = hfi_receive(1, 5, &verdict);
 	CHECK(!(answered && verdict == 0), "an answer of two words is not taken for a yes (answered %d, verdict %#x)", answered,
 	    verdict);
-	CHECK(hfi->queue[1].read == hfi->queue[1].write, "it is read past");
+	CHECK(adreno_hfi->queue[1].read == adreno_hfi->queue[1].write, "it is read past");
 	verdict = ~0u;
 	answer(three, 3);
 	CHECK(hfi_receive(1, 6, &verdict) && verdict == 0, "one of three words with a 0 is (verdict %#x)", verdict);
@@ -663,11 +661,11 @@ error_text(void)
 
 	queues();
 	memcpy(&message[2], "\x1b[2Jbad\n\xff\x7fok", 13);
-	data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(2));
+	data = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(2));
 	for (unsigned i = 0; i < 8; i++) {
 		data[i] = message[i];
 	}
-	hfi->queue[2].write = 8;
+	adreno_hfi->queue[2].write = 8;
 	hfi_receive(2, ~0u, &ignored);
 	CHECK(logged("THE GMU REPORTS AN ERROR: 7, 3, \"?[2Jbad???ok\""), "said, filtered: %s", log_text);
 	CHECK(strchr(log_text, 0x1b) == NULL && strchr(log_text, 0x7f) == NULL && strchr(log_text, (char)0xff) == NULL,
@@ -840,17 +838,17 @@ phone_gen8(void)
 		gen8_test_profile.speeds[i + 1u].khz = bin1_khz[i];
 		gen8_test_profile.speeds[i + 1u].level = bin1_lvl[i];
 	}
-	gpu_profile = &gen8_test_profile;
+	adreno_gpu_profile = &gen8_test_profile;
 
-	gcc.phys = GCC;         gcc.size = 0x80000;     gcc.base = GCC;
-	gpu.phys = G8_GPU;      gpu.size = 0x40000;     gpu.base = G8_GPU;
-	gbif.phys = G8_GPU + 4u * 0x3c00u; gbif.size = 0x1000; gbif.base = gbif.phys;
-	gmu.phys = G8_GMU;      gmu.size = 0x68000;     gmu.base = G8_GMU;
-	rscc.phys = G8_RSCC;    rscc.size = 0x10000;    rscc.base = G8_RSCC;
-	gpucc.phys = G8_GPUCC;  gpucc.size = 0xa000;    gpucc.base = G8_GPUCC;
-	cx_misc.phys = G8_CX_MISC; cx_misc.size = 0x2000; cx_misc.base = G8_CX_MISC;
-	smmu.phys = G8_SMMU;    smmu.size = 0x40000;    smmu.base = G8_SMMU;
-	qfprom.phys = G8_QFPROM; qfprom.size = 0x1000;  qfprom.base = G8_QFPROM;
+	adreno_gcc.phys = GCC;         adreno_gcc.size = 0x80000;     adreno_gcc.base = GCC;
+	adreno_gpu.phys = G8_GPU;      adreno_gpu.size = 0x40000;     adreno_gpu.base = G8_GPU;
+	adreno_gbif.phys = G8_GPU + 4u * 0x3c00u; adreno_gbif.size = 0x1000; adreno_gbif.base = adreno_gbif.phys;
+	adreno_gmu.phys = G8_GMU;      adreno_gmu.size = 0x68000;     adreno_gmu.base = G8_GMU;
+	adreno_rscc.phys = G8_RSCC;    adreno_rscc.size = 0x10000;    adreno_rscc.base = G8_RSCC;
+	adreno_gpucc.phys = G8_GPUCC;  adreno_gpucc.size = 0xa000;    adreno_gpucc.base = G8_GPUCC;
+	adreno_cx_misc.phys = G8_CX_MISC; adreno_cx_misc.size = 0x2000; adreno_cx_misc.base = G8_CX_MISC;
+	adreno_smmu.phys = G8_SMMU;    adreno_smmu.size = 0x40000;    adreno_smmu.base = G8_SMMU;
+	adreno_qfprom.phys = G8_QFPROM; adreno_qfprom.size = 0x1000;  adreno_qfprom.base = G8_QFPROM;
 	pdc.phys = 0;           pdc.base = 0;
 
 	*reg(GCC + G8_GCC_GPU_CFG_AHB_CBCR) = CBCR_ENABLE;
@@ -973,7 +971,7 @@ gen8_gmu_fw_parser_unaligned_and_overlap(void)
 	uint32_t dtcm_words[2] = { 0x13579bdfu, 0x2468ace0u };
 
 	phone_gen8();
-	step = newest_step = 13;
+	adreno_step = adreno_newest_step = 13;
 	memset(fw, 0, sizeof(fw));
 	/* Block 0: unaligned 1-byte metadata tag (shifts all subsequent headers to odd offsets!) */
 	b = (struct gmu_firmware_block){ 0, 1, 2, 0 };
@@ -1008,21 +1006,21 @@ gen8_gmu_fw_parser_unaligned_and_overlap(void)
 	image_data = fw;
 	image_size = pos;
 	CHECK(step_gmu_space(), "step_gmu_space succeeds on unaligned Gen8 GMU firmware");
-	CHECK(gmu_block_count == 2u && gmu_blocks[0].address == 0x4000u && gmu_blocks[1].address == 0x60000000u,
-	    "preallocs mapped (%u blocks)", gmu_block_count);
-	CHECK(gmu_hfi.address == GMU_HFI_ADDRESS_GEN8 && gmu_log.address == GMU_LOG_ADDRESS_GEN8 &&
-	    gmu_vrb.address == GMU_VRB_ADDRESS_GEN8, "HFI/log/VRB mapped at Gen8 IOVAs");
+	CHECK(adreno_gmu_block_count == 2u && adreno_gmu_blocks[0].address == 0x4000u && adreno_gmu_blocks[1].address == 0x60000000u,
+	    "preallocs mapped (%u blocks)", adreno_gmu_block_count);
+	CHECK(adreno_gmu_hfi.address == GMU_HFI_ADDRESS_GEN8 && adreno_gmu_log.address == GMU_LOG_ADDRESS_GEN8 &&
+	    adreno_gmu_vrb.address == GMU_VRB_ADDRESS_GEN8, "HFI/log/VRB mapped at Gen8 IOVAs");
 	/* Verify Gen8 ACTLR=0x32b and TCR2 OAS=1 (from IDR2=0x5511 bits [7:4]) written on CB1 */
-	CHECK(*reg(G8_SMMU + smmu_context(&gmu_space) + SMMU_CB_ACTLR) == SMMU_ACTLR_QSMMU500_GPU, "CB1 ACTLR=0x32b");
-	CHECK(*reg(G8_SMMU + smmu_context(&gmu_space) + SMMU_CB_TCR2) == SMMU_TCR2_PA(1u), "CB1 TCR2 OAS=1");
+	CHECK(*reg(G8_SMMU + adreno_smmu_context(&adreno_gmu_space) + SMMU_CB_ACTLR) == SMMU_ACTLR_QSMMU500_GPU, "CB1 ACTLR=0x32b");
+	CHECK(*reg(G8_SMMU + adreno_smmu_context(&adreno_gmu_space) + SMMU_CB_TCR2) == SMMU_TCR2_PA(1u), "CB1 TCR2 OAS=1");
 	CHECK(*reg(G8_SMMU + SMMU_SMR(GMU_MATCH)) == (SMMU_SMR_VALID | GMU_STREAM), "CB1 SMR mask=0");
 
-	step = newest_step = 14;
+	adreno_step = adreno_newest_step = 14;
 	CHECK(step_gmu_firmware(), "step_gmu_firmware loads and verifies ITCM/DTCM/ICACHE");
 	CHECK(g8_gmu_rd(G8_GMU_ITCM_WORD) == itcm_words[0] && g8_gmu_rd(G8_GMU_ITCM_WORD + 1u) == itcm_words[1],
 	    "ITCM MMIO words written");
 	CHECK(g8_gmu_rd(G8_GMU_DTCM_WORD + (0x3f98u >> 2)) == dtcm_words[0], "DTCM MMIO word written");
-	CHECK(memcmp((const void *)gmu_blocks[0].memory, icache_words, sizeof(icache_words)) == 0, "ICACHE DDR written");
+	CHECK(memcmp((const void *)adreno_gmu_blocks[0].memory, icache_words, sizeof(icache_words)) == 0, "ICACHE DDR written");
 
 	/* Negative: prealloc overlapping HFI (0x60004000) must be rejected */
 	b = (struct gmu_firmware_block){ 0x60003000u, 0, GMU_FIRMWARE_NEEDS_KEPT, 0x2000 };
@@ -1105,8 +1103,8 @@ gen8_zap_mbn_order_and_fail_closed(void)
 	build_synthetic_mbn(mbn, sizeof(mbn));
 	image_data = mbn;
 	image_size = sizeof(mbn);
-	core_is_on = true;
-	step = newest_step = 19;
+	adreno_core_is_on = true;
+	adreno_step = adreno_newest_step = 19;
 	test_scm_hook = gen8_zap_scm_hook;
 
 	/* Step 19 on Gen8: failed PAS_SHUTDOWN(13) MUST fail closed and keep zap_is_loaded=true so step 20 cannot touch TSB */
@@ -1118,14 +1116,14 @@ gen8_zap_mbn_order_and_fail_closed(void)
 	scm_calls = 0;
 	fail_scm_fn = SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN;
 	CHECK(!step_zap_load(), "step 19 fails closed when PAS_SHUTDOWN(13) fails");
-	CHECK(zap_is_loaded && scm_calls == 1u, "zap_is_loaded remains conservatively true after PAS_SHUTDOWN failure");
-	core_space_is_on = true;
-	step = newest_step = 20;
+	CHECK(adreno_zap_is_loaded && scm_calls == 1u, "zap_is_loaded remains conservatively true after PAS_SHUTDOWN failure");
+	adreno_core_space_is_on = true;
+	adreno_step = adreno_newest_step = 20;
 	write_count = 0;
 	CHECK(!step_core_start(), "step 20 refuses TSB writes after step 19 PAS_SHUTDOWN failure");
 	CHECK(written(G8_GPU + GPU_WORD(G8_RBBM_SECVID_TSB_CNTL), 0u, 0) < 0, "TSB untouched after PAS_SHUTDOWN failure");
-	core_space_is_on = false;
-	step = newest_step = 19;
+	adreno_core_space_is_on = false;
+	adreno_step = adreno_newest_step = 19;
 
 	/* Step 19 on Gen8 cold boot (-0x300048): probes PAS_INIT_IMAGE(13) + requires confirmed PAS_SHUTDOWN(13) == 0 */
 	memset(test_zap_buf, 0xee, sizeof(test_zap_buf));
@@ -1136,7 +1134,7 @@ gen8_zap_mbn_order_and_fail_closed(void)
 	scm_calls = 0;
 	fail_scm_fn = 0;
 	CHECK(step_zap_load(), "step 19 succeeds on cold boot (-0x300048) after PAS_INIT_IMAGE + PAS_SHUTDOWN confirm");
-	CHECK(!zap_is_loaded && !test_zap_mapped && scm_calls == 3u &&
+	CHECK(!adreno_zap_is_loaded && !test_zap_mapped && scm_calls == 3u &&
 	    scm_log[0].function == (SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN) &&
 	    scm_log[1].function == (SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE) &&
 	    scm_log[2].function == (SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN),
@@ -1149,7 +1147,7 @@ gen8_zap_mbn_order_and_fail_closed(void)
 	scm_calls = 0;
 	fail_scm_fn = 0;
 	CHECK(!step_zap_load(), "step 19 fails closed if cold-boot follow-up PAS_SHUTDOWN(13) fails");
-	CHECK(zap_is_loaded, "zap_is_loaded set true when cold-boot follow-up PAS_SHUTDOWN fails");
+	CHECK(adreno_zap_is_loaded, "zap_is_loaded set true when cold-boot follow-up PAS_SHUTDOWN fails");
 
 	/* Cold boot (-0x300048) where PAS_INIT_IMAGE(13) fails -> MUST fail closed and block TSB */
 	test_zap_cold_boot = true;
@@ -1158,7 +1156,7 @@ gen8_zap_mbn_order_and_fail_closed(void)
 	scm_calls = 0;
 	fail_scm_fn = SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE;
 	CHECK(!step_zap_load(), "step 19 fails closed if cold-boot PAS_INIT_IMAGE(13) probe fails");
-	CHECK(zap_is_loaded && scm_calls == 2u, "stopped immediately after PAS_INIT_IMAGE failure (calls=%u)", scm_calls);
+	CHECK(adreno_zap_is_loaded && scm_calls == 2u, "stopped immediately after PAS_INIT_IMAGE failure (calls=%u)", scm_calls);
 	test_zap_cold_boot = false;
 	test_zap_second_shutdown_fail = false;
 	test_zap_shutdown_calls = 0;
@@ -1169,7 +1167,7 @@ gen8_zap_mbn_order_and_fail_closed(void)
 	scm_calls = 0;
 	fail_scm_fn = 0;
 	CHECK(step_zap_load(), "step 19 verifies MBN and defers auth on Gen8");
-	CHECK(!zap_is_loaded && !test_zap_mapped && scm_calls == 1u &&
+	CHECK(!adreno_zap_is_loaded && !test_zap_mapped && scm_calls == 1u &&
 	    scm_log[0].function == (SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN) && scm_log[0].a0 == PAS_GPU,
 	    "step 19 only called PAS_SHUTDOWN(13) without authenticating or mapping carveout (calls=%u)", scm_calls);
 
@@ -1221,8 +1219,8 @@ gen8_zap_mbn_order_and_fail_closed(void)
 		    "only non-hash PT_LOAD copied into carveout");
 	}
 	/* Fourth: step_core_start MUST refuse to write RBBM_SECVID_TSB_* if zap is already authenticated */
-	core_space_is_on = true;
-	step = newest_step = 20;
+	adreno_core_space_is_on = true;
+	adreno_step = adreno_newest_step = 20;
 	write_count = 0;
 	CHECK(!step_core_start(), "step_core_start fails closed when zap_is_loaded is true");
 	CHECK(written(G8_GPU + GPU_WORD(G8_RBBM_SECVID_TSB_CNTL), 0u, 0) < 0,
@@ -1233,8 +1231,8 @@ gen8_zap_mbn_order_and_fail_closed(void)
 static void
 gen8_mock_hfi_ack_without_irq(void)
 {
-	volatile struct hfi_queue *q0 = &hfi->queue[0];
-	volatile uint32_t *d0 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	volatile struct hfi_queue *q0 = &adreno_hfi->queue[0];
+	volatile uint32_t *d0 = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(0));
 
 	while (q0->read != q0->write) {
 		uint32_t at = q0->read % HFI_QUEUE_WORDS;
@@ -1257,15 +1255,15 @@ gen8_hfi_ack_bit19_and_oob_topbits(void)
 	uint32_t verdict = ~0u;
 
 	phone_gen8();
-	step = newest_step = 17;
-	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	adreno_step = adreno_newest_step = 17;
+	adreno_hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
-		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		adreno_hfi->queue[i].words = HFI_QUEUE_WORDS;
 	}
 	answer(ack_wrong_id, 3);
-	CHECK(!hfi_receive_match(1, 7, sent_hdr, true, &verdict), "mismatched msg_id rejected");
+	CHECK(!adreno_hfi_receive_match(1, 7, sent_hdr, true, &verdict), "mismatched msg_id rejected");
 	answer(ack_bit19, 3);
-	CHECK(hfi_receive_match(1, 7, sent_hdr, true, &verdict) && verdict == 0,
+	CHECK(adreno_hfi_receive_match(1, 7, sent_hdr, true, &verdict) && verdict == 0,
 	    "ACK with bit 19 flipped accepted with verdict 0");
 
 	/* End-to-end hfi_send() + step_core_power() with INTR_INFO bit 0 = 0 (masked by 0xffff7ff9) and adreno_speed=18 */
@@ -1273,11 +1271,11 @@ gen8_hfi_ack_bit19_and_oob_topbits(void)
 	*reg(G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU))) = 0;
 	gen8_hfi_doorbell_hook = gen8_mock_hfi_ack_without_irq;
 	gen8_oob_auto_ack = true;
-	gmu_talks = true;
+	adreno_gmu_talks = true;
 	boot_args = "adreno_speed=18";
 	CHECK(step_core_power(), "Gen8 step_core_power succeeds via Q1 direct polling with MSGQ IRQ bit 0 masked");
-	CHECK(core_khz == 1200000u && gen8_active_perf_idx == 18u && gen8_active_bw_vote == 0xffff000bu,
-	    "1200 MHz OPP selected DDR bus idx 11 (khz=%u idx=%u bw=%#x)", core_khz, gen8_active_perf_idx,
+	CHECK(adreno_core_khz == 1200000u && gen8_active_perf_idx == 18u && gen8_active_bw_vote == 0xffff000bu,
+	    "1200 MHz OPP selected DDR bus idx 11 (khz=%u idx=%u bw=%#x)", adreno_core_khz, gen8_active_perf_idx,
 	    gen8_active_bw_vote);
 	gen8_hfi_doorbell_hook = NULL;
 	boot_args = "";
@@ -1295,7 +1293,7 @@ gen8_hfi_ack_bit19_and_oob_topbits(void)
 	    "OOB_BOOT_SLUMBER clear wrote bit 31 to 0x1f994");
 	CHECK(g8_oob_set_bit(G8_OOB_GPU_SET) == (1u << 28) && g8_oob_clr_bit(G8_OOB_GPU_SET) == (1u << 29) &&
 	    g8_oob_ack_bit(G8_OOB_GPU_SET) == (1u << 30), "OOB_GPU_SET bits 28/29/30");
-	free((void *)(uintptr_t)hfi);
+	free((void *)(uintptr_t)adreno_hfi);
 }
 
 /* 7. Gen8 pwrup_reglist patching (73/48/57 counts) and fenced WPTR retry */
@@ -1307,8 +1305,8 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 
 	phone_gen8();
 	gen8_first_slice = 0;
-	core_pwrup.memory = (vm_offset_t)page;
-	core_pwrup.size = sizeof(page);
+	adreno_core_pwrup.memory = (vm_offset_t)page;
+	adreno_core_pwrup.size = sizeof(page);
 	*reg(G8_GPU + GPU_WORD(0x440)) = 0x12345678u;
 	*reg(G8_GPU + GPU_WORD(0xae6b)) = 0x87654321u;
 	*reg(G8_GPU + GPU_WORD(0x8600)) = 0xdeadbeefu;
@@ -1359,18 +1357,18 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 
 	bzero(rb_words, sizeof(rb_words));
 	bzero(scratch_page, sizeof(scratch_page));
-	core_ring.memory = (vm_offset_t)rb_words;
-	core_ring.size = sizeof(rb_words);
-	core_scratch.memory = (vm_offset_t)scratch_page;
-	core_scratch.size = sizeof(scratch_page);
-	ring_at = ring_sent = 0;
-	gpu_kept = true;
-	gpu_gx_lost = false;
+	adreno_core_ring.memory = (vm_offset_t)rb_words;
+	adreno_core_ring.size = sizeof(rb_words);
+	adreno_core_scratch.memory = (vm_offset_t)scratch_page;
+	adreno_core_scratch.size = sizeof(scratch_page);
+	adreno_ring_at = adreno_ring_sent = 0;
+	adreno_gpu_kept = true;
+	adreno_gpu_gx_lost = false;
 	*reg(G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU))) = 0;
 	*reg(G8_GPU + GPU_WORD(G8_CP_RB_RPTR)) = 0;
 	fence = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
-	CHECK(fence == 1u && ring_at == 50u, "Gen8 hakios_gpu_submit (gpu_exact=1) returned fence=%u ring_at=%u (expected 50)",
-	    fence, ring_at);
+	CHECK(fence == 1u && adreno_ring_at == 50u, "Gen8 hakios_gpu_submit (gpu_exact=1) returned fence=%u ring_at=%u (expected 50)",
+	    fence, adreno_ring_at);
 	/* 0..1: CP_THREAD_CONTROL(SYNC_THREADS | THREAD_BR) */
 	CHECK(((rb_words[0] >> 16) & 0x7fu) == CP_THREAD_CONTROL && rb_words[1] == (G8_SYNC_THREADS | G8_THREAD_BR),
 	    "Gen8 submit starts with SYNC_THREADS | THREAD_BR (%#x %#x)", rb_words[0], rb_words[1]);
@@ -1419,14 +1417,14 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 
 	/* Also check gpu_exact=0 omits CP_WAIT_FOR_IDLE (49 words) */
 	{
-		uint32_t before = ring_at;
+		uint32_t before = adreno_ring_at;
 
-		gpu_exact = 0;
+		adreno_gpu_exact = 0;
 		fence = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
-		gpu_exact = 1;
-		CHECK(fence == 2u && (ring_at - before) == 49u &&
+		adreno_gpu_exact = 1;
+		CHECK(fence == 2u && (adreno_ring_at - before) == 49u &&
 		    ((rb_words[before + 36u] >> 16) & 0x7fu) == CP_REG_TO_MEM,
-		    "Gen8 hakios_gpu_submit (gpu_exact=0) emitted 49 words without WFI (got %u)", ring_at - before);
+		    "Gen8 hakios_gpu_submit (gpu_exact=0) emitted 49 words without WFI (got %u)", adreno_ring_at - before);
 	}
 
 	/* Verify hakios_gpu_parameter Gen8 HAS_PRR (0x15) and AQE (0x17) return 0 */
@@ -1471,18 +1469,18 @@ gen8_pwrup_reglist_and_fenced_wptr(void)
 
 	/* Dropped fenced WPTR write must return 0 and roll back ring_at, ring_sent, and gpu_fence */
 	{
-		uint32_t prev_at = ring_at, prev_sent = ring_sent, prev_fence = gpu_fence;
+		uint32_t prev_at = adreno_ring_at, prev_sent = adreno_ring_sent, prev_fence = adreno_gpu_fence;
 
 		gen8_fence_drop_reads = 250u;
 		CHECK(hakios_gpu_submit(&ib_addr, &ib_words, 1u) == 0u, "fenced WPTR timeout returns 0 (failure)");
-		CHECK(ring_at == prev_at && ring_sent == prev_sent && gpu_fence == prev_fence,
-		    "failed submit rolled back state (at %u/%u sent %u/%u fence %u/%u)", ring_at, prev_at, ring_sent,
-		    prev_sent, gpu_fence, prev_fence);
+		CHECK(adreno_ring_at == prev_at && adreno_ring_sent == prev_sent && adreno_gpu_fence == prev_fence,
+		    "failed submit rolled back state (at %u/%u sent %u/%u fence %u/%u)", adreno_ring_at, prev_at, adreno_ring_sent,
+		    prev_sent, adreno_gpu_fence, prev_fence);
 		gen8_fence_drop_reads = 0u;
 	}
-	core_ring.memory = 0;
-	core_scratch.memory = 0;
-	gpu_kept = false;
+	adreno_core_ring.memory = 0;
+	adreno_core_scratch.memory = 0;
+	adreno_gpu_kept = false;
 }
 
 /* 8. Gen8 power-off fail-closed safety, confirmed shutdown, VA limit, and ZERO touches to SC7280 debug muxes */
@@ -1495,9 +1493,9 @@ gen8_quiesce_and_power_off_no_debug_mux(void)
 	gpu_va = 1;
 	CHECK(hakios_gpu_parameter(0x0f, &val) && val == 0xd0000000ull, "Gen8 VA_SIZE reserves TSB [0xf0000000, 4GB): %#llx",
 	    (unsigned long long)val);
-	gpu_kept = true;
-	core_is_on = true;
-	core_khz = 222000u;
+	adreno_gpu_kept = true;
+	adreno_core_is_on = true;
+	adreno_core_khz = 222000u;
 	CHECK(hakios_gpu_parameter(0x04, &val) && val == 1200000000ull,
 	    "Gen8 MAX_FREQ reports top OPP 1.2 GHz despite active core_khz=222 MHz (got %llu)",
 	    (unsigned long long)val);
@@ -1507,27 +1505,27 @@ gen8_quiesce_and_power_off_no_debug_mux(void)
 	    "zero SC7280 debug mux writes");
 
 	/* Case A: GBIF halt fails -> MUST leave SMMU contexts, GPUCC clocks, AND CX power intact (no unsafe collapse!) */
-	smmu_page = 0x1000;
-	smmu_pages = 16;
-	gmu_runs = true;
-	rsc_awake = true;
-	gmu_space_is_on = true;
-	core_space_is_on = true;
-	second_stream_is_on = true;
-	cx_ours = true;
+	adreno_smmu_page = 0x1000;
+	adreno_smmu_pages = 16;
+	adreno_gmu_runs = true;
+	adreno_rsc_awake = true;
+	adreno_gmu_space_is_on = true;
+	adreno_core_space_is_on = true;
+	adreno_second_stream_is_on = true;
+	adreno_cx_ours = true;
 	for (uint32_t i = 0; i < G8_RSCC_TCS_COUNT; i++) {
 		*reg(G8_RSCC + G8_RSCC_TCS_STATUS(i)) = 1;
 	}
-	*reg(gbif.phys + GBIF_HALT_ACK) = 0;    /* GBIF halt fails */
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 0;    /* GBIF halt fails */
 	*reg(G8_SMMU + SMMU_SMR(SECOND_MATCH)) = SMMU_SMR_VALID | 1u;
 	*reg(G8_SMMU + SMMU_S2CR(SECOND_MATCH)) = 0u;
-	*reg(G8_SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR) = SMMU_SCTLR_ON;
+	*reg(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR) = SMMU_SCTLR_ON;
 	write_count = 0;
 	gpu_block_stop();
 	CHECK((*reg(G8_RSCC + 0x10) & G8_RSCC_ASLEEP) != 0, "RSCC sleep polled bit 30");
-	CHECK(core_space_is_on && gmu_space_is_on && second_stream_is_on &&
+	CHECK(adreno_core_space_is_on && adreno_gmu_space_is_on && adreno_second_stream_is_on &&
 	    *reg(G8_SMMU + SMMU_SMR(SECOND_MATCH)) == (SMMU_SMR_VALID | 1u) &&
-	    *reg(G8_SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR) == SMMU_SCTLR_ON,
+	    *reg(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR) == SMMU_SCTLR_ON,
 	    "GBIF halt failure kept SMMU contexts and stream 1 intact");
 	CHECK((*reg(G8_GPUCC + G8_GPUCC_CX_GDSCR) & GDSC_POWER_ON) != 0 &&
 	    (*reg(G8_GPUCC + G8_GPUCC_CX_GMU_CBCR) & CBCR_ENABLE) != 0,
@@ -1539,18 +1537,18 @@ gen8_quiesce_and_power_off_no_debug_mux(void)
 	/* Subsequent loader_return quiesce MUST honor gen8_smmu_unsafe and NOT tear down preserved SMMU contexts */
 	write_count = 0;
 	hakios_adreno_quiesce();
-	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && core_space_is_on && gmu_space_is_on && second_stream_is_on,
+	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && adreno_core_space_is_on && adreno_gmu_space_is_on && adreno_second_stream_is_on,
 	    "hakios_adreno_quiesce preserved SMMU contexts after failed gpu_block_stop GBIF halt");
 
 	/* Case B: Confirmed shutdown (RSCC asleep + GBIF halt ACK == 3) -> disables SMMU (incl. stream 1) and collapses CX */
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
-	rsc_awake = true;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
+	adreno_rsc_awake = true;
 	write_count = 0;
 	gpu_block_stop();
-	CHECK(!core_space_is_on && !gmu_space_is_on && !second_stream_is_on &&
+	CHECK(!adreno_core_space_is_on && !adreno_gmu_space_is_on && !adreno_second_stream_is_on &&
 	    *reg(G8_SMMU + SMMU_SMR(SECOND_MATCH)) == 0u &&
 	    *reg(G8_SMMU + SMMU_S2CR(SECOND_MATCH)) == SMMU_S2CR_FAULT &&
-	    *reg(G8_SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR) == 0,
+	    *reg(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR) == 0,
 	    "confirmed shutdown disabled SMMU contexts and stream 1");
 	CHECK(!(*reg(G8_GPUCC + G8_GPUCC_CX_GDSCR) & GDSC_POWER_ON), "confirmed shutdown collapsed CX via 0x9080");
 	CHECK(writes_to(GCC + 0x62000, GCC + 0x62040) == 0 && writes_to(G8_GPUCC + 0x1568, G8_GPUCC + 0x156c) == 0 &&
@@ -1563,55 +1561,55 @@ gen8_quiesce_and_power_off_no_debug_mux(void)
 	*reg(G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU))) = 0x3u;       /* GX off! */
 	*reg(G8_GPU + GPU_WORD(G8_RBBM_STATUS)) = 0x80000001u;                          /* would appear busy if read */
 	*reg(G8_GPU + GPU_WORD(G8_RBBM_GBIF_HALT_ACK)) = 0u;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
-	core_runs = true;
-	core_is_on = true;
-	core_stuck = true;
-	gpu_gx_lost = false;
-	gmu_runs = true;
-	rsc_awake = true;
-	cx_ours = true;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
+	adreno_core_runs = true;
+	adreno_core_is_on = true;
+	adreno_core_stuck = true;
+	adreno_gpu_gx_lost = false;
+	adreno_gmu_runs = true;
+	adreno_rsc_awake = true;
+	adreno_cx_ours = true;
 	write_count = 0;
 	gpu_block_stop();
-	CHECK(gpu_gx_lost, "gen8_gmu_power_off detected unexpected GX loss via g8_gx_is_on()");
+	CHECK(adreno_gpu_gx_lost, "gen8_gmu_power_off detected unexpected GX loss via g8_gx_is_on()");
 	CHECK(writes_to(G8_GPU, G8_GPU + GPU_WORD(0x3c00)) == 0, "GX RBBM registers NOT written when GX is off");
-	core_stuck = false;
+	adreno_core_stuck = false;
 
 	/* Case D: Direct panic hakios_adreno_quiesce() checks SMMU vote clock AND GBIF halt before touching SMMU */
 	*reg(G8_GPUCC + G8_GPUCC_CX_GDSCR) = GDSC_POWER_ON;
-	cx_off = false;
+	adreno_cx_off = false;
 	gen8_smmu_unsafe = false;
-	core_space_is_on = true;
-	second_stream_is_on = true;
-	gmu_space_is_on = true;
+	adreno_core_space_is_on = true;
+	adreno_second_stream_is_on = true;
+	adreno_gmu_space_is_on = true;
 	/* D1: SMMU vote clock off -> zero SMMU writes */
 	*reg(G8_GPUCC + G8_GPUCC_SMMU_VOTE_CBCR) = CBCR_OFF;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
 	write_count = 0;
 	hakios_adreno_quiesce();
-	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && core_space_is_on && second_stream_is_on,
+	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && adreno_core_space_is_on && adreno_second_stream_is_on,
 	    "panic quiesce skipped SMMU when SMMU vote clock is off");
 	/* D2: SMMU vote clock ON, core_runs=true with GX ON, but RBBM GBIF halt fails -> must NOT lift halt or touch SMMU */
 	*reg(G8_GPUCC + G8_GPUCC_SMMU_VOTE_CBCR) = CBCR_ENABLE;
 	*reg(G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU))) = 0u;
 	*reg(G8_GPU + GPU_WORD(G8_RBBM_GBIF_HALT_ACK)) = 0u;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
-	core_runs = true;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
+	adreno_core_runs = true;
 	write_count = 0;
 	hakios_adreno_quiesce();
-	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && core_space_is_on &&
-	    written(gbif.phys + GBIF_HALT, 0u, 0) < 0,
+	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && adreno_core_space_is_on &&
+	    written(adreno_gbif.phys + GBIF_HALT, 0u, 0) < 0,
 	    "panic quiesce kept GBIF halted and skipped SMMU when core_bus_halt(true) failed");
 	/* D3: SMMU vote clock ON and CX GBIF halts cleanly -> Stream 1 disabled before CB0 */
 	*reg(G8_SMMU + SMMU_SMR(SECOND_MATCH)) = SMMU_SMR_VALID | 1u;
-	*reg(G8_SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR) = SMMU_SCTLR_ON;
+	*reg(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR) = SMMU_SCTLR_ON;
 	write_count = 0;
 	hakios_adreno_quiesce();
 	{
 		int s1_w = written(G8_SMMU + SMMU_SMR(SECOND_MATCH), 0u, 0);
-		int cb0_w = written(G8_SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR, 0u, 0);
+		int cb0_w = written(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR, 0u, 0);
 
-		CHECK(!core_space_is_on && !second_stream_is_on && !gmu_space_is_on && s1_w >= 0 && cb0_w >= 0 && s1_w < cb0_w,
+		CHECK(!adreno_core_space_is_on && !adreno_second_stream_is_on && !adreno_gmu_space_is_on && s1_w >= 0 && cb0_w >= 0 && s1_w < cb0_w,
 		    "panic quiesce faulted Stream 1 (%d) before disabling CB0 (%d)", s1_w, cb0_w);
 	}
 }
@@ -1621,14 +1619,14 @@ static void
 gen8_stale_stop_safety(void)
 {
 	phone_gen8();
-	step = newest_step = 4;
+	adreno_step = adreno_newest_step = 4;
 
 	/* Case 1: Active GMU (cm3_sysreset=0) and RSCC sleep times out -> must NOT touch SMMU or collapse CX */
 	*reg(G8_GPUCC + G8_GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(G8_GMU + (G8_GMU_CM3_SYSRESET_W * 4u - (G8_GMU - G8_GPU))) = 0u;
 	*reg(G8_GMU + (G8_GMU_CM3_FW_INIT_RESULT_W * 4u - (G8_GMU - G8_GPU))) = GMU_STARTED;
 	*reg(G8_RSCC + G8_RSCC_STATUS0_DRV0) = 0;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
 	gen8_rscc_sleep_fail = true;
 	write_count = 0;
 	CHECK(!step_cx_power(), "Gen8 stale_stop fails closed when RSCC sleep times out");
@@ -1641,7 +1639,7 @@ gen8_stale_stop_safety(void)
 	*reg(G8_GMU + (G8_GMU_CM3_SYSRESET_W * 4u - (G8_GMU - G8_GPU))) = 1u;
 	*reg(G8_GMU + (G8_GMU_CM3_FW_INIT_RESULT_W * 4u - (G8_GMU - G8_GPU))) = 0u;
 	*reg(G8_RSCC + G8_RSCC_STATUS0_DRV0) = 0;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
 	gen8_rscc_sleep_fail = true;
 	write_count = 0;
 	CHECK(step_cx_power(), "Gen8 stale_stop handles cold-reset RSCC (never booted GMU) cleanly");
@@ -1654,7 +1652,7 @@ gen8_stale_stop_safety(void)
 	*reg(G8_GMU + (G8_GMU_CM3_SYSRESET_W * 4u - (G8_GMU - G8_GPU))) = 0u;
 	*reg(G8_GMU + (G8_GMU_CM3_FW_INIT_RESULT_W * 4u - (G8_GMU - G8_GPU))) = GMU_STARTED;
 	*reg(G8_RSCC + G8_RSCC_STATUS0_DRV0) = 0;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 0;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 0;
 	write_count = 0;
 	CHECK(!step_cx_power(), "Gen8 stale_stop fails closed when GBIF halt fails");
 	CHECK(writes_to(G8_SMMU, G8_SMMU + 0x40000) == 0 && (*reg(G8_GPUCC + G8_GPUCC_CX_GDSCR) & GDSC_POWER_ON) != 0,
@@ -1664,7 +1662,7 @@ gen8_stale_stop_safety(void)
 	*reg(G8_GMU + (G8_GMU_CM3_SYSRESET_W * 4u - (G8_GMU - G8_GPU))) = 0u;
 	*reg(G8_GMU + (G8_GMU_CM3_FW_INIT_RESULT_W * 4u - (G8_GMU - G8_GPU))) = GMU_STARTED;
 	*reg(G8_RSCC + G8_RSCC_STATUS0_DRV0) = 0;
-	*reg(gbif.phys + GBIF_HALT_ACK) = 3u;
+	*reg(adreno_gbif.phys + GBIF_HALT_ACK) = 3u;
 	*reg(G8_GPUCC + G8_GPUCC_SMMU_VOTE_CBCR) = 0;
 	write_count = 0;
 	CHECK(step_cx_power(), "Gen8 stale_stop succeeds with SMMU vote clock off");
@@ -1689,7 +1687,7 @@ gen8_stale_stop_safety(void)
 	write_count = 0;
 	CHECK(step_cx_power(), "Gen8 stale_stop succeeds with SMMU vote clock on");
 	{
-		int gbif_w = written(gbif.phys + GBIF_HALT, 2u, 0);
+		int gbif_w = written(adreno_gbif.phys + GBIF_HALT, 2u, 0);
 		int smr0_w = written(G8_SMMU + SMMU_SMR(0), 0u, 0);
 		int smr2_w = written(G8_SMMU + SMMU_SMR(2), 0u, 0);
 		int cb0_w = written(G8_SMMU + (32u + 0u) * 0x1000u + SMMU_CB_SCTLR, 0u, 0);
@@ -1706,9 +1704,9 @@ gen8_stale_stop_safety(void)
 	/* Case 5: SMMU vote clock off during initialization -> cx_ready(), smmu_layout(), and step_smmu() all fail closed */
 	*reg(G8_GPUCC + G8_GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(G8_GPUCC + G8_GPUCC_SMMU_VOTE_CBCR) = CBCR_OFF;
-	step = newest_step = 8;
+	adreno_step = adreno_newest_step = 8;
 	CHECK(!cx_ready(), "Gen8 cx_ready() rejects SMMU vote clock off");
-	CHECK(!smmu_layout(), "Gen8 smmu_layout() refuses SMMU MMIO when SMMU vote clock is off");
+	CHECK(!adreno_smmu_layout(), "Gen8 smmu_layout() refuses SMMU MMIO when SMMU vote clock is off");
 	CHECK(!step_smmu(), "Gen8 step_smmu() fails closed when SMMU vote clock is off");
 }
 
@@ -1719,16 +1717,16 @@ a660_speed_limit_no_overflow(void)
 	static struct adreno_board_profile over;
 
 	phone();
-	over = *gpu_profile;
+	over = *adreno_gpu_profile;
 	over.is_gen8 = false;
 	over.speed_count = 17u;         /* OFF + 16 speeds exceeds struct hfi_perf_table.gpu[16] */
-	gpu_profile = &over;
+	adreno_gpu_profile = &over;
 	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = CBCR_ENABLE;
 	*reg(GPUCC + GPUCC_HUB_AON_CBCR) = CBCR_ENABLE;
 	clock_runs[GPUCC_DEBUG_AHB] = true;
-	gmu_talks = true;
-	step = newest_step = 17;
+	adreno_gmu_talks = true;
+	adreno_step = adreno_newest_step = 17;
 	CHECK(!step_core_power(), "A660 step_core_power rejects speed_count=17 without overflowing perf.gpu[16]");
 }
 
@@ -1740,9 +1738,9 @@ gen8_fuses_aligned_read(void)
 	/* Real silicon values observed on OnePlus 15 (infiniti): 0x221c8140=0x07e00000, 0x221c89dc=0x08e49060 */
 	*reg(G8_QFPROM + 0x140u) = 0x07e00000u;
 	*reg(G8_QFPROM + 0x9dcu) = 0x08e49060u;
-	step = newest_step = 2;
+	adreno_step = adreno_newest_step = 2;
 	CHECK(step_fuses(), "step_fuses succeeds on aligned 32-bit QFPROM words");
-	CHECK(speed_bin == 0xfcu, "speed_bin decodes to Bin 1 (0xfc), got %#x", speed_bin);
+	CHECK(adreno_speed_bin == 0xfcu, "speed_bin decodes to Bin 1 (0xfc), got %#x", adreno_speed_bin);
 	CHECK(gen8_cpr_rev == 1u, "cpr_rev decodes to 1, got %u", gen8_cpr_rev);
 
 	/* Cross-word boundary offset (offset & 3 == 3) still performs two aligned 32-bit reads */
@@ -1780,14 +1778,14 @@ gen8_scm_conventions_and_core_space(void)
 	memset(fake_hfi_buf, 0, sizeof(fake_hfi_buf));
 	test_scm_hook = gen8_scm_conv_hook;
 	gen8_auto_gmu_boot = true;
-	smmu_page = 0x1000;
-	smmu_pages = 32;
+	adreno_smmu_page = 0x1000;
+	adreno_smmu_pages = 32;
 
 	/* Part A: step_gmu_start calls standard SMC 0x42002801 gpu_init_regs(0x0f) BEFORE releasing cm3_sysreset */
-	gmu_space_is_on = true;
-	gmu_hfi.memory = (vm_offset_t)fake_hfi_buf;
-	gmu_hfi.size = sizeof(fake_hfi_buf);
-	step = newest_step = 15;
+	adreno_gmu_space_is_on = true;
+	adreno_gmu_hfi.memory = (vm_offset_t)fake_hfi_buf;
+	adreno_gmu_hfi.size = sizeof(fake_hfi_buf);
+	adreno_step = adreno_newest_step = 15;
 
 	/* A1: non-EOPNOTSUPP error (-1) must fail closed and leave cm3_sysreset == 1 */
 	*reg(G8_GMU + (G8_GMU_CM3_SYSRESET_W * 4u - (G8_GMU - G8_GPU))) = 1u;
@@ -1817,10 +1815,10 @@ gen8_scm_conventions_and_core_space(void)
 	CHECK(step_gmu_start(), "step_gmu_start succeeds when gpu_init_regs returns 0");
 
 	/* Part B: step_core_space calls fast wait_safe(2,0) + standard 32-bit-arg set_smmu_aperture(CB0) and enables CB0 */
-	core_is_on = true;
+	adreno_core_is_on = true;
 	image_data = fake_sqe;
 	image_size = sizeof(fake_sqe);
-	step = newest_step = 18;
+	adreno_step = adreno_newest_step = 18;
 
 	/* B1: set_smmu_aperture failure must fail closed without enabling CB0 */
 	scm_calls = 0;
@@ -1837,22 +1835,22 @@ gen8_scm_conventions_and_core_space(void)
 	    scm_log[1].a2 == 0xffffffffu && scm_log[1].a3 == 0xffffffffu,
 	    "2: standard SMC set_smmu_aperture(0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff) (fn=%#llx a0=%#llx a1=%#llx)",
 	    (unsigned long long)scm_log[1].function, (unsigned long long)scm_log[1].a0, (unsigned long long)scm_log[1].a1);
-	CHECK(!core_space_is_on, "CB0 not enabled after set_smmu_aperture failure");
+	CHECK(!adreno_core_space_is_on, "CB0 not enabled after set_smmu_aperture failure");
 
 	/* B2: set_smmu_aperture succeeds -> CB0 enabled with SMR(0)=0x80000000, Stream 1 mapped, ACTLR=0x32b, HUPCF */
 	scm_calls = 0;
 	gen8_scm_override_fn = 0;
 	CHECK(step_core_space(), "step_core_space succeeds when set_smmu_aperture returns 0");
-	CHECK(core_space_is_on && second_stream_is_on, "CB0 and Stream 1 (gfx3d_lpac) marked on");
+	CHECK(adreno_core_space_is_on && adreno_second_stream_is_on, "CB0 and Stream 1 (gfx3d_lpac) marked on");
 	CHECK(*reg(G8_SMMU + SMMU_SMR(CORE_MATCH)) == (SMMU_SMR_VALID | CORE_STREAM), "CB0 SMR(0)=0x80000000");
 	CHECK(*reg(G8_SMMU + SMMU_SMR(SECOND_MATCH)) == (SMMU_SMR_VALID | 1u) &&
-	    *reg(G8_SMMU + SMMU_S2CR(SECOND_MATCH)) == core_space.context,
+	    *reg(G8_SMMU + SMMU_S2CR(SECOND_MATCH)) == adreno_core_space.context,
 	    "Stream 1 (gfx3d_lpac) mapped to CB0 (SMR=%#x S2CR=%#x)",
 	    *reg(G8_SMMU + SMMU_SMR(SECOND_MATCH)), *reg(G8_SMMU + SMMU_S2CR(SECOND_MATCH)));
-	CHECK(*reg(G8_SMMU + smmu_context(&core_space) + SMMU_CB_ACTLR) == SMMU_ACTLR_QSMMU500_GPU, "CB0 ACTLR=0x32b");
-	CHECK((*reg(G8_SMMU + smmu_context(&core_space) + SMMU_CB_SCTLR) & (SMMU_SCTLR_ON | SMMU_SCTLR_SERVE_AFTER_FAULT)) ==
+	CHECK(*reg(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_ACTLR) == SMMU_ACTLR_QSMMU500_GPU, "CB0 ACTLR=0x32b");
+	CHECK((*reg(G8_SMMU + adreno_smmu_context(&adreno_core_space) + SMMU_CB_SCTLR) & (SMMU_SCTLR_ON | SMMU_SCTLR_SERVE_AFTER_FAULT)) ==
 	    (SMMU_SCTLR_ON | SMMU_SCTLR_SERVE_AFTER_FAULT), "CB0 SCTLR enabled with HUPCF");
-	gmu_hfi.memory = 0;
+	adreno_gmu_hfi.memory = 0;
 	gen8_auto_gmu_boot = false;
 	test_scm_hook = NULL;
 }
@@ -1867,20 +1865,20 @@ gen8_llcc_restores_saved_gbif(void)
 	g8_llcc_and.base = g8_llcc_and.phys;
 	*reg(g8_llcc_and.phys + LLCC_TRP_STATUSn(9u)) = LLCC_STATUS_ACT_COMPLETE;
 	*reg(g8_llcc_and.phys + LLCC_TRP_STATUSn(11u)) = LLCC_STATUS_ACT_COMPLETE;
-	*reg(gbif.phys + GBIF_SCACHE_CNTL0) = 0x12345678u;
-	*reg(gbif.phys + GBIF_SCACHE_CNTL1) = 0x9abcdef0u;
+	*reg(adreno_gbif.phys + GBIF_SCACHE_CNTL0) = 0x12345678u;
+	*reg(adreno_gbif.phys + GBIF_SCACHE_CNTL1) = 0x9abcdef0u;
 
 	gen8_llcc_setup();
 	CHECK(gen8_llcc_active && gen8_scache_saved, "LLCC activated and prior GBIF config saved");
-	CHECK(*reg(gbif.phys + GBIF_SCACHE_CNTL0) != 0x12345678u && *reg(gbif.phys + GBIF_SCACHE_CNTL1) != 0x9abcdef0u,
+	CHECK(*reg(adreno_gbif.phys + GBIF_SCACHE_CNTL0) != 0x12345678u && *reg(adreno_gbif.phys + GBIF_SCACHE_CNTL1) != 0x9abcdef0u,
 	    "GBIF_SCACHE_CNTL0/1 updated for SCID 9 (%#x/%#x)",
-	    *reg(gbif.phys + GBIF_SCACHE_CNTL0), *reg(gbif.phys + GBIF_SCACHE_CNTL1));
+	    *reg(adreno_gbif.phys + GBIF_SCACHE_CNTL0), *reg(adreno_gbif.phys + GBIF_SCACHE_CNTL1));
 
 	gen8_llcc_teardown();
 	CHECK(!gen8_llcc_active && !gen8_scache_saved, "LLCC torn down");
-	CHECK(*reg(gbif.phys + GBIF_SCACHE_CNTL0) == 0x12345678u && *reg(gbif.phys + GBIF_SCACHE_CNTL1) == 0x9abcdef0u,
+	CHECK(*reg(adreno_gbif.phys + GBIF_SCACHE_CNTL0) == 0x12345678u && *reg(adreno_gbif.phys + GBIF_SCACHE_CNTL1) == 0x9abcdef0u,
 	    "GBIF_SCACHE_CNTL0/1 restored to exact prior values (%#x/%#x)",
-	    *reg(gbif.phys + GBIF_SCACHE_CNTL0), *reg(gbif.phys + GBIF_SCACHE_CNTL1));
+	    *reg(adreno_gbif.phys + GBIF_SCACHE_CNTL0), *reg(adreno_gbif.phys + GBIF_SCACHE_CNTL1));
 }
 
 /* 14. Gen8 preemption setup: rollback on partial allocation / ring_run / thread-start failure, and no poller startup race */
@@ -1888,13 +1886,13 @@ static void
 gen8_preempt_setup_rollback_and_race(void)
 {
 	phone_gen8();
-	smmu_page = 0x1000;
-	smmu_pages = 32;
-	core_space_is_on = true;
+	adreno_smmu_page = 0x1000;
+	adreno_smmu_pages = 32;
+	adreno_core_space_is_on = true;
 	gpu8_preempt_arg = 1;
 	gen8_preempt_flag_reader = read_gen8_preempt_on;
-	CHECK(block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, pte_core()), "allocate ring 0");
-	CHECK(block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 0x1000u, pte_core()), "allocate scratch");
+	CHECK(adreno_block_new(&adreno_core_space, &adreno_core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, adreno_pte_core()), "allocate ring 0");
+	CHECK(adreno_block_new(&adreno_core_space, &adreno_core_scratch, CORE_SCRATCH_ADDRESS, 0x1000u, adreno_pte_core()), "allocate scratch");
 
 	/* Case A: partial block_new failure frees all already-allocated preemption blocks */
 	allocations = 0;
@@ -1902,7 +1900,7 @@ gen8_preempt_setup_rollback_and_race(void)
 	gen8_preempt_setup();
 	fail_allocation = 0;
 	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off after partial alloc failure");
-	CHECK(core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
+	CHECK(adreno_core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
 	    g8_core_record[0].memory == 0 && g8_core_record[1].memory == 0,
 	    "all preemption blocks freed and zeroed after partial alloc failure");
 
@@ -1918,7 +1916,7 @@ gen8_preempt_setup_rollback_and_race(void)
 	    *reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO) + 4u) == 0x11223344u &&
 	    *reg(G8_GPU + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE)) == 0u,
 	    "context-switch registers restored after ring_run failure");
-	CHECK(core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
+	CHECK(adreno_core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
 	    g8_core_record[0].memory == 0 && g8_core_record[1].memory == 0,
 	    "all 5 preemption blocks freed after ring_run failure");
 
@@ -1935,7 +1933,7 @@ gen8_preempt_setup_rollback_and_race(void)
 	CHECK(*reg(G8_GPU + GPU_WORD(G8_CP_CONTEXT_SWITCH_SMMU_INFO)) == 0xdeadbeefu &&
 	    *reg(G8_GPU + GPU_WORD(G8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE)) == 0u,
 	    "context-switch registers restored after kernel_thread_start failure");
-	CHECK(core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
+	CHECK(adreno_core_ring1.memory == 0 && g8_core_smmu_info.memory == 0 && g8_core_postamble.memory == 0 &&
 	    g8_core_record[0].memory == 0 && g8_core_record[1].memory == 0,
 	    "all 5 preemption blocks freed after kernel_thread_start failure");
 
@@ -1953,29 +1951,29 @@ gen8_preempt_setup_rollback_and_race(void)
 	gen8_fail_thread_start = false;
 	*reg(G8_GPU + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE)) = 0u;
 	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off when clear-pseudo-regs fails");
-	CHECK(core_ring1.memory != 0 && g8_core_smmu_info.memory != 0 && g8_core_postamble.memory != 0 &&
+	CHECK(adreno_core_ring1.memory != 0 && g8_core_smmu_info.memory != 0 && g8_core_postamble.memory != 0 &&
 	    g8_core_record[0].memory != 0 && g8_core_record[1].memory != 0,
 	    "preemption blocks stay pinned when clear-pseudo-regs ring_run fails");
-	block_free(&core_space, &g8_core_record[1]);
-	block_free(&core_space, &g8_core_record[0]);
-	block_free(&core_space, &g8_core_postamble);
-	block_free(&core_space, &g8_core_smmu_info);
-	block_free(&core_space, &core_ring1);
+	adreno_block_free(&adreno_core_space, &g8_core_record[1]);
+	adreno_block_free(&adreno_core_space, &g8_core_record[0]);
+	adreno_block_free(&adreno_core_space, &g8_core_postamble);
+	adreno_block_free(&adreno_core_space, &g8_core_smmu_info);
+	adreno_block_free(&adreno_core_space, &adreno_core_ring1);
 
 	/* Case C3: simulate CP stall/fault during a8xx_preempt_start AFTER ring_send() publishes WPTR */
 	*reg(G8_GPU + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE)) = 1u;
 	gen8_preempt_setup();
 	*reg(G8_GPU + GPU_WORD(G8_CP_HW_FAULT_STATUS_PIPE)) = 0u;
 	CHECK(!os_atomic_load(&gen8_preempt_on, acquire), "preemption off after post-WPTR CP fault");
-	CHECK(core_ring1.memory != 0 && g8_core_smmu_info.memory != 0 && g8_core_postamble.memory != 0 &&
+	CHECK(adreno_core_ring1.memory != 0 && g8_core_smmu_info.memory != 0 && g8_core_postamble.memory != 0 &&
 	    g8_core_record[0].memory != 0 && g8_core_record[1].memory != 0,
 	    "preemption blocks remain pinned when a8xx_preempt_start fails after WPTR publish");
 	/* Clean up the pinned test blocks before Case D */
-	block_free(&core_space, &g8_core_record[1]);
-	block_free(&core_space, &g8_core_record[0]);
-	block_free(&core_space, &g8_core_postamble);
-	block_free(&core_space, &g8_core_smmu_info);
-	block_free(&core_space, &core_ring1);
+	adreno_block_free(&adreno_core_space, &g8_core_record[1]);
+	adreno_block_free(&adreno_core_space, &g8_core_record[0]);
+	adreno_block_free(&adreno_core_space, &g8_core_postamble);
+	adreno_block_free(&adreno_core_space, &g8_core_smmu_info);
+	adreno_block_free(&adreno_core_space, &adreno_core_ring1);
 
 	/* Case D: successful setup keeps poller running until gen8_preempt_stop() */
 	gen8_preempt_on_at_thread_start = false;
@@ -1992,10 +1990,10 @@ gen8_preempt_setup_rollback_and_race(void)
 	os_atomic_store(&g8_preempt_running, 1u, release);
 	os_atomic_store(&gen8_preempt_on, true, release);
 	gen8_preempt_halted = false;
-	gpu_kept = true;
-	cx_off = false;
+	adreno_gpu_kept = true;
+	adreno_cx_off = false;
 	hakios_gpu_stop();
-	CHECK(!cx_off, "hakios_gpu_stop skipped gpu_block_stop when gen8_preempt_stop timed out");
+	CHECK(!adreno_cx_off, "hakios_gpu_stop skipped gpu_block_stop when gen8_preempt_stop timed out");
 	CHECK(os_atomic_load(&gen8_preempt_on, acquire) && gen8_preempt_halted,
 	    "gen8_preempt_stop signaled halt and preserved preemption state on timeout");
 	os_atomic_store(&g8_preempt_running, 0u, release);
@@ -2005,7 +2003,7 @@ gen8_preempt_setup_rollback_and_race(void)
 	gen8_thread_start_hook_active = false;
 }
 
-/* 15. Gen8 GPU governor: everyday efficiency thermal capping (step >= 5/20 or 3/11, floor idx 6 = 382 MHz), EWMA ramp, and boost */
+/* 15. Gen8 GPU governor: 120 Hz thermal floor (idx 10 = 578 MHz, narrowed ~50% start), EWMA ramp, and boost */
 static void
 gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 {
@@ -2022,7 +2020,7 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 
 		CHECK(cap == max_idx, "th_s=%u/%u leaves GPU unthrottled (cap=%u expected %u)", s, th_of, cap, max_idx);
 	}
-	/* Step 5 begins scaling down smoothly from max_idx, staying >= GPU_GOV_THERMAL_FLOOR_IDX (6 = 382 MHz) through step 17 */
+	/* Step 5 begins scaling down smoothly from max_idx, staying >= GPU_GOV_THERMAL_FLOOR_IDX (10 = 578 MHz) through step 17 */
 	{
 		uint32_t cap5 = gpu_gov_compute_cap(min_idx, max_idx, GPU_GOV_THERMAL_START, th_of, 0u);
 
@@ -2048,19 +2046,20 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 	CHECK(gpu_gov_compute_cap(min_idx, max_idx, 0u, th_of, 9u) == min_idx, "th_g=9 caps to min_idx");
 	CHECK(gpu_gov_compute_cap(min_idx, 5u, 15u, th_of, 0u) <= 5u, "floor never exceeds max_idx=5");
 
-	/* Proportional thresholds when th_of < 20 (narrowed by scmi_max/scmi_prime_max, e.g. th_of = 11 -> ~25% start=3, crit=10) */
+	/* Narrowed SCMI ceiling (th_of < 20): start at ~50% so minor CPU steps do not clamp GPU.
+	 * Case A: th_of = 11 -> start=6, crit=10 */
 	{
 		const uint32_t narrow_of = 11u;
 
-		for (uint32_t s = 0; s < 3u; s++) {
+		for (uint32_t s = 0; s < 6u; s++) {
 			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, narrow_of, 0u);
 
 			CHECK(cap == max_idx, "th_s=%u/%u leaves GPU unthrottled (cap=%u expected %u)", s, narrow_of, cap, max_idx);
 		}
-		uint32_t cap3 = gpu_gov_compute_cap(min_idx, max_idx, 3u, narrow_of, 0u);
-		CHECK(cap3 < max_idx && cap3 >= GPU_GOV_THERMAL_FLOOR_IDX,
-		    "th_s=3/%u begins scaling cleanly at proportional ~25%% start=3 (cap=%u)", narrow_of, cap3);
-		for (uint32_t s = 3u; s < 10u; s++) {
+		uint32_t cap6 = gpu_gov_compute_cap(min_idx, max_idx, 6u, narrow_of, 0u);
+		CHECK(cap6 < max_idx && cap6 >= GPU_GOV_THERMAL_FLOOR_IDX,
+		    "th_s=6/%u begins scaling cleanly at proportional ~50%% start=6 (cap=%u)", narrow_of, cap6);
+		for (uint32_t s = 6u; s < 10u; s++) {
 			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, narrow_of, 0u);
 
 			CHECK(cap >= GPU_GOV_THERMAL_FLOOR_IDX && cap <= max_idx,
@@ -2073,21 +2072,45 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 		CHECK(cap11 == min_idx, "th_s=11/%u reaches min_idx=%u (got %u)", narrow_of, min_idx, cap11);
 	}
 
+	/* Case B: live M7.5 SM8850 narrowed ceiling th_of = 7 (scmi_max=17 / scmi_prime_max=15):
+	 * start = 4 (~50%), crit = 6 (~90%). Step 2 -> full max_idx, step 4 -> >= 578 MHz floor, step 7 crit -> min_idx. */
+	{
+		const uint32_t m75_of = 7u;
+
+		for (uint32_t s = 0; s < 4u; s++) {
+			uint32_t cap = gpu_gov_compute_cap(min_idx, max_idx, s, m75_of, 0u);
+
+			CHECK(cap == max_idx, "th_s=%u/7 leaves GPU unthrottled at max_idx=%u (got %u)", s, max_idx, cap);
+		}
+		uint32_t cap4 = gpu_gov_compute_cap(min_idx, max_idx, 4u, m75_of, 0u);
+		uint32_t cap5 = gpu_gov_compute_cap(min_idx, max_idx, 5u, m75_of, 0u);
+		uint32_t cap6 = gpu_gov_compute_cap(min_idx, max_idx, 6u, m75_of, 0u);
+		uint32_t cap7 = gpu_gov_compute_cap(min_idx, max_idx, 7u, m75_of, 0u);
+
+		CHECK(cap4 < max_idx && cap4 >= GPU_GOV_THERMAL_FLOOR_IDX,
+		    "th_s=4/7 scales down while staying >= 578 MHz floor idx 10 (got %u)", cap4);
+		CHECK(cap5 >= GPU_GOV_THERMAL_FLOOR_IDX && cap5 <= cap4,
+		    "th_s=5/7 stays >= 578 MHz floor idx 10 (got %u)", cap5);
+		CHECK(cap6 < GPU_GOV_THERMAL_FLOOR_IDX && cap6 > min_idx,
+		    "th_s=6/7 (crit) lifts floor below idx 10 (got %u)", cap6);
+		CHECK(cap7 == min_idx, "th_s=7/7 (crit max) reaches min_idx=%u (got %u)", min_idx, cap7);
+	}
+
 	/* Everyday efficiency constants: 16 ms poll, boost ~580 MHz (idx 10 = 578 MHz on SM8850 Bin 1 / 120 ms),
-	 * wake ~425 MHz (idx 7 = 422 MHz), down hyst 4 (~64 ms), idle 250 ms, thermal start 5 (~25%),
-	 * floor ~385 MHz (idx 6 = 382 MHz), and 726 MHz -> bw_idx 5 */
-	const uint32_t wake_idx = gpu_gov_idx_for_khz(gpu_profile, GPU_GOV_WAKE_KHZ, GPU_GOV_WAKE_IDX);
-	const uint32_t boost_idx = gpu_gov_idx_for_khz(gpu_profile, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_IDX);
-	const uint32_t floor_idx = gpu_gov_idx_for_khz(gpu_profile, GPU_GOV_THERMAL_FLOOR_KHZ, GPU_GOV_THERMAL_FLOOR_IDX);
+	 * wake ~425 MHz (idx 7 = 422 MHz), down hyst 4 (~64 ms), idle 250 ms, thermal start 5 (~25% of 20),
+	 * floor ~580 MHz (idx 10 = 578 MHz), and 726 MHz -> bw_idx 5 */
+	const uint32_t wake_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_WAKE_KHZ, GPU_GOV_WAKE_IDX);
+	const uint32_t boost_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_IDX);
+	const uint32_t floor_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_THERMAL_FLOOR_KHZ, GPU_GOV_THERMAL_FLOOR_IDX);
 
 	CHECK(GPU_GOV_MS == 16u && GPU_GOV_IDLE_MS == 250u,
 	    "GPU_GOV_MS=16, GPU_GOV_IDLE_MS=250 (got %u / %u)", GPU_GOV_MS, GPU_GOV_IDLE_MS);
 	CHECK(boost_idx == 10u && GPU_GOV_BOOST_KHZ == 580000u && GPU_GOV_BOOST_MS == 120u,
 	    "SM8850 Bin 1 boost resolves to idx 10 (578 MHz) / 120 ms (got %u / %u / %u)",
 	    boost_idx, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_MS);
-	CHECK(wake_idx == 7u && floor_idx == 6u && GPU_GOV_WAKE_KHZ == 425000u &&
-	    GPU_GOV_THERMAL_FLOOR_KHZ == 385000u && GPU_GOV_DOWN_HYST == 4u && GPU_GOV_THERMAL_START == 5u,
-	    "SM8850 Bin 1 wake=7 (422 MHz), floor=6 (382 MHz), DOWN_HYST=4, TH_START=5 (got %u / %u / %u / %u)",
+	CHECK(wake_idx == 7u && floor_idx == 10u && GPU_GOV_WAKE_KHZ == 425000u &&
+	    GPU_GOV_THERMAL_FLOOR_KHZ == 580000u && GPU_GOV_DOWN_HYST == 4u && GPU_GOV_THERMAL_START == 5u,
+	    "SM8850 Bin 1 wake=7 (422 MHz), floor=10 (578 MHz), DOWN_HYST=4, TH_START=5 (got %u / %u / %u / %u)",
 	    wake_idx, floor_idx, GPU_GOV_DOWN_HYST, GPU_GOV_THERMAL_START);
 	CHECK(gen8_bw_idx_for_khz(726000u) == 5u && gen8_bw_idx_for_khz(578000u) == 3u &&
 	    gen8_bw_idx_for_khz(422000u) == 3u && gen8_bw_idx_for_khz(382000u) == 2u,
@@ -2142,7 +2165,7 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 			200000u, 310000u, 380000u, 420000u, 520000u, 610000u, 760000u, 920000u,
 		};
 		struct adreno_board_profile alt = gen8_test_profile;
-		const struct adreno_board_profile *saved = gpu_profile;
+		const struct adreno_board_profile *saved = adreno_gpu_profile;
 
 		alt.speed_count = 9u;           /* off + 8 OPPs (indices 1..8) */
 		alt.default_speed = 1u;
@@ -2155,12 +2178,12 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 		uint32_t alt_wake = gpu_gov_idx_for_khz(&alt, GPU_GOV_WAKE_KHZ, GPU_GOV_WAKE_IDX);
 		uint32_t alt_floor = gpu_gov_idx_for_khz(&alt, GPU_GOV_THERMAL_FLOOR_KHZ, GPU_GOV_THERMAL_FLOOR_IDX);
 
-		CHECK(alt_boost == 5u && alt_wake == 4u && alt_floor == 3u,
-		    "synthetic 8-OPP table resolves boost=5 (520 MHz), wake=4 (420 MHz), floor=3 (380 MHz): got %u/%u/%u",
+		CHECK(alt_boost == 5u && alt_wake == 4u && alt_floor == 5u,
+		    "synthetic 8-OPP table resolves boost=5 (520 MHz), wake=4 (420 MHz), floor=5 (520 MHz): got %u/%u/%u",
 		    alt_boost, alt_wake, alt_floor);
-		gpu_profile = &alt;
-		CHECK(gpu_gov_compute_cap(1u, 8u, 15u, 20u, 0u) == 3u,
-		    "synthetic Gen8 thermal cap honors frequency-resolved floor idx 3 (380 MHz), got %u",
+		adreno_gpu_profile = &alt;
+		CHECK(gpu_gov_compute_cap(1u, 8u, 15u, 20u, 0u) == 5u,
+		    "synthetic Gen8 thermal cap honors frequency-resolved floor idx 5 (520 MHz), got %u",
 		    gpu_gov_compute_cap(1u, 8u, 15u, 20u, 0u));
 		CHECK(gpu_gov_compute_target(1u, 8u, 1u, alt_wake, alt_boost, 0u, 0u, 1u, true, false, false, true, &down_ticks, &high_ticks) == 4u,
 		    "synthetic Gen8 wake targets idx 4 (420 MHz)");
@@ -2170,7 +2193,7 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 		/* Edge cases: all non-zero OPPs exceed target_khz -> idx 1; all-zero speeds -> clamped fallback; NULL -> fallback */
 		struct adreno_board_profile high = alt;
 		high.speed_count = 4u;
-		high.speeds[1].khz = 500000u;
+		high.speeds[1].khz = 600000u;
 		high.speeds[2].khz = 700000u;
 		high.speeds[3].khz = 900000u;
 		CHECK(gpu_gov_idx_for_khz(&high, GPU_GOV_THERMAL_FLOOR_KHZ, GPU_GOV_THERMAL_FLOOR_IDX) == 1u,
@@ -2183,7 +2206,7 @@ gen8_gpu_gov_thermal_decoupling_and_ramp(void)
 		    "all-zero speeds clamp fallback to [1, speed_count-1]");
 		CHECK(gpu_gov_idx_for_khz(NULL, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_IDX) == GPU_GOV_BOOST_IDX,
 		    "NULL profile returns fallback_idx");
-		gpu_profile = saved;
+		adreno_gpu_profile = saved;
 	}
 }
 
@@ -2193,25 +2216,25 @@ gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
 {
 	phone_gen8();
 	fake_delay_divisor = 1;
-	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	adreno_hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
-		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		adreno_hfi->queue[i].words = HFI_QUEUE_WORDS;
 	}
 	gen8_hfi_doorbell_hook = gen8_mock_hfi_ack_without_irq;
-	gpu_profile = &gen8_test_profile;
+	adreno_gpu_profile = &gen8_test_profile;
 	gen8_test_profile.default_speed = 1u;   /* 160 MHz */
 	gpu_gov = 1u;
 	gpu_gov_max_idx = 15u;                  /* 1000 MHz */
-	gpu_kept = true;
-	gpu_gx_lost = false;
-	gmu_talks = true;
-	core_is_on = true;
+	adreno_gpu_kept = true;
+	adreno_gpu_gx_lost = false;
+	adreno_gmu_talks = true;
+	adreno_core_is_on = true;
 	gen8_active_perf_idx = 1u;
-	core_khz = gpu_profile->speeds[1].khz;
-	os_atomic_store(&gpu_committed_fence, 0u, release);
-	os_atomic_store(&gpu_last_submit_at, 0ull, release);
+	adreno_core_khz = adreno_gpu_profile->speeds[1].khz;
+	os_atomic_store(&adreno_gpu_committed_fence, 0u, release);
+	os_atomic_store(&adreno_gpu_last_submit_at, 0ull, release);
 	os_atomic_store(&gpu_boost_at, 0ull, release);
-	os_atomic_store(&gpu_submit_seq, 0u, release);
+	os_atomic_store(&adreno_gpu_submit_seq, 0u, release);
 	test_thermal_step_val = 4u;             /* mild thermal step 4/20 (< GPU_GOV_THERMAL_START=5) */
 	test_thermal_step_of = 20u;
 
@@ -2231,16 +2254,16 @@ gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
 	for (unsigned i = 0; i < 60 && gen8_active_perf_idx != GPU_GOV_BOOST_IDX; i++) {
 		usleep(5000);
 	}
-	CHECK(gen8_active_perf_idx == GPU_GOV_BOOST_IDX && core_khz == 578000u,
-	    "hakios_gpu_boost woke sleeping governor to 578 MHz (idx=%u khz=%u)", gen8_active_perf_idx, core_khz);
+	CHECK(gen8_active_perf_idx == GPU_GOV_BOOST_IDX && adreno_core_khz == 578000u,
+	    "hakios_gpu_boost woke sleeping governor to 578 MHz (idx=%u khz=%u)", gen8_active_perf_idx, adreno_core_khz);
 
 	/* Wait for boost (120 ms) to expire -> returns to min_idx (160 MHz) and re-enters indefinite sleep */
 	for (unsigned i = 0; i < 160 && os_atomic_load(&gpu_gov_sleeping, acquire) == 0u; i++) {
 		usleep(5000);
 	}
-	CHECK(os_atomic_load(&gpu_gov_sleeping, acquire) == 1u && gen8_active_perf_idx == 1u && core_khz == 160000u,
+	CHECK(os_atomic_load(&gpu_gov_sleeping, acquire) == 1u && gen8_active_perf_idx == 1u && adreno_core_khz == 160000u,
 	    "governor returned to 160 MHz and re-entered indefinite sleep after boost expired (sleeping=%u idx=%u khz=%u)",
-	    os_atomic_load(&gpu_gov_sleeping, acquire), gen8_active_perf_idx, core_khz);
+	    os_atomic_load(&gpu_gov_sleeping, acquire), gen8_active_perf_idx, adreno_core_khz);
 
 	/* Quiescing while indefinitely sleeping must wake and terminate cleanly without hanging */
 	CHECK(gpu_gov_quiesce() && os_atomic_load(&gpu_gov_running, acquire) == 0u &&
@@ -2249,16 +2272,16 @@ gen8_gpu_gov_boost_idle_sleep_and_teardown(void)
 
 	/* Panic quiesce sets gpu_gov_stop */
 	os_atomic_store(&gpu_gov_stop, 0u, release);
-	cx_off = true;
+	adreno_cx_off = true;
 	hakios_adreno_quiesce();
 	CHECK(os_atomic_load(&gpu_gov_stop, acquire) == 1u, "hakios_adreno_quiesce sets gpu_gov_stop");
 
 	gen8_hfi_doorbell_hook = NULL;
 	test_thermal_step_val = 0u;
 	test_thermal_step_of = 0u;
-	gpu_kept = false;
-	free((void *)hfi);
-	hfi = NULL;
+	adreno_gpu_kept = false;
+	free((void *)adreno_hfi);
+	adreno_hfi = NULL;
 }
 
 /* 17. M2 Priority 3 defaults: extended 30s kept-buffer TTL, opt-in gpu8_preempt=0 & gpu_ifpc=0 defaults */
@@ -2288,70 +2311,70 @@ space_tables_reclaim_tlbi_order(void)
 
 	CHECK(SPACE_TABLES == 2064u, "SPACE_TABLES raised to 2064 (got %u)", (unsigned)SPACE_TABLES);
 	phone_gen8();
-	smmu_page = 0x1000;
-	smmu_pages = 16;
-	core_space.table_count = 0;
-	core_space.root = NULL;
-	core_space.last_entry = NULL;
-	core_space.last_table = NULL;
-	core_space.last_changed = 0;
-	core_space.free_head = -1;
-	core_space.retire_head = -1;
-	core_space.lists_inited = true;
-	gpu_kept = true;
-	context = smmu_context(&core_space);
+	adreno_smmu_page = 0x1000;
+	adreno_smmu_pages = 16;
+	adreno_core_space.table_count = 0;
+	adreno_core_space.root = NULL;
+	adreno_core_space.last_entry = NULL;
+	adreno_core_space.last_table = NULL;
+	adreno_core_space.last_changed = 0;
+	adreno_core_space.free_head = -1;
+	adreno_core_space.retire_head = -1;
+	adreno_core_space.lists_inited = true;
+	adreno_gpu_kept = true;
+	context = adreno_smmu_context(&adreno_core_space);
 
 	/* Map 2 pages in region A -> creates L1, L2, L3 (3 tables), L3 live == 2 */
 	CHECK(hakios_gpu_map(va0, 0x80000000ull, false), "map va0 page 0");
 	CHECK(hakios_gpu_map(va0 + 4096ull, 0x80001000ull, false), "map va0 page 1");
 	hakios_gpu_mapped();
-	count_after_va0 = core_space.table_count;
+	count_after_va0 = adreno_core_space.table_count;
 	CHECK(count_after_va0 == 3u, "L1+L2+L3 created (table_count=%u)", count_after_va0);
-	CHECK(core_space.tables[2].live == 2u, "L3 live count == 2 (got %u)", core_space.tables[2].live);
-	CHECK(core_space.retire_head == -1 && core_space.free_head == -1, "no retired/free tables yet");
+	CHECK(adreno_core_space.tables[2].live == 2u, "L3 live count == 2 (got %u)", adreno_core_space.tables[2].live);
+	CHECK(adreno_core_space.retire_head == -1 && adreno_core_space.free_head == -1, "no retired/free tables yet");
 
 	/* Unmap 1 page -> L3 still live (1), L2 PTE still set, not retired */
 	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 0u;
 	CHECK(hakios_gpu_unmap(va0, 4096ull), "unmap 1st page succeeds");
-	CHECK(core_space.tables[2].live == 1u && core_space.retire_head == -1 && core_space.free_head == -1,
+	CHECK(adreno_core_space.tables[2].live == 1u && adreno_core_space.retire_head == -1 && adreno_core_space.free_head == -1,
 	    "L3 stays live with 1 remaining PTE (live=%u retire=%d free=%d)",
-	    core_space.tables[2].live, core_space.retire_head, core_space.free_head);
+	    adreno_core_space.tables[2].live, adreno_core_space.retire_head, adreno_core_space.free_head);
 
 	/* Simulate TLBSYNC failure while unmapping last page of va0 -> retired but NEVER zeroed/recycled! */
 	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 1u;
 	CHECK(!hakios_gpu_unmap(va0 + 4096ull, 4096ull), "hakios_gpu_unmap fails when TLBSTATUS stays busy");
-	l2 = core_space.tables[1].table;
+	l2 = adreno_core_space.tables[1].table;
 	CHECK(l2[(va0 >> 21) & 0x1ff] == 0ull, "parent L2 PTE cleared when L3 reached live==0");
-	retired_idx = core_space.retire_head;
-	CHECK(retired_idx == 2 && core_space.free_head == -1,
+	retired_idx = adreno_core_space.retire_head;
+	CHECK(retired_idx == 2 && adreno_core_space.free_head == -1,
 	    "empty L3 stays in retire_head=%d and NOT in free_head=%d after failed TLBSYNC",
-	    retired_idx, core_space.free_head);
+	    retired_idx, adreno_core_space.free_head);
 
 	/* Mapping va1 while va0's L3 is only retired (not freed) must NOT reuse table 2 */
 	CHECK(hakios_gpu_map(va1, 0x80002000ull, false), "map va1 page 0");
 	hakios_gpu_mapped();
-	count_after_va1 = core_space.table_count;
-	CHECK(count_after_va1 == count_after_va0 + 1u && core_space.retire_head == 2 && core_space.free_head == -1,
+	count_after_va1 = adreno_core_space.table_count;
+	CHECK(count_after_va1 == count_after_va0 + 1u && adreno_core_space.retire_head == 2 && adreno_core_space.free_head == -1,
 	    "retired L3 was NOT reused before TLBSYNC (count %u -> %u, retire=%d, free=%d)",
-	    count_after_va0, count_after_va1, core_space.retire_head, core_space.free_head);
+	    count_after_va0, count_after_va1, adreno_core_space.retire_head, adreno_core_space.free_head);
 
 	/* Now TLBSYNC succeeds on unmapping va1 -> drains BOTH retired L3 tables (3 and 2) onto free_head */
 	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 0u;
 	CHECK(hakios_gpu_unmap(va1, 4096ull), "unmap va1 succeeds once TLBSYNC completes");
-	CHECK(core_space.retire_head == -1 && core_space.free_head >= 0,
+	CHECK(adreno_core_space.retire_head == -1 && adreno_core_space.free_head >= 0,
 	    "retire_head drained (%d) into free_head (%d) after successful TLBSYNC",
-	    core_space.retire_head, core_space.free_head);
-	CHECK(in_memory(core_space.tables[2].table) && in_memory(core_space.tables[3].table),
+	    adreno_core_space.retire_head, adreno_core_space.free_head);
+	CHECK(in_memory(adreno_core_space.tables[2].table) && in_memory(adreno_core_space.tables[3].table),
 	    "reclaimed L3 tables flushed to memory");
 
 	/* Mapping va2 pops from free_head WITHOUT incrementing table_count */
 	CHECK(hakios_gpu_map(va2, 0x80003000ull, false), "map va2 page 0");
 	hakios_gpu_mapped();
-	count_after_va2 = core_space.table_count;
+	count_after_va2 = adreno_core_space.table_count;
 	CHECK(count_after_va2 == count_after_va1,
 	    "new L3 recycled from free_head without growing table_count (%u == %u)", count_after_va2, count_after_va1);
 	CHECK(hakios_gpu_unmap(va2, 4096ull), "cleanup va2");
-	gpu_kept = false;
+	adreno_gpu_kept = false;
 }
 
 /*
@@ -2382,19 +2405,19 @@ space_unmap_batched_tlbi(void)
 	unsigned mark;
 
 	phone_gen8();
-	smmu_page = 0x1000u;
-	smmu_pages = 16u;
-	core_space.table_count = 0;
-	core_space.root = NULL;
-	core_space.last_entry = NULL;
-	core_space.last_table = NULL;
-	core_space.last_changed = 0;
-	core_space.free_head = -1;
-	core_space.retire_head = -1;
-	core_space.lists_inited = true;
+	adreno_smmu_page = 0x1000u;
+	adreno_smmu_pages = 16u;
+	adreno_core_space.table_count = 0;
+	adreno_core_space.root = NULL;
+	adreno_core_space.last_entry = NULL;
+	adreno_core_space.last_table = NULL;
+	adreno_core_space.last_changed = 0;
+	adreno_core_space.free_head = -1;
+	adreno_core_space.retire_head = -1;
+	adreno_core_space.lists_inited = true;
 	gpu_unmap_pending = false;
-	gpu_kept = true;
-	context = smmu_context(&core_space);
+	adreno_gpu_kept = true;
+	context = adreno_smmu_context(&adreno_core_space);
 	tlbi_addr = G8_SMMU + context + SMMU_CB_TLBIASID;
 	tlbsync_addr = G8_SMMU + context + SMMU_CB_TLBSYNC;
 	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 0u;
@@ -2422,7 +2445,7 @@ space_unmap_batched_tlbi(void)
 	CHECK(hakios_gpu_unmap_flush(), "single BO flush succeeds");
 	CHECK(count_writes_exact(tlbi_addr, mark) == 1u && count_writes_exact(tlbsync_addr, mark) == 1u,
 	    "single BO flush issued exactly 1 TLBIASID and 1 TLBSYNC");
-	CHECK(core_space.retire_head == -1 && core_space.free_head >= 0,
+	CHECK(adreno_core_space.retire_head == -1 && adreno_core_space.free_head >= 0,
 	    "single BO L3 reclaimed onto free_head");
 
 	/* 4. 16 BOs across 16 distinct 2 MiB L3 regions -> 0 TLBI during defer, 1 TLBIASID + 1 TLBSYNC on flush */
@@ -2438,12 +2461,12 @@ space_unmap_batched_tlbi(void)
 	}
 	CHECK(count_writes_exact(tlbi_addr, mark) == 0u && count_writes_exact(tlbsync_addr, mark) == 0u,
 	    "16x defer issued 0 TLBI writes before flush");
-	CHECK(core_space.retire_head >= 0, "16 empty L3 tables queued in retire_head before flush");
+	CHECK(adreno_core_space.retire_head >= 0, "16 empty L3 tables queued in retire_head before flush");
 	CHECK(hakios_gpu_unmap_flush(), "16-BO batch flush succeeds");
 	CHECK(count_writes_exact(tlbi_addr, mark) == 1u && count_writes_exact(tlbsync_addr, mark) == 1u,
 	    "16-BO batch flush issued exactly 1 TLBIASID and 1 TLBSYNC (got %u/%u)",
 	    count_writes_exact(tlbi_addr, mark), count_writes_exact(tlbsync_addr, mark));
-	CHECK(core_space.retire_head == -1 && core_space.free_head >= 0,
+	CHECK(adreno_core_space.retire_head == -1 && adreno_core_space.free_head >= 0,
 	    "all 16 retired L3 tables reclaimed after single batched flush");
 
 	/* 5. TLBSYNC timeout in batched flush preserves retired L3 tables until retry succeeds */
@@ -2458,21 +2481,21 @@ space_unmap_batched_tlbi(void)
 		hakios_gpu_unmap_defer(va, 4096ull);
 	}
 	CHECK(!hakios_gpu_unmap_flush(), "batched flush fails when TLBSTATUS stays busy");
-	CHECK(core_space.retire_head >= 0 && gpu_unmap_pending,
+	CHECK(adreno_core_space.retire_head >= 0 && gpu_unmap_pending,
 	    "retired tables and pending flag preserved after TLBSYNC timeout");
 	*reg(G8_SMMU + context + SMMU_CB_TLBSTATUS) = 0u;
 	mark = write_count;
 	CHECK(hakios_gpu_unmap_flush(), "retry batched flush succeeds once TLBSTATUS clears");
 	CHECK(count_writes_exact(tlbi_addr, mark) == 1u && count_writes_exact(tlbsync_addr, mark) == 1u,
 	    "retry flush issued 1 TLBIASID and 1 TLBSYNC");
-	CHECK(core_space.retire_head == -1 && !gpu_unmap_pending,
+	CHECK(adreno_core_space.retire_head == -1 && !gpu_unmap_pending,
 	    "retry flush drained all retired L3 tables");
 
 	/* 6. Sysctl default checks for Sprint 3.4b pressure thresholds */
 	CHECK(hakios_gpu_trim_low == 12u && hakios_gpu_spare_resume == 16u,
 	    "GPU trim thresholds defaulted to 12/16 (got %u/%u)",
 	    hakios_gpu_trim_low, hakios_gpu_spare_resume);
-	gpu_kept = false;
+	adreno_gpu_kept = false;
 }
 
 static uint32_t ifpc_ack_words = 4u;
@@ -2483,21 +2506,21 @@ static uint32_t ifpc_last_req[4];
 static void
 gen8_mock_ifpc_hfi_ack(void)
 {
-	volatile uint32_t *q0 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
-	volatile uint32_t *q1 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(1));
-	uint32_t r = hfi->queue[0].read % HFI_QUEUE_WORDS;
+	volatile uint32_t *q0 = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(0));
+	volatile uint32_t *q1 = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(1));
+	uint32_t r = adreno_hfi->queue[0].read % HFI_QUEUE_WORDS;
 	uint32_t hdr = q0[r], words = (hdr >> 8) & 0xffu;
-	uint32_t w = hfi->queue[1].write % HFI_QUEUE_WORDS;
+	uint32_t w = adreno_hfi->queue[1].write % HFI_QUEUE_WORDS;
 
 	for (uint32_t i = 0; i < 4u && i < words; i++) {
 		ifpc_last_req[i] = q0[(r + i) % HFI_QUEUE_WORDS];
 	}
-	hfi->queue[0].read = (r + ((words + 3u) / 4u) * 4u) % HFI_QUEUE_WORDS;
+	adreno_hfi->queue[0].read = (r + ((words + 3u) / 4u) * 4u) % HFI_QUEUE_WORDS;
 	q1[w] = (HFI_ANSWER << 16) | (ifpc_ack_words << 8) | 128u;
 	q1[(w + 1u) % HFI_QUEUE_WORDS] = hdr;
 	q1[(w + 2u) % HFI_QUEUE_WORDS] = ifpc_ack_w2;
 	q1[(w + 3u) % HFI_QUEUE_WORDS] = ifpc_ack_w3;
-	hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
+	adreno_hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
 }
 
 /* 19. Gen8 IFPC: g8_fenced_write sticky clear + fence poll, gx_on GMU health, HFI_FEATURE_CTRL v5 ACK, power_off */
@@ -2527,39 +2550,39 @@ gen8_ifpc_fenced_write_and_gx_on(void)
 
 	/* 2. gx_on() under gpu_ifpc=1 checks GMU health instead of failing on PWR_CLK_STATUS & 3 */
 	gpu_ifpc = 1u;
-	gpu_gx_lost = false;
+	adreno_gpu_gx_lost = false;
 	*reg(pwr_clk_addr) = 3u;                /* GX collapsed in IFPC! */
 	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_IFPC;
 	*reg(gmu_intr_addr) = 0u;
 	*reg(fw_init_addr) = 0xbabefaceu;
-	CHECK(gx_on("ifpc babeface") && !gpu_gx_lost, "gx_on accepts IFPC state with 0xbabeface");
+	CHECK(gx_on("ifpc babeface") && !adreno_gpu_gx_lost, "gx_on accepts IFPC state with 0xbabeface");
 
 	*reg(fw_init_addr) = GMU_STARTED;
 	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_ACTIVE;
-	CHECK(gx_on("ifpc started active") && !gpu_gx_lost, "gx_on accepts active state with GMU_STARTED");
+	CHECK(gx_on("ifpc started active") && !adreno_gpu_gx_lost, "gx_on accepts active state with GMU_STARTED");
 
 	*reg(gmu_intr_addr) = (1u << 15);       /* GMU watchdog bite in G8_GMU2HOST_FAULT_MASK */
-	CHECK(!gx_on("ifpc fault") && gpu_gx_lost, "gx_on fails closed on GMU2HOST fault bit");
+	CHECK(!gx_on("ifpc fault") && adreno_gpu_gx_lost, "gx_on fails closed on GMU2HOST fault bit");
 
-	gpu_gx_lost = false;
+	adreno_gpu_gx_lost = false;
 	*reg(gmu_intr_addr) = 0u;
 	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_SLUMBER; /* 0xf: SLUMBER is unhealthy while GPU is kept */
-	CHECK(!gx_on("ifpc slumber pwr_state") && gpu_gx_lost, "gx_on fails closed on SLUMBER RPMH_POWER_STATE");
+	CHECK(!gx_on("ifpc slumber pwr_state") && adreno_gpu_gx_lost, "gx_on fails closed on SLUMBER RPMH_POWER_STATE");
 
-	gpu_gx_lost = false;
+	adreno_gpu_gx_lost = false;
 	*reg(pwr_state_addr) = 0xdeadbeefu;     /* corrupt register read */
-	CHECK(!gx_on("ifpc corrupt pwr_state") && gpu_gx_lost, "gx_on fails closed on corrupt RPMH_POWER_STATE");
+	CHECK(!gx_on("ifpc corrupt pwr_state") && adreno_gpu_gx_lost, "gx_on fails closed on corrupt RPMH_POWER_STATE");
 
-	gpu_gx_lost = false;
+	adreno_gpu_gx_lost = false;
 	*reg(pwr_state_addr) = G8_GMU_PWR_STATE_IFPC;
 	*reg(fw_init_addr) = GMU_FAILED;
-	CHECK(!gx_on("ifpc fw failed") && gpu_gx_lost, "gx_on fails closed on CM3_FW_INIT_RESULT failure");
-	gpu_gx_lost = false;
+	CHECK(!gx_on("ifpc fw failed") && adreno_gpu_gx_lost, "gx_on fails closed on CM3_FW_INIT_RESULT failure");
+	adreno_gpu_gx_lost = false;
 
 	/* 3. HFI_FEATURE_CTRL (id=11, feature=9, data=0x1680) v5 4-dword ACK validation */
-	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	adreno_hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
-		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		adreno_hfi->queue[i].words = HFI_QUEUE_WORDS;
 	}
 	gen8_hfi_doorbell_hook = gen8_mock_ifpc_hfi_ack;
 	*reg(fw_init_addr) = GMU_STARTED;
@@ -2585,18 +2608,18 @@ gen8_ifpc_fenced_write_and_gx_on(void)
 	*reg(G8_GPU + GPU_WORD(G8_RBBM_STATUS)) = 0x80000000u;  /* would look busy if erroneously polled */
 	*reg(keepalive_addr) = 1u;
 	*reg(preempt_ka_addr) = 1u;
-	core_runs = true;
-	core_is_on = true;
-	gmu_runs = true;
-	gmu_talks = true;
-	gpu_gx_lost = false;
+	adreno_core_runs = true;
+	adreno_core_is_on = true;
+	adreno_gmu_runs = true;
+	adreno_gmu_talks = true;
+	adreno_gpu_gx_lost = false;
 	gen8_boot_slumber_held = false;
-	rsc_awake = false;
-	cx_ours = false;
-	gmu_space_is_on = core_space_is_on = second_space_is_on = second_stream_is_on = false;
+	adreno_rsc_awake = false;
+	adreno_cx_ours = false;
+	adreno_gmu_space_is_on = adreno_core_space_is_on = adreno_second_space_is_on = adreno_second_stream_is_on = false;
 	write_count = 0;
 	gen8_gmu_power_off();
-	CHECK(!gpu_gx_lost, "gen8_gmu_power_off skipped RBBM poll when RPMH_POWER_STATE==3 (no false gpu_gx_lost)");
+	CHECK(!adreno_gpu_gx_lost, "gen8_gmu_power_off skipped RBBM poll when RPMH_POWER_STATE==3 (no false gpu_gx_lost)");
 	CHECK(*reg(keepalive_addr) == 0u && *reg(preempt_ka_addr) == 0u,
 	    "gen8_gmu_power_off cleared both GX and preempt keepalives before HFI_PREPARE_SLUMBER");
 	{
@@ -2610,8 +2633,8 @@ gen8_ifpc_fenced_write_and_gx_on(void)
 
 	gen8_hfi_doorbell_hook = NULL;
 	gpu_ifpc = 0u;
-	free((void *)hfi);
-	hfi = NULL;
+	free((void *)adreno_hfi);
+	adreno_hfi = NULL;
 }
 
 /* 20. Gen8 IFPC XOCLK register offsets (0x1fca0..0x1fcab), 0x1fc41/0x1f7e9 aliases, and POWER_OFF_CYCLES (0x03) setup */
@@ -2653,10 +2676,10 @@ gen8_ifpc_xoclk_regs_and_counter_setup(void)
 	phone_gen8();
 	fake_delay_divisor = 1000;
 	gpu_ifpc = 1u;
-	core_is_on = true;
-	core_space_is_on = true;
-	zap_is_loaded = false;
-	gmu_talks = false;
+	adreno_core_is_on = true;
+	adreno_core_space_is_on = true;
+	adreno_zap_is_loaded = false;
+	adreno_gmu_talks = false;
 	*reg(sel0_addr) = 0x19171300u;
 	*reg(sel1_addr) = G8_GMU_XOCLK_POWER_OFF_CYCLES;
 	*reg(en_addr) = 0u;
@@ -2670,10 +2693,10 @@ gen8_ifpc_xoclk_regs_and_counter_setup(void)
 		fake_sqe[0] = 0x08020001u;
 		image_data = (const uint8_t *)fake_sqe;
 		image_size = sizeof(fake_sqe);
-		core_ring.memory = (vm_offset_t)ring_mem;
-		core_scratch.memory = (vm_offset_t)scratch_mem;
+		adreno_core_ring.memory = (vm_offset_t)ring_mem;
+		adreno_core_scratch.memory = (vm_offset_t)scratch_mem;
 		boot_args = "adreno_blind=1";
-		step = newest_step = 20;
+		adreno_step = adreno_newest_step = 20;
 		write_count = 0;
 		(void)step_core_start();
 		CHECK(*reg(sel1_addr) == G8_GMU_XOCLK_POWER_OFF_CYCLES,
@@ -2692,8 +2715,8 @@ gen8_ifpc_xoclk_regs_and_counter_setup(void)
 		CHECK(*reg(sel1_addr) == G8_GMU_XOCLK_POWER_ON_SWITCHING_CYCLES,
 		    "step_core_start with gpu_ifpc=0 sets SELECT_XOCLK_1=0x04 (got %#x)", *reg(sel1_addr));
 		boot_args = NULL;
-		core_ring.memory = 0;
-		core_scratch.memory = 0;
+		adreno_core_ring.memory = 0;
+		adreno_core_scratch.memory = 0;
 		free(ring_mem);
 		free(scratch_mem);
 	}
@@ -2728,11 +2751,11 @@ static unsigned ifpc_order_count;
 static void
 gen8_mock_record_hfi_order(void)
 {
-	volatile uint32_t *q0 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
-	volatile uint32_t *q1 = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(1));
-	uint32_t r = hfi->queue[0].read % HFI_QUEUE_WORDS;
+	volatile uint32_t *q0 = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(0));
+	volatile uint32_t *q1 = (volatile uint32_t *)((vm_offset_t)adreno_hfi + HFI_QUEUE_AT(1));
+	uint32_t r = adreno_hfi->queue[0].read % HFI_QUEUE_WORDS;
 	uint32_t hdr = q0[r], id = hdr & 0xffu, words = (hdr >> 8) & 0xffu;
-	uint32_t w = hfi->queue[1].write % HFI_QUEUE_WORDS;
+	uint32_t w = adreno_hfi->queue[1].write % HFI_QUEUE_WORDS;
 	const vm_offset_t intr_set_addr = G8_GMU + (G8_GMU_HOST2GMU_INTR_SET_W * 4u - (G8_GMU - G8_GPU));
 
 	if (ifpc_order_count < 16u) {
@@ -2745,20 +2768,20 @@ gen8_mock_record_hfi_order(void)
 		    written(intr_set_addr, 1u << 30, 0) >= 0;
 		ifpc_order_count++;
 	}
-	hfi->queue[0].read = (r + ((words + 3u) / 4u) * 4u) % HFI_QUEUE_WORDS;
+	adreno_hfi->queue[0].read = (r + ((words + 3u) / 4u) * 4u) % HFI_QUEUE_WORDS;
 	if (id == HFI_FEATURE_CTRL) {
 		/* Gen8 v5 4-dword ACK for HFI_FEATURE_CTRL (gen8_hfi_send_generic_req_v5) */
 		q1[w] = (HFI_ANSWER << 16) | (4u << 8) | 128u;
 		q1[(w + 1u) % HFI_QUEUE_WORDS] = hdr;
 		q1[(w + 2u) % HFI_QUEUE_WORDS] = 0u;
 		q1[(w + 3u) % HFI_QUEUE_WORDS] = 0u;
-		hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
+		adreno_hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
 	} else {
 		q1[w] = (HFI_ANSWER << 16) | (3u << 8) | 128u;
 		q1[(w + 1u) % HFI_QUEUE_WORDS] = hdr;
 		q1[(w + 2u) % HFI_QUEUE_WORDS] = 0u;
 		q1[(w + 3u) % HFI_QUEUE_WORDS] = 0xfafafafa;
-		hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
+		adreno_hfi->queue[1].write = (w + 4u) % HFI_QUEUE_WORDS;
 	}
 }
 
@@ -2770,16 +2793,16 @@ gen8_ifpc_hfi_order(void)
 	int idx_perf = -1, idx_bw = -1, idx_ifpc = -1, idx_core_fw = -1, idx_vote = -1, idx_start = -1;
 
 	phone_gen8();
-	step = newest_step = 17;
-	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	adreno_step = adreno_newest_step = 17;
+	adreno_hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
-		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		adreno_hfi->queue[i].words = HFI_QUEUE_WORDS;
 	}
 	*reg(intr_info_addr) = 0u;
 	*reg(pwr_clk_addr) = 0u;
 	gen8_hfi_doorbell_hook = gen8_mock_record_hfi_order;
 	gen8_oob_auto_ack = true;
-	gmu_talks = true;
+	adreno_gmu_talks = true;
 
 	/* Case A: gpu_ifpc=1 -> HFI_FEATURE_CTRL(IFPC) MUST precede HFI_CORE_FW_START and OOB_BOOT_SLUMBER */
 	ifpc_order_count = 0;
@@ -2829,22 +2852,22 @@ gen8_ifpc_hfi_order(void)
 	/* Case C: gen8_preempt_setup() does NOT emit CP_SET_PROTECTED_MODE(0) on ring 0 */
 	gen8_hfi_doorbell_hook = NULL;
 	boot_args = "";
-	smmu_page = 0x1000;
-	smmu_pages = 32;
-	core_space_is_on = true;
+	adreno_smmu_page = 0x1000;
+	adreno_smmu_pages = 32;
+	adreno_core_space_is_on = true;
 	gpu8_preempt_arg = 1;
 	gen8_auto_rptr = true;
-	CHECK(block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, pte_core()), "alloc ring 0");
-	CHECK(block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 0x1000u, pte_core()), "alloc scratch");
-	ring_at = 0;
-	ring_sent = 0;
+	CHECK(adreno_block_new(&adreno_core_space, &adreno_core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, adreno_pte_core()), "alloc ring 0");
+	CHECK(adreno_block_new(&adreno_core_space, &adreno_core_scratch, CORE_SCRATCH_ADDRESS, 0x1000u, adreno_pte_core()), "alloc scratch");
+	adreno_ring_at = 0;
+	adreno_ring_sent = 0;
 	gen8_preempt_setup();
 	CHECK(os_atomic_load(&gen8_preempt_on, acquire), "gen8_preempt_setup succeeded");
 	{
-		const uint32_t *rb = (const uint32_t *)core_ring.memory;
+		const uint32_t *rb = (const uint32_t *)adreno_core_ring.memory;
 		bool saw_prot_off = false, saw_pseudo = false;
 
-		for (uint32_t i = 0; i < ring_at; i++) {
+		for (uint32_t i = 0; i < adreno_ring_at; i++) {
 			if ((rb[i] >> 28) == 7u) {
 				uint32_t op = (rb[i] >> 16) & 0x7fu;
 
@@ -2862,7 +2885,7 @@ gen8_ifpc_hfi_order(void)
 	}
 	CHECK(gen8_preempt_stop(), "gen8_preempt_stop cleaned up poller");
 	gen8_auto_rptr = false;
-	free((void *)(uintptr_t)hfi);
+	free((void *)(uintptr_t)adreno_hfi);
 }
 
 /*
@@ -2898,17 +2921,17 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 	phone_gen8();
 	fake_delay_divisor = 1000;
 	gpu_ifpc = 1u;
-	gpu_kept = true;
-	gpu_gx_lost = false;
+	adreno_gpu_kept = true;
+	adreno_gpu_gx_lost = false;
 	os_atomic_store(&gen8_preempt_on, false, release);
 
-	core_ring.memory = (vm_offset_t)ring0_mem;
-	core_ring.size = CORE_RING_SIZE;
-	core_scratch.memory = (vm_offset_t)scratch_mem;
-	core_scratch.size = 0x1000u;
-	ring_at = 0;
-	ring_sent = 0;
-	gpu_fence = 516u;
+	adreno_core_ring.memory = (vm_offset_t)ring0_mem;
+	adreno_core_ring.size = CORE_RING_SIZE;
+	adreno_core_scratch.memory = (vm_offset_t)scratch_mem;
+	adreno_core_scratch.size = 0x1000u;
+	adreno_ring_at = 0;
+	adreno_ring_sent = 0;
+	adreno_gpu_fence = 516u;
 
 	/* 1. Exact submission-517 register snapshot from logs/darwin/wave5a_final/t65.log line 4061 */
 	*reg(fw_init_addr) = 0x100u;
@@ -2920,24 +2943,24 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 	gen8_fence_drop_mask = 0u;
 	gen8_pwr_state_trans_reads = 0u;
 
-	CHECK(gx_on("a submission") && !gpu_gx_lost,
+	CHECK(gx_on("a submission") && !adreno_gpu_gx_lost,
 	    "exact sub-517 snapshot (fw_init=0x100 gmu2host=0 rpmh_pwr_state=0x2 pwr_clk=0 cx_busy=0x71000000 fence=0) passes gx_on");
 
 	/* All healthy active/transitional/IFPC/MINBW states 0..6 pass; 7, 0xf (SLUMBER), and corrupt values fail closed */
 	for (uint32_t st = 0u; st <= G8_GMU_PWR_STATE_MINBW; st++) {
 		*reg(pwr_state_addr) = st;
-		CHECK(gx_on("ifpc valid state") && !gpu_gx_lost, "rpmh_pwr_state %#x accepted under IFPC", st);
+		CHECK(gx_on("ifpc valid state") && !adreno_gpu_gx_lost, "rpmh_pwr_state %#x accepted under IFPC", st);
 	}
 	{
 		const uint32_t bad_states[] = { 7u, G8_GMU_PWR_STATE_SLUMBER, 0x10u, 0xdeadbeefu, 0xffffffffu };
 
 		for (unsigned i = 0; i < sizeof(bad_states) / sizeof(bad_states[0]); i++) {
-			gpu_gx_lost = false;
+			adreno_gpu_gx_lost = false;
 			*reg(pwr_state_addr) = bad_states[i];
-			CHECK(!gx_on("ifpc invalid state") && gpu_gx_lost,
+			CHECK(!gx_on("ifpc invalid state") && adreno_gpu_gx_lost,
 			    "rpmh_pwr_state %#x rejected under IFPC", bad_states[i]);
 		}
-		gpu_gx_lost = false;
+		adreno_gpu_gx_lost = false;
 	}
 
 	/* 2. Single-ring hakios_gpu_submit() at submission 517 under exact snapshot succeeds cleanly */
@@ -2946,8 +2969,8 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 	{
 		uint32_t ticket = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
 
-		CHECK(ticket == 517u && !gpu_gx_lost, "submission 517 succeeds under rpmh_pwr_state=0x2 (ticket=%u)", ticket);
-		CHECK(*reg(wptr_addr) == ring_at && ring_at > 0u, "submission 517 WPTR landed (%u)", *reg(wptr_addr));
+		CHECK(ticket == 517u && !adreno_gpu_gx_lost, "submission 517 succeeds under rpmh_pwr_state=0x2 (ticket=%u)", ticket);
+		CHECK(*reg(wptr_addr) == adreno_ring_at && adreno_ring_at > 0u, "submission 517 WPTR landed (%u)", *reg(wptr_addr));
 		CHECK(written(clr_addr, G8_AHB_FENCE_WRITEDROPPED0, 0) < 0, "no host AHB_FENCE_STATUS_CLR write");
 		CHECK(written(intr_set_addr, 1u << 28, 0) < 0, "no OOB_GPU_SET issued on submission");
 	}
@@ -2963,21 +2986,21 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 		unsigned wptr_writes = 0u, clr_writes = 0u;
 
 		for (unsigned i = 0; i < write_count; i++) {
-			if (writes[i].address == wptr_addr && writes[i].value == ring_at) {
+			if (writes[i].address == wptr_addr && writes[i].value == adreno_ring_at) {
 				wptr_writes++;
 			} else if (writes[i].address == clr_addr) {
 				clr_writes++;
 			}
 		}
-		CHECK(ticket == 518u && !gpu_gx_lost, "submission 518 wakes GX from IFPC via fenced WPTR (ticket=%u)", ticket);
+		CHECK(ticket == 518u && !adreno_gpu_gx_lost, "submission 518 wakes GX from IFPC via fenced WPTR (ticket=%u)", ticket);
 		CHECK(wptr_writes == 4u && clr_writes == 0u,
 		    "fenced WPTR retried 4 times (%u) with 0 host AHB_FENCE_STATUS_CLR writes (%u)", wptr_writes, clr_writes);
 		CHECK(written(intr_set_addr, 1u << 28, 0) < 0, "no OOB_GPU_SET issued on IFPC wake");
 	}
 
 	/* 4. Gen8 2-ring preemption trigger wakes GX from IFPC via range-1 fenced writes (0x8c3/0x8c0, WRITEDROPPED1) */
-	core_ring1.memory = (vm_offset_t)ring1_mem;
-	core_ring1.size = CORE_RING_SIZE;
+	adreno_core_ring1.memory = (vm_offset_t)ring1_mem;
+	adreno_core_ring1.size = CORE_RING_SIZE;
 	g8_core_record[0].memory = (vm_offset_t)rec0_mem;
 	g8_core_record[0].size = PREEMPT_RECORD_SIZE;
 	g8_core_record[1].memory = (vm_offset_t)rec1_mem;
@@ -3006,7 +3029,7 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 				restore_writes++;
 			}
 		}
-		CHECK(ticket == 519u && !gpu_gx_lost, "ring-1 submission triggers preemption under IFPC (ticket=%u)", ticket);
+		CHECK(ticket == 519u && !adreno_gpu_gx_lost, "ring-1 submission triggers preemption under IFPC (ticket=%u)", ticket);
 		CHECK(g8_preempt_state == G8_PREEMPT_TRIGGERED && g8_next_ring == 1u,
 		    "preemption entered TRIGGERED state targeting ring 1 (state=%d next=%u)", g8_preempt_state, g8_next_ring);
 		CHECK(*reg(preempt_ka_addr) == 1u, "PWR_COL_PREEMPT_KEEPALIVE asserted");
@@ -3019,11 +3042,11 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 	os_atomic_store(&gen8_preempt_on, false, release);
 	g8_preempt_state = G8_PREEMPT_NONE;
 	gpu_ifpc = 0u;
-	gpu_kept = false;
+	adreno_gpu_kept = false;
 	gen8_fence_drop_reads = 0u;
 	gen8_fence_drop_mask = 0u;
 	gen8_pwr_state_trans_reads = 0u;
-	core_ring.memory = core_ring1.memory = core_scratch.memory = 0;
+	adreno_core_ring.memory = adreno_core_ring1.memory = adreno_core_scratch.memory = 0;
 	g8_core_record[0].memory = g8_core_record[1].memory = 0;
 	free(ring0_mem);
 	free(ring1_mem);

@@ -309,7 +309,8 @@ static int poke;
 static struct th_policy guard_policy = { 820, 740, 1000 };
 static uint32_t guard_on = 1;                   /* boot-arg th_guard (default 1) */
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
-static bool guard_may_park, guard_park_voted;
+static bool guard_may_park;
+static volatile bool guard_park_voted;
 static uint64_t guard_parked_at;
 
 static uint32_t low_power_steps = 3;            /* boot-arg low_power_steps (default 3) */
@@ -320,11 +321,14 @@ static LCK_GRP_DECLARE(prime_park_lock_group, "thermal-park");
 static LCK_MTX_DECLARE(prime_park_lock, &prime_park_lock_group);
 static bool prime_park_inited;
 static bool prime_park_allowed;
-static bool prime_park_quiesced;
-static uint32_t prime_park_reasons_mask;
-static bool prime_parked;
+static volatile bool prime_park_quiesced;
+static volatile uint32_t prime_park_reasons_mask;
+static volatile bool prime_parked;
 
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+#if !defined(FAKEKERNEL_H) && !defined(HAKIOS_MMIO_TEST)
+extern int get_preemption_level(void);
+#endif
 
 /* how far the guard (or Low Power Mode) holds back now: 0 (not at all) to 9 */
 uint32_t hakios_thermal_guard(void);
@@ -356,20 +360,30 @@ bool
 hakios_prime_park_vote(uint32_t reason, bool want_park)
 {
 	const ml_topology_info_t *topology;
-	uint32_t small = 0, all = 0, park_mask = 0;
+	uint32_t small = 0, all = 0, park_mask = 0, reasons;
 	bool should_park, result;
 
+	if (__atomic_load_n(&prime_park_quiesced, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+#if !defined(FAKEKERNEL_H) && !defined(HAKIOS_MMIO_TEST)
+	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0) {
+		return false;
+	}
+#endif
 	lck_mtx_lock(&prime_park_lock);
-	if (prime_park_quiesced) {
+	if (__atomic_load_n(&prime_park_quiesced, __ATOMIC_ACQUIRE)) {
 		lck_mtx_unlock(&prime_park_lock);
 		return false;
 	}
 	prime_park_init_locked();
+	reasons = __atomic_load_n(&prime_park_reasons_mask, __ATOMIC_RELAXED);
 	if (want_park) {
-		prime_park_reasons_mask |= reason;
+		reasons |= reason;
 	} else {
-		prime_park_reasons_mask &= ~reason;
+		reasons &= ~reason;
 	}
+	__atomic_store_n(&prime_park_reasons_mask, reasons, __ATOMIC_RELEASE);
 	topology = ml_get_topology_info();
 	if (topology != NULL) {
 		for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
@@ -380,56 +394,62 @@ hakios_prime_park_vote(uint32_t reason, bool want_park)
 		}
 		park_mask = th_prime_park_mask(all, small);
 	}
-	should_park = prime_park_allowed && park_mask != 0u && prime_park_reasons_mask != 0u;
-	if (should_park != prime_parked) {
+	should_park = prime_park_allowed && park_mask != 0u && reasons != 0u;
+	if (should_park != __atomic_load_n(&prime_parked, __ATOMIC_RELAXED)) {
 		uint32_t next_mask = should_park ? park_mask : all;
 
 		sched_perfcontrol_update_recommended_cores(next_mask);
-		prime_parked = should_park;
+		__atomic_store_n(&prime_parked, should_park, __ATOMIC_RELEASE);
 		if ((reason & ~HAKIOS_PRIME_PARK_IDLE) != 0u) {
 			say("thermal: prime cores (%#x) %s (reasons %#x, mask %#x)\n",
 			    all & ~park_mask, should_park ? "parked" : "back",
-			    prime_park_reasons_mask, next_mask);
+			    reasons, next_mask);
 		}
 	}
-	result = prime_parked;
+	result = __atomic_load_n(&prime_parked, __ATOMIC_RELAXED);
 	lck_mtx_unlock(&prime_park_lock);
 	return result;
 }
 
-static void
-prime_park_quiesce(void)
+void
+hakios_prime_park_quiesce(void)
 {
-	lck_mtx_lock(&prime_park_lock);
-	prime_park_quiesced = true;
-	prime_park_reasons_mask = 0u;
-	guard_park_voted = false;
-	if (prime_parked) {
-		const ml_topology_info_t *topology = ml_get_topology_info();
-		uint32_t all = 0u;
+	/*
+	 * Called from hakios_cpufreq_quiesce() / hakios_thermal_quiesce() in loader_return()
+	 * with interrupts & preemption disabled (after psci_smp_stop_others()): NEVER take
+	 * prime_park_lock here, and only call sched_perfcontrol_update_recommended_cores()
+	 * when interrupts and preemption are enabled (or under host tests).
+	 */
+	__atomic_store_n(&prime_park_quiesced, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&prime_park_reasons_mask, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&guard_park_voted, false, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&prime_parked, false, __ATOMIC_ACQ_REL)) {
+#if !defined(FAKEKERNEL_H) && !defined(HAKIOS_MMIO_TEST)
+		if (ml_get_interrupts_enabled() && get_preemption_level() == 0)
+#endif
+		{
+			const ml_topology_info_t *topology = ml_get_topology_info();
+			uint32_t all = 0u;
 
-		if (topology != NULL) {
-			for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
-				all |= 1u << i;
+			if (topology != NULL) {
+				for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+					all |= 1u << i;
+				}
+			}
+			if (all != 0u) {
+				sched_perfcontrol_update_recommended_cores(all);
 			}
 		}
-		if (all != 0u) {
-			sched_perfcontrol_update_recommended_cores(all);
-		}
-		prime_parked = false;
 	}
-	lck_mtx_unlock(&prime_park_lock);
 }
 
 uint32_t
 hakios_prime_park_reasons(void)
 {
-	uint32_t reasons;
-
-	lck_mtx_lock(&prime_park_lock);
-	reasons = prime_park_reasons_mask;
-	lck_mtx_unlock(&prime_park_lock);
-	return reasons;
+	if (__atomic_load_n(&prime_park_quiesced, __ATOMIC_ACQUIRE)) {
+		return 0u;
+	}
+	return __atomic_load_n(&prime_park_reasons_mask, __ATOMIC_ACQUIRE);
 }
 
 void hakios_thermal_backlight_changed(bool off);
@@ -445,12 +465,12 @@ guard_unpark_when_due(void)
 {
 	uint64_t ns = 0;
 
-	if (!guard_park_voted) {
+	if (!__atomic_load_n(&guard_park_voted, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
 	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
-		guard_park_voted = false;
+		__atomic_store_n(&guard_park_voted, false, __ATOMIC_RELEASE);
 		(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, false);
 	}
 }
@@ -495,9 +515,9 @@ guard_look(int32_t t, unsigned silent)
 	guard = next;
 	say("thermal: the guard: %d tenths C: step %u of %u\n", t, next, TH_GUARD_MOST);
 	if (next >= TH_GUARD_PARK) {
-		if (!guard_park_voted) {
+		if (!__atomic_load_n(&guard_park_voted, __ATOMIC_ACQUIRE)) {
 			guard_parked_at = mach_absolute_time();
-			guard_park_voted = true;
+			__atomic_store_n(&guard_park_voted, true, __ATOMIC_RELEASE);
 		}
 		(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, true);
 	} else if (next == 0) {
@@ -647,7 +667,7 @@ hakios_thermal_init(void)
 	int32_t value;
 
 	lck_mtx_lock(&prime_park_lock);
-	prime_park_quiesced = false;
+	__atomic_store_n(&prime_park_quiesced, false, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&prime_park_lock);
 
 	PE_parse_boot_argn("thermal", &mode, sizeof(mode));
@@ -766,7 +786,7 @@ hakios_thermal_init(void)
 void
 hakios_thermal_quiesce(void)
 {
-	prime_park_quiesce();
+	hakios_prime_park_quiesce();
 	/* SCMI: nothing is asked here -- hakios_scmi_perf_quiesce(), called after this, asks each domain back to the level
 	 * it was found at, held back or not */
 	if (mode < 2 || step == 0 || scmi) {

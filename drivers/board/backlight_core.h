@@ -206,11 +206,34 @@ bl_step(uint32_t now, uint32_t target)
  * `*length` is the command's length in bytes for DSI_DMA_CMD_LENGTH (the padding to a whole word in,
  * the extra word not).
  */
+#define DCS_SET_DISPLAY_OFF             0x28
+#define DCS_SET_DISPLAY_ON              0x29
 #define DCS_SET_DISPLAY_BRIGHTNESS      0x51
+#define DSI_DT_DCS_SHORT_WRITE_0        0x05
 #define DSI_DT_DCS_SHORT_WRITE_1        0x15
 #define DSI_DT_DCS_LONG_WRITE           0x39
 #define DSI_CMD_LAST                    0x80
 #define DSI_CMD_LONG                    0x40
+
+/*
+ * MIPI DCS zero-parameter short write (DT 0x05, e.g. 0x28 SET_DISPLAY_OFF / 0x29 SET_DISPLAY_ON)
+ * packed for Qualcomm DSI 2.2+ TPG DMA FIFO: one header word + one zero padding word (even word count).
+ */
+static inline unsigned
+bl_dcs_short0_words(uint8_t cmd, unsigned channel, uint32_t words[4], uint32_t *length_out)
+{
+	uint8_t b[4];
+
+	channel &= 3u;
+	b[0] = cmd;
+	b[1] = 0x00;
+	b[2] = (uint8_t)((channel << 6) | DSI_DT_DCS_SHORT_WRITE_0);
+	b[3] = DSI_CMD_LAST;
+	*length_out = 4u;
+	words[0] = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+	words[1] = 0u;
+	return 2u;
+}
 
 static inline unsigned
 bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsigned channel, uint32_t words[4],

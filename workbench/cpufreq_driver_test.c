@@ -182,9 +182,12 @@ static volatile bool fake_backlight_off;
 bool hakios_backlight_is_off(void) { return fake_backlight_off; }
 
 static pthread_mutex_t fake_prime_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t fake_prime_reasons;
-static bool fake_prime_parked;
-static unsigned fake_prime_votes;
+static volatile bool fake_prime_quiesced;
+static volatile uint32_t fake_prime_reasons;
+static volatile bool fake_prime_parked;
+static volatile unsigned fake_prime_votes;
+static volatile unsigned fake_prime_lock_takes;
+static volatile unsigned fake_prime_quiesce_calls;
 #include "board/thermal_core.h"
 
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
@@ -193,16 +196,26 @@ bool
 hakios_prime_park_vote(uint32_t reason, bool want_park)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t small = 0, all = 0, park_mask = 0;
+	uint32_t small = 0, all = 0, park_mask = 0, reasons;
 	bool should_park, res;
 
-	pthread_mutex_lock(&fake_prime_lock);
-	fake_prime_votes++;
-	if (want_park) {
-		fake_prime_reasons |= reason;
-	} else {
-		fake_prime_reasons &= ~reason;
+	if (__atomic_load_n(&fake_prime_quiesced, __ATOMIC_ACQUIRE)) {
+		return false;
 	}
+	pthread_mutex_lock(&fake_prime_lock);
+	__atomic_fetch_add(&fake_prime_lock_takes, 1u, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&fake_prime_quiesced, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&fake_prime_lock);
+		return false;
+	}
+	__atomic_fetch_add(&fake_prime_votes, 1u, __ATOMIC_RELAXED);
+	reasons = __atomic_load_n(&fake_prime_reasons, __ATOMIC_RELAXED);
+	if (want_park) {
+		reasons |= reason;
+	} else {
+		reasons &= ~reason;
+	}
+	__atomic_store_n(&fake_prime_reasons, reasons, __ATOMIC_RELEASE);
 	if (topology != NULL) {
 		for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
 			uint32_t bit = 1u << i;
@@ -211,25 +224,44 @@ hakios_prime_park_vote(uint32_t reason, bool want_park)
 		}
 		park_mask = th_prime_park_mask(all, small);
 	}
-	should_park = park_mask != 0u && fake_prime_reasons != 0u;
-	if (should_park != fake_prime_parked) {
+	should_park = park_mask != 0u && reasons != 0u;
+	if (should_park != __atomic_load_n(&fake_prime_parked, __ATOMIC_RELAXED)) {
 		sched_perfcontrol_update_recommended_cores(should_park ? park_mask : all);
-		fake_prime_parked = should_park;
+		__atomic_store_n(&fake_prime_parked, should_park, __ATOMIC_RELEASE);
 	}
-	res = fake_prime_parked;
+	res = __atomic_load_n(&fake_prime_parked, __ATOMIC_RELAXED);
 	pthread_mutex_unlock(&fake_prime_lock);
 	return res;
+}
+
+void
+hakios_prime_park_quiesce(void)
+{
+	__atomic_fetch_add(&fake_prime_quiesce_calls, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&fake_prime_quiesced, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&fake_prime_reasons, 0u, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&fake_prime_parked, false, __ATOMIC_ACQ_REL)) {
+		const ml_topology_info_t *topology = ml_get_topology_info();
+		uint32_t all = 0u;
+
+		if (topology != NULL) {
+			for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+				all |= 1u << i;
+			}
+		}
+		if (all != 0u) {
+			sched_perfcontrol_update_recommended_cores(all);
+		}
+	}
 }
 
 uint32_t
 hakios_prime_park_reasons(void)
 {
-	uint32_t r;
-
-	pthread_mutex_lock(&fake_prime_lock);
-	r = fake_prime_reasons;
-	pthread_mutex_unlock(&fake_prime_lock);
-	return r;
+	if (__atomic_load_n(&fake_prime_quiesced, __ATOMIC_ACQUIRE)) {
+		return 0u;
+	}
+	return __atomic_load_n(&fake_prime_reasons, __ATOMIC_ACQUIRE);
 }
 
 #pragma GCC diagnostic ignored "-Wformat"
@@ -764,20 +796,37 @@ prime_idle_parking_quiesce(void)
 	    "idle parked before quiesce: rec=%#x parked=%u", recommended(),
 	    os_atomic_load(&prime_idle_parked, acquire));
 
+	/* Hold fake_prime_lock across hakios_cpufreq_quiesce() and subsequent hakios_prime_park_vote():
+	 * hakios_cpufreq_quiesce() must call lock-free hakios_prime_park_quiesce() (never taking fake_prime_lock),
+	 * and subsequent hakios_prime_park_vote() calls must short-circuit before touching fake_prime_lock. */
+	pthread_mutex_lock(&fake_prime_lock);
+	unsigned lock_takes_before = __atomic_load_n(&fake_prime_lock_takes, __ATOMIC_ACQUIRE);
 	hakios_cpufreq_quiesce();
+	CHECK(__atomic_load_n(&fake_prime_quiesce_calls, __ATOMIC_ACQUIRE) == 1u,
+	    "quiesce called lock-free hakios_prime_park_quiesce once (%u)",
+	    __atomic_load_n(&fake_prime_quiesce_calls, __ATOMIC_ACQUIRE));
 	CHECK(os_atomic_load(&cpufreq_quiesced, acquire) != 0u &&
 	    os_atomic_load(&prime_idle_parked, acquire) == 0u,
 	    "quiesce set cpufreq_quiesced and cleared prime_idle_parked");
 	CHECK(recommended() == 0x3fu && hakios_prime_park_reasons() == 0u,
-	    "quiesce retracted HAKIOS_PRIME_PARK_IDLE and restored all CPUs: rec=%#x reasons=%#x",
+	    "quiesce cleared prime park state and restored all CPUs: rec=%#x reasons=%#x",
 	    recommended(), hakios_prime_park_reasons());
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, true) &&
+	    !hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, true),
+	    "subsequent votes return false without taking fake_prime_lock");
+	CHECK(__atomic_load_n(&fake_prime_lock_takes, __ATOMIC_ACQUIRE) == lock_takes_before,
+	    "zero fake_prime_lock takes during quiesce or late votes (%u vs %u)",
+	    __atomic_load_n(&fake_prime_lock_takes, __ATOMIC_ACQUIRE), lock_takes_before);
+	pthread_mutex_unlock(&fake_prime_lock);
 
-	/* Let park_thread spin many calm ticks after quiesce -> must NEVER re-park */
+	/* Let park_thread spin many calm ticks after quiesce -> must NEVER re-park or take prime lock */
 	usleep(250000);
 	CHECK(recommended() == 0x3fu && hakios_prime_park_reasons() == 0u &&
-	    os_atomic_load(&prime_idle_parked, acquire) == 0u,
-	    "park_thread does not re-park after quiesce: rec=%#x reasons=%#x parked=%u",
-	    recommended(), hakios_prime_park_reasons(), os_atomic_load(&prime_idle_parked, acquire));
+	    os_atomic_load(&prime_idle_parked, acquire) == 0u &&
+	    __atomic_load_n(&fake_prime_lock_takes, __ATOMIC_ACQUIRE) == lock_takes_before,
+	    "park_thread does not re-park or take prime lock after quiesce: rec=%#x reasons=%#x parked=%u locks=%u",
+	    recommended(), hakios_prime_park_reasons(), os_atomic_load(&prime_idle_parked, acquire),
+	    __atomic_load_n(&fake_prime_lock_takes, __ATOMIC_ACQUIRE));
 }
 
 /* SCMI-only board (no EPSS): governor scales idle cluster down to min, boosts on load, and obeys thermal=2 cap */

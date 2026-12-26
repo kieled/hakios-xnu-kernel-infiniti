@@ -1031,8 +1031,12 @@ prime_park_quiesce_clears_and_rejects_late_votes(void)
 	    HAKIOS_PRIME_PARK_SCREEN_OFF | HAKIOS_PRIME_PARK_IDLE),
 	    "all reasons parked: rec=%#x reasons=%#x", fake_recommended_cores, hakios_prime_park_reasons());
 
-	/* Quiesce must run BEFORE the scmi/step==0 early return, clear all masks, and unpark to all 6 CPUs */
-	hakios_thermal_quiesce();
+	/* Hold prime_park_lock across hakios_prime_park_quiesce(), hakios_thermal_quiesce(), and late votes:
+	 * loader_return() runs with interrupts/preemption disabled and calls hakios_cpufreq_quiesce() ->
+	 * hakios_prime_park_quiesce() BEFORE hakios_thermal_quiesce(), so neither quiesce nor any subsequent
+	 * hakios_prime_park_vote() may touch prime_park_lock (taking a held non-recursive mutex would deadlock). */
+	lck_mtx_lock(&prime_park_lock);
+	hakios_prime_park_quiesce();
 	CHECK(prime_park_quiesced && !prime_parked && !guard_park_voted,
 	    "quiesce latched prime_park_quiesced=%u prime_parked=%u guard_park_voted=%u",
 	    prime_park_quiesced, prime_parked, guard_park_voted);
@@ -1040,13 +1044,17 @@ prime_park_quiesce_clears_and_rejects_late_votes(void)
 	    "quiesce cleared all reason bits and restored all CPUs on SCMI: reasons=%#x rec=%#x",
 	    hakios_prime_park_reasons(), fake_recommended_cores);
 
-	/* Late votes from cpufreq, backlight, low_power, or thermal thread must be rejected */
+	/* hakios_thermal_quiesce() is also idempotent and lock-free after hakios_prime_park_quiesce() */
+	hakios_thermal_quiesce();
+
+	/* Late votes from cpufreq, backlight, low_power, or thermal thread must be rejected lock-free */
 	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, true), "late IDLE vote rejected");
 	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, true), "late SCREEN_OFF vote rejected");
 	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_LOW_POWER, true), "late LOW_POWER vote rejected");
 	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, true), "late THERMAL vote rejected");
 	fake_backlight_off = true;
 	hakios_thermal_backlight_changed(true);
+	lck_mtx_unlock(&prime_park_lock);
 	low_power = 1;
 	usleep(250000);                         /* let th_thread run multiple ticks after quiesce */
 	CHECK(hakios_prime_park_reasons() == 0u && !prime_parked && fake_recommended_cores == 0x3fu,

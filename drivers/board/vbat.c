@@ -20,6 +20,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "kernel.h"
@@ -50,7 +51,12 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define IIN_CHANNEL             0x17            /* pmih010x_iin */
 #define VPH_SID                 0x01            /* bus 0, slave 1: pmh0101 */
 #define VPH_CHANNEL             0x8e            /* pmh0101_vph_pwr */
+#define BATT_THERM_SID          0x27            /* bus 1 (0x20) + slave 7: pmih010x_batt_therm <0x2744> */
+#define BATT_THERM_CHANNEL      0x44            /* AMUX1_THM_100K_PU (ratiometric, 200 us settle) */
+#define SKIN_THERM_SID          0x01            /* bus 0 + slave 1: pmh0101_skin_therm <0x144> */
+#define SKIN_THERM_CHANNEL      0x44            /* AMUX1_THM_100K_PU (ratiometric, 200 us settle) */
 #define VBAT_SECONDS            10
+#define VBAT_TENTHS_UNKNOWN     (-2730)
 
 /* Charger PMIC USB input (bus 1, slave 7, peripheral 0x29: read-only via observer) */
 #define USBIN_ID                0x729           /* slave 7, peripheral 0x29 on SPMI bus 1 */
@@ -66,10 +72,21 @@ static uint32_t iin_charging = VBAT_IIN_CHARGING; /* boot-arg vbat_iin_charging:
 static enum vbat_curve vbat_curve_kind = VBAT_CURVE_LIION_4400; /* boot-arg vbat_curve: 0 = 4.40 V Li-ion, 1 = 4.52 V Si/C */
 static uint32_t vbat_cells = 0;                 /* boot-arg vbat_cells: 0 = auto 1S/2S, 1 = force 1S, 2 = force 2S */
 static uint32_t vbat_prescale = VBAT_ADC_PRESCALE_DIV3; /* boot-arg vbat_prescale: 3 (1/3) or 6 (1/6) */
+static uint32_t vbat_therm = 1;                 /* boot-arg vbat_therm=1: read SM8850 battery (0x2744) & skin (0x144) thermistors (default 1; 0 disables) */
+static uint32_t vbat_therm_fs = VBAT_NTC_FULL_SCALE; /* boot-arg vbat_therm_fs=65535: ratiometric full-scale code for 100k NTC thermistors */
+static bool vbat_therm_enabled;                 /* true only on SM8850 Gen4 when vbat_therm != 0 */
+static volatile int32_t vbat_batt_tenths = VBAT_TENTHS_UNKNOWN;
+static volatile int32_t vbat_skin_tenths = VBAT_TENTHS_UNKNOWN;
 static uint16_t adc_channel;
 static vm_offset_t adc_write;
 static struct hakios_spmi usbin_arb;            /* SPMI bus 1, for USBIN_INT_RT_STS: strictly read-only */
 static int usbin_channel = -1;                  /* its channel there; -1: none, cable state unknown */
+
+SYSCTL_NODE(_hw, OID_AUTO, vbat, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "PMK8850 battery and skin thermistor telemetry");
+SYSCTL_INT(_hw_vbat, OID_AUTO, batt_tenths, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int32_t *, &vbat_batt_tenths), 0, "battery thermistor temperature in tenths of a degree C (-2730 unknown)");
+SYSCTL_INT(_hw_vbat, OID_AUTO, skin_tenths, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int32_t *, &vbat_skin_tenths), 0, "skin thermistor temperature in tenths of a degree C (-2730 unknown)");
 
 static const char *
 adc_read(uint8_t reg, uint8_t *bytes, uint32_t count)
@@ -122,17 +139,28 @@ adc_wait_ms(unsigned ms)
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
 
-/* One conversion of a PMIC channel via PMK8850 ADC5-Gen4: raw 16-bit code, or -1 on error/timeout. */
+/*
+ * One conversion of a PMIC channel via PMK8850 ADC5-Gen4 SDAM 0 (strictly via adc_put() allowlist):
+ * raw 16-bit code, or -1 on error/timeout. Supports both absolute (voltage/current) and ratiometric
+ * (100k NTC thermistor) calibration with configurable hardware settling delay.
+ */
 static int
-adc_convert(uint8_t sid, uint8_t channel)
+adc_convert_ex(uint8_t sid, uint8_t channel, uint8_t cal_method, uint8_t settle_index)
 {
 	uint8_t c[7], code[2];
 	const char *problem = NULL;
 	int i;
+	uint8_t st1 = adc_byte(ADC_STATUS1);
+	uint8_t eoc = adc_byte(ADC_EOC_STS);
 
-	if (adc_byte(ADC_STATUS1) & 0x80) {
-		/* a fault left by an earlier request: cleared as Linux qcom-spmi-adc5-gen3.c clears one */
-		(void)adc_put(ADC_CONV_ERR_CLR, 1);
+	if ((st1 & 0x80) || (eoc & 1)) {
+		/* clear any stale fault or end-of-conversion bit before starting a new channel request */
+		if (st1 & 0x80) {
+			(void)adc_put(ADC_CONV_ERR_CLR, 1);
+		}
+		if (eoc & 1) {
+			(void)adc_put(ADC_EOC_CLR, 1);
+		}
 		(void)adc_put(ADC_PERPH_CH, 0);
 		(void)adc_put(ADC_CONV_REQ, 1);
 	}
@@ -150,10 +178,10 @@ adc_convert(uint8_t sid, uint8_t channel)
 	c[0] = sid;                                     /* target PMIC SID (with bus bit) */
 	c[1] = 0x80;                                    /* conversion request on result slot 0 */
 	c[2] = 1;                                       /* immediate */
-	c[3] = (uint8_t)((c[3] & ~0x3c) | 2 << 4 | 2 << 2);     /* absolute calibration, decimation 1360 */
+	c[3] = vbat_adc_dig_param(c[3], cal_method, VBAT_ADC_DECIM_1360);
 	c[4] = 0x80;                                    /* averaging on, one sample */
 	c[5] = channel;
-	c[6] = 0;                                       /* settling 15 us */
+	c[6] = vbat_adc_delay_ctl(settle_index);
 	for (i = 0; i < 7 && problem == NULL; i++) {
 		problem = adc_put((uint8_t)(ADC_SID + i), c[i]);
 	}
@@ -178,6 +206,50 @@ adc_convert(uint8_t sid, uint8_t channel)
 		return -1;
 	}
 	return code[0] | code[1] << 8;
+}
+
+static int
+adc_convert(uint8_t sid, uint8_t channel)
+{
+	return adc_convert_ex(sid, channel, VBAT_ADC_CAL_ABSOLUTE, VBAT_ADC_SETTLE_15US);
+}
+
+static int32_t
+vbat_c100_to_tenths(int32_t c100)
+{
+	if (c100 == VBAT_TEMP_UNKNOWN) {
+		return VBAT_TENTHS_UNKNOWN;
+	}
+	return (c100 + (c100 < 0 ? -5 : 5)) / 10;
+}
+
+/* Read SM8850 battery (0x2744) & skin (0x144) thermistors strictly via EE 0 vadc@9000 SDAM 0. */
+static int32_t
+vbat_read_thermistors(unsigned tick)
+{
+	if (!vbat_therm_enabled) {
+		return VBAT_TEMP_UNKNOWN;
+	}
+	int batt_code = adc_convert_ex(BATT_THERM_SID, BATT_THERM_CHANNEL,
+	    VBAT_ADC_CAL_RATIOMETRIC, VBAT_ADC_SETTLE_200US);
+	int skin_code = adc_convert_ex(SKIN_THERM_SID, SKIN_THERM_CHANNEL,
+	    VBAT_ADC_CAL_RATIOMETRIC, VBAT_ADC_SETTLE_200US);
+	int32_t batt_c100 = vbat_ntc_hundredths(batt_code, vbat_therm_fs);
+	int32_t skin_c100 = vbat_ntc_hundredths(skin_code, vbat_therm_fs);
+	int32_t batt_t = vbat_c100_to_tenths(batt_c100);
+	int32_t skin_t = vbat_c100_to_tenths(skin_c100);
+
+	__atomic_store_n(&vbat_batt_tenths, batt_t, __ATOMIC_RELEASE);
+	__atomic_store_n(&vbat_skin_tenths, skin_t, __ATOMIC_RELEASE);
+	if (tick < 3 || tick % 30 == 0) {
+		int bt_abs = batt_t < 0 ? -batt_t : batt_t;
+		int st_abs = skin_t < 0 ? -skin_t : skin_t;
+
+		say("vbat: therm: batt %s%d.%d C (code %#x, ch 0x2744), skin %s%d.%d C (code %#x, ch 0x144, fs %#x)\n",
+		    batt_t < 0 ? "-" : "", bt_abs / 10, bt_abs % 10, batt_code,
+		    skin_t < 0 ? "-" : "", st_abs / 10, st_abs % 10, skin_code, vbat_therm_fs);
+	}
+	return batt_c100;
 }
 
 /* Is the USB cable in? 1 in, 0 out, -1 not known (no USB input found or read failed). Strictly read-only. */
@@ -220,10 +292,12 @@ struct vbat_looks {
 	struct plug_watch watch;
 };
 
-/* One look at the battery: USB-in, battery voltage (1S/2S normalized), input current, and report to Darwin. */
+/* One look at the battery: USB-in, battery voltage (1S/2S normalized), input current, thermistors, and report to Darwin. */
 static void
 vbat_look(struct vbat_looks *v, unsigned tick)
 {
+	int32_t batt_temp_c100 = vbat_read_thermistors(tick);
+
 	if (hakios_soccp_batt_active()) {
 		if (!v->yielded_to_soccp) {
 			v->yielded_to_soccp = true;
@@ -268,7 +342,7 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 	s.size = sizeof(s);
 	s.percent_hundredths = v->shown * 10;
 	s.voltage_uv = v->smoothed;
-	s.temperature_hundredths = VBAT_TEMP_UNKNOWN;   /* not measured here: preserve UEFI/ADSP temperature */
+	s.temperature_hundredths = batt_temp_c100;      /* live batt_therm (0x2744) on SM8850, else VBAT_TEMP_UNKNOWN */
 	s.present = 1;
 	s.external = cable != 0;                /* unknown: assumed on cable */
 	s.status = vbat_status(s.external, charging, v->shown);
@@ -373,6 +447,15 @@ hakios_vbat_init(void)
 	    (asked_prescale == VBAT_ADC_PRESCALE_DIV3 || asked_prescale == VBAT_ADC_PRESCALE_DIV6)) {
 		vbat_prescale = asked_prescale;
 	}
+	(void)PE_parse_boot_argn("vbat_therm", &vbat_therm, sizeof(vbat_therm));
+	{
+		uint32_t asked_fs = 0;
+
+		if (PE_parse_boot_argn("vbat_therm_fs", &asked_fs, sizeof(asked_fs)) && asked_fs >= 0x1000u && asked_fs <= 0xffffu) {
+			vbat_therm_fs = asked_fs;
+		}
+	}
+	vbat_therm_enabled = vbat_therm != 0u && hakios_board()->soc != NULL && strcmp(hakios_board()->soc, "sm8850") == 0;
 	if (!hakios_spmi_map(&arb) || arb.version >> 28 != 8) {
 		/* ADC addresses and request layout are SM8850 PMK8850 on SPMI arbiter v8 */
 		say("vbat: disabled: PMIC arbiter version %#x, not 8\n", arb.version);

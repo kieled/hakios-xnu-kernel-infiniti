@@ -229,6 +229,116 @@ test_plug_watch(void)
 	CHECK(!plug_watch_due(&w, 6000), "none left");
 }
 
+static void
+test_ntc_thermistor(void)
+{
+	/* ADC5-Gen4 DIG_PARAM & DELAY_CTL register bitfield encoding */
+	CHECK(vbat_adc_dig_param(0xc3u, VBAT_ADC_CAL_RATIOMETRIC, VBAT_ADC_DECIM_1360) == 0xdbu,
+	    "ratiometric DIG_PARAM preserves unrelated bits: %#x",
+	    vbat_adc_dig_param(0xc3u, VBAT_ADC_CAL_RATIOMETRIC, VBAT_ADC_DECIM_1360));
+	CHECK(vbat_adc_dig_param(0x00u, VBAT_ADC_CAL_RATIOMETRIC, VBAT_ADC_DECIM_1360) == ((1u << 4) | (2u << 2)),
+	    "ratiometric DIG_PARAM = 0x18");
+	CHECK(vbat_adc_dig_param(0x00u, VBAT_ADC_CAL_ABSOLUTE, VBAT_ADC_DECIM_1360) == ((2u << 4) | (2u << 2)),
+	    "absolute DIG_PARAM = 0x28");
+	CHECK(vbat_adc_delay_ctl(VBAT_ADC_SETTLE_15US) == 0u, "15 us settle = 0");
+	CHECK(vbat_adc_delay_ctl(VBAT_ADC_SETTLE_200US) == 2u, "200 us settle = 2");
+
+	/* Reference resistance points for NTCG104EF104 (R25=100k, B25/50=4250K, B25/85=4311K) */
+	CHECK(vbat_ntc_millic_from_ohms(100000u) >= 24995 && vbat_ntc_millic_from_ohms(100000u) <= 25005,
+	    "100 kOhm -> 25.00 C (got %d mC)", vbat_ntc_millic_from_ohms(100000u));
+	CHECK(vbat_ntc_millic_from_ohms(33195u) >= 49990 && vbat_ntc_millic_from_ohms(33195u) <= 50010,
+	    "33.195 kOhm -> 50.00 C (got %d mC)", vbat_ntc_millic_from_ohms(33195u));
+	CHECK(vbat_ntc_millic_from_ohms(8872u) >= 84990 && vbat_ntc_millic_from_ohms(8872u) <= 85010,
+	    "8.872 kOhm -> 85.00 C (got %d mC)", vbat_ntc_millic_from_ohms(8872u));
+	CHECK(vbat_ntc_millic_from_ohms(400000u) < 0 && vbat_ntc_millic_from_ohms(2500u) > 120000,
+	    "wide range -40..125 C sign and span");
+
+	/* Ratiometric raw ADC5-Gen4 (FS=0xffff, 100k PU) accuracy at 0 C, 25 C, 30 C, 45 C, 60 C */
+	static const struct {
+		const char *label;
+		uint32_t ohms;
+		int32_t expected_c100;
+		int32_t tol_c100;
+	} pts[] = {
+		{ "0 C",  355569u,    0, 2 },
+		{ "25 C", 100000u, 2500, 2 },
+		{ "30 C",  79233u, 3000, 2 },
+		{ "45 C",  40902u, 4500, 2 },
+		{ "60 C",  22219u, 6000, 2 },
+	};
+	for (unsigned i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+		/* code = round(FS * R / (R + Rpu)) */
+		uint64_t num = (uint64_t)VBAT_NTC_FULL_SCALE * pts[i].ohms + (pts[i].ohms + VBAT_NTC_PULL_UP_OHMS) / 2u;
+		int code = (int)(num / (pts[i].ohms + VBAT_NTC_PULL_UP_OHMS));
+		int32_t got = vbat_ntc_hundredths(code, VBAT_NTC_FULL_SCALE);
+		int32_t diff = got > pts[i].expected_c100 ? got - pts[i].expected_c100 : pts[i].expected_c100 - got;
+
+		CHECK(got != VBAT_TEMP_UNKNOWN && diff <= pts[i].tol_c100,
+		    "NTC %s (code %#x): got %d, expected %d +/- %d",
+		    pts[i].label, code, got, pts[i].expected_c100, pts[i].tol_c100);
+	}
+	/* 0x8000 at FS=0xffff is right at 25.00 C */
+	CHECK(vbat_ntc_hundredths(0x8000, VBAT_NTC_FULL_SCALE) == 2500,
+	    "0x8000 -> 25.00 C (got %d)", vbat_ntc_hundredths(0x8000, VBAT_NTC_FULL_SCALE));
+	/* Gen3 FS=0x4000 override: 0x2000 -> 25.00 C */
+	CHECK(vbat_ntc_hundredths(0x2000, 0x4000u) == 2500,
+	    "Gen3 0x2000/0x4000 -> 25.00 C (got %d)", vbat_ntc_hundredths(0x2000, 0x4000u));
+
+	/* Faults: short (0 / negative), open (FS / >FS), invalid FS, out-of-bounds (< -20 C or > +95 C) -> VBAT_TEMP_UNKNOWN */
+	CHECK(vbat_ntc_hundredths(-1, VBAT_NTC_FULL_SCALE) == VBAT_TEMP_UNKNOWN, "negative code");
+	CHECK(vbat_ntc_hundredths(0, VBAT_NTC_FULL_SCALE) == VBAT_TEMP_UNKNOWN, "shorted code 0");
+	CHECK(vbat_ntc_hundredths(0xffff, VBAT_NTC_FULL_SCALE) == VBAT_TEMP_UNKNOWN, "open code 0xffff");
+	CHECK(vbat_ntc_hundredths(0x10000, VBAT_NTC_FULL_SCALE) == VBAT_TEMP_UNKNOWN, "over-range code");
+	CHECK(vbat_ntc_hundredths(0x8000, 1u) == VBAT_TEMP_UNKNOWN, "invalid FS=1");
+	CHECK(vbat_ntc_hundredths(1, VBAT_NTC_FULL_SCALE) == VBAT_TEMP_UNKNOWN, "near-short >95 C rejected");
+	CHECK(vbat_ntc_hundredths(0xfffe, VBAT_NTC_FULL_SCALE) == VBAT_TEMP_UNKNOWN, "near-open <-20 C rejected");
+
+	/* Strictly monotonic temperature curve: higher code => higher resistance => lower or equal temperature */
+	int32_t prev = 100000;
+	unsigned valid_samples = 0;
+	for (int code = 1; code < (int)VBAT_NTC_FULL_SCALE; code += 64) {
+		int32_t t = vbat_ntc_hundredths(code, VBAT_NTC_FULL_SCALE);
+		if (t != VBAT_TEMP_UNKNOWN) {
+			CHECK(t >= VBAT_NTC_MIN_HUNDREDTHS && t <= VBAT_NTC_MAX_HUNDREDTHS,
+			    "bounded at code %#x: %d", code, t);
+			CHECK(t <= prev, "non-monotonic NTC at code %#x: %d > %d", code, t, prev);
+			prev = t;
+			valid_samples++;
+		}
+	}
+	CHECK(valid_samples > 700, "expected broad valid range across -20..95 C (got %u samples)", valid_samples);
+
+	/* Astra #4: extreme near-full-scale cold ADC codes & huge resistances (zero UB/overflow, monotone decreasing) */
+	{
+		uint64_t r65000 = vbat_ntc_ohms(65000, VBAT_NTC_FULL_SCALE, VBAT_NTC_PULL_UP_OHMS);
+		uint64_t r65500 = vbat_ntc_ohms(65500, VBAT_NTC_FULL_SCALE, VBAT_NTC_PULL_UP_OHMS);
+		uint64_t r65534 = vbat_ntc_ohms(65534, VBAT_NTC_FULL_SCALE, VBAT_NTC_PULL_UP_OHMS);
+		int32_t t65000 = vbat_ntc_millic_from_ohms(r65000);
+		int32_t t65500 = vbat_ntc_millic_from_ohms(r65500);
+		int32_t t65534 = vbat_ntc_millic_from_ohms(r65534);
+		int32_t t_1g = vbat_ntc_millic_from_ohms(1000000000ULL);
+		int32_t t_10g = vbat_ntc_millic_from_ohms(10000000000ULL);
+		int32_t t_clamp = vbat_ntc_millic_from_ohms(1ull << 40);
+
+		CHECK(r65000 < r65500 && r65500 < r65534,
+		    "near-FS resistances monotone: %llu < %llu < %llu",
+		    (unsigned long long)r65000, (unsigned long long)r65500, (unsigned long long)r65534);
+		CHECK(t65000 != VBAT_TEMP_UNKNOWN && t65500 != VBAT_TEMP_UNKNOWN && t65534 != VBAT_TEMP_UNKNOWN,
+		    "near-FS millic valid: %d / %d / %d", t65000, t65500, t65534);
+		CHECK(t65000 > t65500 && t65500 > t65534 && t65534 > -200000,
+		    "near-FS cold temperatures strictly monotone decreasing: %d > %d > %d",
+		    t65000, t65500, t65534);
+		CHECK(t_1g < -50000 && t_1g > t_10g && t_10g > t_clamp && t_clamp > -200000,
+		    "1G/10G/2^40 ohm temperatures monotone decreasing without overflow: %d > %d > %d",
+		    t_1g, t_10g, t_clamp);
+		/* Verify ln_q32 stays strictly non-decreasing across power-of-two boundaries near 2^32..2^40 */
+		CHECK(vbat_ntc_ln_q32(0xffffffffULL) < vbat_ntc_ln_q32(0x100000000ULL) &&
+		    vbat_ntc_ln_q32(0x1ffffffffULL) < vbat_ntc_ln_q32(0x200000000ULL) &&
+		    vbat_ntc_ln_q32(1000000000ULL) < vbat_ntc_ln_q32(1ull << 40),
+		    "vbat_ntc_ln_q32 monotone across high-bit boundaries");
+	}
+}
+
 int
 main(void)
 {
@@ -238,6 +348,7 @@ main(void)
 	test_op15_sic_curve_and_iin();
 	test_charging_debounce_and_display();
 	test_plug_watch();
+	test_ntc_thermistor();
 	if (failures != 0) {
 		fprintf(stderr, "vbat_test: %d failure(s)\n", failures);
 		return 1;

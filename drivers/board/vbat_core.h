@@ -268,4 +268,134 @@ vbat_status(int external, int charging, int shown_tenths)
 	return !external ? 2 : shown_tenths >= 1000 ? 4 : charging ? 1 : 3;
 }
 
+/*
+ * SM8850 PMK8850 ADC5-Gen4 ratiometric 100 kOhm NTC thermistor conversion (NTCG104EF104:
+ * R25 = 100 kOhm, B25/50 = 4250 K, B25/85 = 4311 K; AMUX1_THM_100K_PU channels 0x2744 / 0x144).
+ *
+ * Pure integer Steinhart-Hart in Q50/Q32 fixed point (1/T = a + b*ln(R) + c*ln(R)^3, zero FP),
+ * matching the published NTCG104EF104 parameters within 0.01 C over 0..60 C.
+ */
+#define VBAT_ADC_CAL_RATIOMETRIC        1u      /* ADC_DIG_PARAM [5:4] = 1 << 4 */
+#define VBAT_ADC_CAL_ABSOLUTE           2u      /* ADC_DIG_PARAM [5:4] = 2 << 4 */
+#define VBAT_ADC_DECIM_1360             2u      /* ADC_DIG_PARAM [3:2] = 2 << 2 (decimation 1360) */
+#define VBAT_ADC_SETTLE_15US            0u      /* ADC_DELAY_CTL [3:0] = 0 (15 us) */
+#define VBAT_ADC_SETTLE_200US           2u      /* ADC_DELAY_CTL [3:0] = 2 (200 us, DT hw-settle-time = 0xc8) */
+
+#define VBAT_NTC_PULL_UP_OHMS           100000u /* internal 100 kOhm PMIC pull-up (*_100K_PU) */
+#define VBAT_NTC_FULL_SCALE             0xffffu /* ADC5-Gen4 ratiometric full-scale (25 C / 100 kOhm ~= 0x8000) */
+#define VBAT_NTC_MIN_HUNDREDTHS         (-2000) /* -20.00 C plausibility floor (rejects open/fault) */
+#define VBAT_NTC_MAX_HUNDREDTHS         9500    /* +95.00 C plausibility ceiling (rejects short/fault) */
+
+/* Encode ADC_DIG_PARAM (0x52): update cal_method [5:4] and decimation [3:2], preserving other bits. */
+static inline uint8_t
+vbat_adc_dig_param(uint8_t prev, uint8_t cal_method, uint8_t decimation)
+{
+	return (uint8_t)((prev & ~0x3cu) | ((cal_method & 3u) << 4) | ((decimation & 3u) << 2));
+}
+
+/* Encode ADC_DELAY_CTL (0x55): hw_settle_delay index in [3:0]. */
+static inline uint8_t
+vbat_adc_delay_ctl(uint8_t settle_index)
+{
+	return (uint8_t)(settle_index & 0x0fu);
+}
+
+/* Ratiometric resistance in ohms: R = Rpu * code / (FS - code), rounded; 0 on short/open/invalid code. */
+static inline uint64_t
+vbat_ntc_ohms(int code, uint32_t full_scale, uint32_t pull_up_ohms)
+{
+	if (code <= 0 || full_scale < 2u || (uint32_t)code >= full_scale || pull_up_ohms == 0u) {
+		return 0u;
+	}
+	uint64_t denom = (uint64_t)full_scale - (uint64_t)(uint32_t)code;
+	return ((uint64_t)pull_up_ohms * (uint64_t)(uint32_t)code + denom / 2u) / denom;
+}
+
+/* Natural logarithm ln(x) in Q32 fixed point for x >= 1 (0 for x == 0). */
+static inline int64_t
+vbat_ntc_ln_q32(uint64_t x)
+{
+	static const int64_t ln2_q32 = 2977044472LL;    /* ln(2) * 2^32, rounded */
+	const uint64_t one = 1ull << 32;
+	unsigned k = 0;
+	uint64_t t, m, z, z2, term, sum = 0;
+
+	if (x == 0u) {
+		return 0;
+	}
+	t = x;
+	while (t > 1u) {
+		t >>= 1;
+		k++;
+	}
+	m = k <= 32u ? (x << (32u - k)) : (x >> (k - 32u));     /* x / 2^k in [1, 2), Q32 */
+	z = (uint64_t)((((__uint128_t)(m - one)) << 32) / (m + one)); /* (m - 1)/(m + 1) in [0, 1/3), Q32 */
+	z2 = (z * z) >> 32;
+	term = z;
+	for (uint64_t n = 1; term != 0u && n < 64u; n += 2u) {  /* atanh(z) = z + z^3/3 + z^5/5 + ... */
+		sum += term / n;
+		term = (term * z2) >> 32;
+	}
+	return (int64_t)k * ln2_q32 + (int64_t)(2u * sum);
+}
+
+/*
+ * NTCG104EF104 temperature in milli-degrees C from resistance in ohms (pure integer Steinhart-Hart).
+ * Coefficients (a, b, c) * 2^50 solved through (25 C, 100000 Ohm), (50 C, 33194.6 Ohm), (85 C, 8871.7 Ohm).
+ */
+static inline int32_t
+vbat_ntc_millic_from_ohms(uint64_t ohms)
+{
+	static const int64_t sh_a = 966987170627LL;
+	static const int64_t sh_b = 231871433742LL;
+	static const int64_t sh_c = 91599127LL;
+	static const int32_t zero_c_mk = 273150;
+	int64_t l, inv_s;
+	__int128 l2, l3, inv_128;
+	uint64_t inv, millik;
+
+	if (ohms < 1u) {
+		ohms = 1u;
+	}
+	if (ohms > (1ull << 40)) {
+		ohms = 1ull << 40;
+	}
+	l = vbat_ntc_ln_q32(ohms);
+	l2 = ((__int128)l * l) >> 32;
+	l3 = (l2 * l) >> 32;
+	inv_128 = (__int128)sh_a + (((__int128)sh_b * l) >> 32) + (((__int128)sh_c * l3) >> 32);
+	inv_s = (int64_t)inv_128;
+	if (inv_s <= 0) {
+		return VBAT_TEMP_UNKNOWN;
+	}
+	inv = (uint64_t)inv_s;
+	millik = ((1000ull << 50) + inv / 2u) / inv;
+	return (int32_t)((int64_t)millik - zero_c_mk);
+}
+
+/*
+ * Convert a raw ratiometric ADC5-Gen4 100k NTC code to hundredths of a degree C (e.g. 3370 = 33.70 C).
+ * Returns VBAT_TEMP_UNKNOWN on short (code <= 0), open (code >= full_scale), or temperature outside
+ * [VBAT_NTC_MIN_HUNDREDTHS, VBAT_NTC_MAX_HUNDREDTHS] (-20.00 C to +95.00 C).
+ */
+static inline int32_t
+vbat_ntc_hundredths(int code, uint32_t full_scale)
+{
+	uint64_t ohms = vbat_ntc_ohms(code, full_scale, VBAT_NTC_PULL_UP_OHMS);
+	int32_t mc, c100;
+
+	if (ohms == 0u) {
+		return VBAT_TEMP_UNKNOWN;
+	}
+	mc = vbat_ntc_millic_from_ohms(ohms);
+	if (mc == VBAT_TEMP_UNKNOWN) {
+		return VBAT_TEMP_UNKNOWN;
+	}
+	c100 = (mc >= 0 ? (mc + 5) : (mc - 5)) / 10;
+	if (c100 < VBAT_NTC_MIN_HUNDREDTHS || c100 > VBAT_NTC_MAX_HUNDREDTHS) {
+		return VBAT_TEMP_UNKNOWN;
+	}
+	return c100;
+}
+
 #endif /* HAKIOS_VBAT_CORE_H */

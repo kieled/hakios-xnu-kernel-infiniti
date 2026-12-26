@@ -161,6 +161,21 @@ test_dcs(void)
 	n = bl_dcs_brightness_words(300, 1, false, 1, w, &length);
 	CHECK(w[0] == 0x8055ff51u, "clamped, channel 1 %08x", w[0]);
 	CHECK(bl_dcs_brightness_words(1, 3, false, 0, w, &length) == 0, "three bytes are not a thing");
+
+	/* zero-parameter short writes (DT 0x05): DCS 0x28 display-off and DCS 0x29 display-on */
+	memset(w, 0xaa, sizeof(w));
+	n = bl_dcs_short0_words(DCS_SET_DISPLAY_OFF, 0, w, &length);
+	CHECK(n == 2 && length == 4, "short0 0x28: n %u length %u", n, length);
+	CHECK(w[0] == 0x80050028u && w[1] == 0u, "short0 0x28 words %08x %08x", w[0], w[1]);
+	memset(w, 0xaa, sizeof(w));
+	n = bl_dcs_short0_words(DCS_SET_DISPLAY_ON, 0, w, &length);
+	CHECK(n == 2 && length == 4, "short0 0x29: n %u length %u", n, length);
+	CHECK(w[0] == 0x80050029u && w[1] == 0u, "short0 0x29 words %08x %08x", w[0], w[1]);
+	for (unsigned ch = 0; ch < 4; ch++) {
+		n = bl_dcs_short0_words(DCS_SET_DISPLAY_OFF, ch, w, &length);
+		CHECK(n == 2 && length == 4 && w[0] == (0x80000028u | (((ch << 6) | 0x05u) << 16)) && w[1] == 0u,
+		    "short0 ch %u: %08x %08x", ch, w[0], w[1]);
+	}
 }
 
 int

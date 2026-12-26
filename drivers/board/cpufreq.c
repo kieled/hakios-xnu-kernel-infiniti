@@ -1320,7 +1320,7 @@ hakios_cpufreq_quiesce(void)
 {
 	os_atomic_store(&cpufreq_quiesced, 1u, seq_cst);
 	os_atomic_store(&prime_idle_parked, 0u, release);
-	(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, false);
+	hakios_prime_park_quiesce();
 	if (gov_on) {
 		gov_quiesce();
 	}

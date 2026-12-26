@@ -532,6 +532,7 @@ enum {
 };
 bool hakios_prime_park_vote(uint32_t reason, bool want_park);
 uint32_t hakios_prime_park_reasons(void);
+void hakios_prime_park_quiesce(void);
 
 /* True while bt_uart.c is pulsing BT_EN or downloading Peri/BT firmware (shared WCN7861 Wi-Fi coex). */
 bool hakios_bt_uart_busy(void);
