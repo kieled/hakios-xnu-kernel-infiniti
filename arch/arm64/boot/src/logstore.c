@@ -98,6 +98,7 @@ compose_logs(const char *klog, uint64_t klog_len)
 	staged_len = n;
 }
 
+static const struct platform *PLAT;
 static int hc_list_is_uefis(void);
 static int hc_log_skips;                /* logs not written this run (said twice at most) */
 static void hc_print_state(const char *when);
@@ -111,8 +112,8 @@ write_logs(const char *klog, uint64_t klog_len)
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
-		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
-		if (klog != NULL) {
+		/* No log partition: echo the returned kernel log on the console on QEMU only. */
+		if (klog != NULL && PLAT == &platform_qemu_virt) {
 			print("\n== KERNEL LOG ==\n");
 			for (uint64_t i = 0; i < klog_len && i < sizeof(out_buf); i++) {      /* (as much as is staged, no more) */
 				put_char(klog[i]);

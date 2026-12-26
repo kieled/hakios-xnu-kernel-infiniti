@@ -41,3 +41,22 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #ifndef PAYLOAD_MAX_SIZE
 #define PAYLOAD_MAX_SIZE    0x04000000ULL
 #endif
+
+/* Untethered DSU boot: hook writes DSU_BOOT_REQ_MAGIC at PAYLOAD_BASE; loader reads DBT1 + XNUP at 7.00 GiB of system_gsi. */
+#define DSU_BOOT_REQ_MAGIC   0x3154425553444B48ULL  /* "HKDSUBT1" in PAYLOAD_BASE */
+#define DSU_UNTETHER_OFFSET  (7ULL << 30)           /* 7.00 GiB inside 8.00 GiB system_gsi */
+#define DSU_UNTETHER_MAGIC   0x31544244u            /* "DBT1" */
+#define DSU_UNTETHER_VERSION 1u
+
+struct dsu_untether_hdr {
+	uint32_t magic;
+	uint32_t version;
+	uint64_t payload_size;
+	uint32_t payload_crc32;
+	uint32_t header_crc32;
+	uint64_t apfs_size;
+	uint32_t apfs_head_crc32;
+	uint32_t flags;
+	uint8_t reserved[4096 - 40];
+};
+_Static_assert(sizeof(struct dsu_untether_hdr) == 4096, "dsu_untether_hdr must be 4096 bytes");

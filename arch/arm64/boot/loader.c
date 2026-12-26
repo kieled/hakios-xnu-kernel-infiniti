@@ -28,10 +28,10 @@
 #include "src/xnu.h"              /* the kernel's own structures the loader fills in or reads */
 #include "src/base.c"             /* the loader's globals, memory and strings */
 #include "src/console.c"          /* what the loader says, on the screen and into its log; the caches */
-#include "src/logstore.c"         /* the log kept across runs: a raw write to a partition (phone only) */
 #include "src/devicetree.c"       /* the writer of the Apple-format device tree */
 #include "src/identity_given.c"   /* which iPhone Darwin is told it runs on: built in, or from the payload */
 #include "src/platform.h"         /* struct platform: what the loader needs to know of a machine; includes the generated platforms.h */
+#include "src/logstore.c"         /* the log kept across runs: a raw write to a partition (phone only) */
 #include "src/return.c"           /* the reset, the way back from the kernel, the jump into it */
 #include "src/othercore.c"        /* the kernel on another core: the stub it starts in, its log read while it runs */
 #include "src/charger.c"          /* the battery, read through the firmware's charger protocols */
@@ -134,6 +134,20 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	install_exception_hook();
 	wdt_arm();
+
+	if (*(const volatile uint64_t *)(uintptr_t)PAYLOAD_BASE == DSU_BOOT_REQ_MAGIC) {
+		print("dsu: untethered boot requested\n");
+		if (!dsu_untethered_load()) {
+			print("dsu: untethered load failed; resetting in 3s\n");
+			flush_log();
+			for (int i = 0; i < 30; i++) {
+				wdt_pet();
+				BS->stall(100000);
+			}
+			reboot();
+		}
+		screen_quiet = 1;
+	}
 
 	int have_payload = parse_payload(&pi, 0);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a

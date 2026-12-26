@@ -61,6 +61,12 @@ print(const char *format, ...)
 	__builtin_va_end(list);
 }
 
+struct platform {
+	int unused;
+};
+static const struct platform platform_qemu_virt;
+static const struct platform platform_phone;
+
 #include "src/conventions.h"
 #include "src/logstore.c"
 
@@ -211,6 +217,7 @@ phone(void)
 	static const char *const names[PARTS] = { "logdump_b", "logdump", "modem" };
 
 	BS = &boot_services;
+	PLAT = &platform_phone;
 	for (unsigned i = 0; i < PARTS; i++) {
 		struct part *p = &parts[i];
 
@@ -280,17 +287,28 @@ the_log_goes_into_logdump(void)
 	CHECK(handles_given == 0, "the handles' list is given back");
 }
 
-/* no logdump: nothing is written anywhere (the kernel's log goes onto the console) */
+/* no logdump: nothing is written anywhere; console echo happens only on QEMU, never on a phone */
 static void
 no_logdump(void)
 {
 	phone();
+	PLAT = &platform_qemu_virt;
 	parts[LOGDUMP].info.name[7] = 'x';      /* "logdumpx" */
 	kernel_said();
 	write_logs(klog, 1000);
 	CHECK(parts[0].writes == 0 && parts[LOGDUMP].writes == 0 && parts[2].writes == 0, "nothing written: %u %u %u", parts[0].writes,
 	    parts[LOGDUMP].writes, parts[2].writes);
-	CHECK(strstr(said, "== KERNEL LOG ==") != NULL, "the kernel's log on the console instead");
+	CHECK(strstr(said, "== KERNEL LOG ==") != NULL, "the kernel's log on the console instead (QEMU)");
+
+	phone();
+	PLAT = &platform_phone;
+	parts[LOGDUMP].info.name[7] = 'x';      /* "logdumpx" */
+	kernel_said();
+	write_logs(klog, 1000);
+	CHECK(parts[0].writes == 0 && parts[LOGDUMP].writes == 0 && parts[2].writes == 0, "nothing written (phone): %u %u %u",
+	    parts[0].writes, parts[LOGDUMP].writes, parts[2].writes);
+	CHECK(strstr(said, "== KERNEL LOG ==") == NULL, "no console klog dump on a phone without logdump");
+	CHECK(holds((const uint8_t *)staged_data, staged_len, "== KERNEL LOG =="), "the kernel's log is still staged in RAM");
 }
 
 /* a logdump smaller than the log: nothing written past its end -- and a medium that gives no block size is not divided by */

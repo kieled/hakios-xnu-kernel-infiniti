@@ -8,13 +8,31 @@ dsu_find(efi_block_io **userdata_out)
 	uint64_t first_bytes = 0, first_extents = 0;
 	static uint8_t first_table[sizeof(dsu_extent)];         /* (the first copy's extents, each later one compared with them) */
 
-	if (meta == NULL || data == NULL) {
+	if (meta == NULL || data == NULL || meta->media == NULL || data->media == NULL) {
 		print("dsu: no %s partition\n", meta == NULL ? "metadata" : "userdata");
 		return 0;
 	}
 	bs = meta->media->block_size;
+	if (bs == 0 || bs > chunk || meta->media->last_block >= ~0ULL / bs) {
+		return 0;
+	}
+	if (data->media->block_size == 0 || data->media->last_block >= ~0ULL / data->media->block_size) {
+		return 0;
+	}
 	meta_bytes = (meta->media->last_block + 1) * bs;
-	for (uint64_t at = 0; at < meta_bytes; at += chunk - 64 * 1024) {
+	uint64_t userdata_sectors = (data->media->last_block + 1) * data->media->block_size / 512ULL;
+	uint64_t overlap = chunk / 4;
+	if (overlap > 256 * 1024) {
+		overlap = 256 * 1024;
+	}
+	if (overlap < 64 * 1024 && chunk > 64 * 1024) {
+		overlap = 64 * 1024;
+	}
+	overlap -= overlap % bs;
+	if (overlap == 0 || overlap >= chunk) {
+		return 0;
+	}
+	for (uint64_t at = 0; at < meta_bytes; at += chunk - overlap) {
 		uint64_t n = meta_bytes - at < chunk ? meta_bytes - at : chunk;
 
 		n -= n % bs;
@@ -22,10 +40,10 @@ dsu_find(efi_block_io **userdata_out)
 			print("dsu: metadata read failed at %x\n", at);
 			return 0;
 		}
-		/* only blocks in the first part of the window start a copy: the last 64 KB are read again next time */
-		for (uint64_t b = 0; b + 4096 <= n && (b < chunk - 64 * 1024 || at + n == meta_bytes); b += 4096) {
+		/* only blocks in the first part of the window start a copy: the last `overlap` bytes are read again next time */
+		for (uint64_t b = 0; b + 4096 <= n && (b < chunk - overlap || at + n == meta_bytes); b += 4096) {
 			if (*(const uint32_t *)(ufs_buffer + b) != LP_GEOMETRY_MAGIC ||
-			    !dsu_parse(ufs_buffer + b, n - b, (data->media->last_block + 1) * data->media->block_size / 512)) {
+			    !dsu_parse(ufs_buffer + b, n - b, userdata_sectors)) {
 				continue;
 			}
 			print("dsu: lp_metadata at %x of metadata: system_gsi %d bytes in %d extents, the first at sector %x\n",
@@ -38,6 +56,9 @@ dsu_find(efi_block_io **userdata_out)
 				print("dsu: two different copies of the metadata: not choosing\n");
 				return 0;
 			}
+		}
+		if (chunk - overlap > ~0ULL - at) {
+			break;
 		}
 	}
 	if (found == 0) {
@@ -54,14 +75,21 @@ dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest)
 {
 	uint64_t bs = data->media->block_size, image_at = 0;
 
-	if (offset > dsu_bytes || n > dsu_bytes - offset || offset % bs || n % bs) {
+	if (bs == 0 || offset > dsu_bytes || n > dsu_bytes - offset || offset % bs || n % bs) {
 		return 0x8000000000000002ULL;   /* EFI_INVALID_PARAMETER */
 	}
 	for (unsigned x = 0; x < dsu_extents && n > 0; x++) {
-		uint64_t len = dsu_extent[x].count * 512;
+		if (dsu_extent[x].count > ~0ULL / 512ULL || dsu_extent[x].sector > ~0ULL / 512ULL) {
+			return 0x8000000000000002ULL;
+		}
+		uint64_t len = dsu_extent[x].count * 512ULL;
+		uint64_t ext_base = dsu_extent[x].sector * 512ULL;
 
+		if (len > ~0ULL - image_at || len > ~0ULL - ext_base) {
+			return 0x8000000000000002ULL;
+		}
 		while (n > 0 && offset < image_at + len) {
-			uint64_t at = dsu_extent[x].sector * 512 + (offset - image_at), piece = image_at + len - offset;
+			uint64_t at = ext_base + (offset - image_at), piece = image_at + len - offset;
 			efi_status st;
 
 			if (piece > n) {

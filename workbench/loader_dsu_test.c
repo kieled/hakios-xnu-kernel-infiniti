@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "efi.h"
+#include "src/conventions.h"
 
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -28,7 +29,7 @@ print(const char *format, ...)
 }
 
 /* what the parts before these two give them in the loader: a buffer to read into, the partitions by name */
-static uint8_t ufs_buffer[256 * 1024];
+static uint8_t ufs_buffer[512 * 1024];
 static efi_block_io *metadata_partition, *userdata_partition;
 
 static efi_block_io *
@@ -629,6 +630,318 @@ long_patch(void)
 	CHECK(written_outside == 0, "%u blocks were written outside the image's extent", written_outside);
 }
 
+/* ---- untethered DSU boot validation (dsu_apfs_nxsb_size, dsu_untether_hdr_valid, large lp_metadata) --- */
+
+static void
+apfs_nxsb_validation(void)
+{
+	uint8_t blk[4096];
+	uint64_t sz = 0;
+
+	CHECK(dsu_apfs_nxsb_size(NULL, &sz) == 0, "NULL block refused");
+
+	memset(blk, 0, sizeof(blk));
+	memcpy(blk + 32, "NXSB", 4);
+	put32(blk + 36, 4096);
+	put64(blk + 40, 256);                   /* exact 1 MiB minimum */
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 1 && sz == (1ULL << 20), "1 MiB NXSB valid: %llu", (unsigned long long)sz);
+	CHECK(dsu_apfs_nxsb_size(blk, NULL) == 1, "NULL size_out tolerated");
+
+	put64(blk + 40, 1139015);               /* ~4.34 GiB system27-prune-metal.apfs */
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 1 && sz == 1139015ULL * 4096, "4.34 GiB NXSB valid");
+
+	put64(blk + 40, DSU_UNTETHER_OFFSET / 4096);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 1 && sz == DSU_UNTETHER_OFFSET, "exact 7 GiB max valid");
+
+	/* wrong magic */
+	memcpy(blk + 32, "NXSC", 4);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "wrong magic refused");
+	memcpy(blk + 32, "NXSB", 4);
+
+	/* non-4K block size */
+	put32(blk + 36, 512);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "512B block_size refused");
+	put32(blk + 36, 8192);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "8K block_size refused");
+	put32(blk + 36, 0);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "0 block_size refused");
+	put32(blk + 36, 4096);
+
+	/* too small (< 1 MiB) */
+	put64(blk + 40, 0);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "0 blocks refused");
+	put64(blk + 40, 255);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "255 blocks (< 1 MiB) refused");
+
+	/* too large (> DSU_UNTETHER_OFFSET) and overflow block_count */
+	put64(blk + 40, DSU_UNTETHER_OFFSET / 4096 + 1);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "1 block past 7 GiB refused");
+	put64(blk + 40, 1ULL << 52);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "overflow block_count (1<<52) refused");
+	put64(blk + 40, ~0ULL);
+	CHECK(dsu_apfs_nxsb_size(blk, &sz) == 0, "UINT64_MAX block_count refused");
+}
+
+static void
+seal_untether_hdr(struct dsu_untether_hdr *h)
+{
+	h->header_crc32 = 0;
+	h->header_crc32 = dsu_crc32((const uint8_t *)h, sizeof(*h));
+}
+
+static void
+untether_hdr_validation(void)
+{
+	const uint64_t dsu_8g = 8ULL << 30;
+	const uint64_t max_pay = 95ULL << 20;
+	struct dsu_untether_hdr h, out;
+	uint8_t unaligned[4096 + 3];
+
+	CHECK(dsu_untether_hdr_valid(NULL, dsu_8g, max_pay, &out) == 0, "NULL block refused");
+
+	memset(&h, 0, sizeof(h));
+	h.magic = DSU_UNTETHER_MAGIC;
+	h.version = DSU_UNTETHER_VERSION;
+	h.payload_size = (58ULL << 20) + 123;
+	h.payload_crc32 = 0x12345678u;
+	h.apfs_size = 4665405440ULL;
+	h.apfs_head_crc32 = 0x87654321u;
+	h.flags = 0;
+	seal_untether_hdr(&h);
+
+	memset(&out, 0, sizeof(out));
+	CHECK(dsu_untether_hdr_valid((const uint8_t *)&h, dsu_8g, max_pay, &out) == 1, "valid DBT1 header accepted");
+	CHECK(out.magic == h.magic && out.version == h.version && out.payload_size == h.payload_size &&
+	    out.payload_crc32 == h.payload_crc32 && out.header_crc32 == h.header_crc32 &&
+	    out.apfs_size == h.apfs_size && out.apfs_head_crc32 == h.apfs_head_crc32 && out.flags == 0,
+	    "parsed fields match");
+
+	/* unaligned source buffer */
+	memcpy(unaligned + 3, &h, sizeof(h));
+	CHECK(dsu_untether_hdr_valid(unaligned + 3, dsu_8g, max_pay, NULL) == 1, "unaligned input accepted");
+
+	/* corrupted header_crc32 and corrupted reserved byte */
+	{
+		struct dsu_untether_hdr bad = h;
+		bad.header_crc32 ^= 1u;
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "bad header_crc32 refused");
+		bad = h;
+		bad.reserved[100] = 0xaa;
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "corrupted reserved byte refused");
+	}
+
+	/* bad magic, version, flags (even with recomputed CRC) */
+	{
+		struct dsu_untether_hdr bad = h;
+		bad.magic = 0x32544244u;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "bad magic refused");
+
+		bad = h;
+		bad.version = 2;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "bad version refused");
+
+		bad = h;
+		bad.flags = 1;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "non-zero flags refused");
+	}
+
+	/* payload_size bounds and overflow */
+	{
+		struct dsu_untether_hdr bad = h;
+		bad.payload_size = 0;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "zero payload_size refused");
+
+		bad = h;
+		bad.payload_size = sizeof(struct payload_header) - 1;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "payload_size < header refused");
+
+		bad = h;
+		bad.payload_size = sizeof(struct payload_header);
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 1, "min payload_size accepted");
+
+		bad = h;
+		bad.payload_size = max_pay + 1;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "payload_size > max_payload refused");
+
+		bad = h;
+		bad.payload_size = ~0ULL - 100ULL;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, ~0ULL, NULL) == 0, "overflow payload_size refused");
+	}
+
+	/* payload past dsu_bytes */
+	{
+		struct dsu_untether_hdr bad = h;
+		bad.payload_size = 4097;        /* aligned_pay = 8192 */
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, DSU_UNTETHER_OFFSET + 8192, max_pay, NULL) == 0,
+		    "aligned_pay past dsu_bytes refused");
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, DSU_UNTETHER_OFFSET + 4096 + 8192, max_pay, NULL) == 1,
+		    "aligned_pay fitting exact dsu_bytes accepted");
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&h, DSU_UNTETHER_OFFSET + 4096, max_pay, NULL) == 0,
+		    "dsu_bytes < DSU_UNTETHER_OFFSET + 8192 refused");
+	}
+
+	/* apfs_size bounds and alignment */
+	{
+		struct dsu_untether_hdr bad = h;
+		bad.apfs_size = 0;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "apfs_size 0 refused");
+
+		bad = h;
+		bad.apfs_size = (1ULL << 20) - 4096;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "apfs_size < 1 MiB refused");
+
+		bad = h;
+		bad.apfs_size = (1ULL << 20) + 1;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "unaligned apfs_size refused");
+
+		bad = h;
+		bad.apfs_size = DSU_UNTETHER_OFFSET + 4096;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 0, "apfs_size > 7 GiB refused");
+
+		bad = h;
+		bad.apfs_size = DSU_UNTETHER_OFFSET;
+		seal_untether_hdr(&bad);
+		CHECK(dsu_untether_hdr_valid((const uint8_t *)&bad, dsu_8g, max_pay, NULL) == 1, "apfs_size == 7 GiB accepted");
+	}
+}
+
+/* large lp_metadata (~76.5 KiB, 3000 extents > 64 KiB) straddling the chunk overlap boundary */
+static void
+large_lp_metadata_straddling(void)
+{
+	static struct piece many[3000];
+	efi_block_io *data = NULL;
+	uint32_t len;
+
+	for (unsigned i = 0; i < 3000; i++) {
+		many[i].sector = 0x100000ULL + (uint64_t)i * 16;
+		many[i].count = 16;
+		many[i].kind = 0;
+	}
+	/* chunk = 512 KiB -> overlap = 128 KiB -> boundary at 384 KiB (0x60000); also test 0x6f000 (old 64 KiB failure point) */
+	static const uint64_t offsets[] = {
+		0x5d000, 0x5e000, 0x5f000, 0x60000, 0x61000, 0x62000, 0x6f000, 0x70000
+	};
+	for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+		uint64_t at = offsets[i];
+
+		phone();
+		len = metadata(metadata_bytes + at, "system_gsi", many, 3000);
+		CHECK(len > 65536, "lp_metadata is > 64 KiB: %u", len);
+		CHECK(dsu_find(&data) == 1 && data == &userdata_io, "large lp_metadata (%u B) at %#llx: %s",
+		    len, (unsigned long long)at, said);
+		CHECK(dsu_extents == 3000 && dsu_bytes == 3000ULL * 16 * 512,
+		    "all 3000 extents parsed: %u, %llu", dsu_extents, (unsigned long long)dsu_bytes);
+		CHECK(strstr(said, "lp_metadata at") != NULL &&
+		    strstr(strstr(said, "lp_metadata at") + 1, "lp_metadata at") == NULL,
+		    "large lp_metadata at %#llx seen exactly once: %s", (unsigned long long)at, said);
+	}
+}
+
+/* integer overflow and extreme media bounds in dsu_find(), dsu_parse(), and dsu_read() */
+static void
+overflow_and_extreme_bounds(void)
+{
+	static uint8_t into[4096];
+	efi_block_io *data = NULL;
+
+	/* 1. dsu_find() with extreme/overflowing metadata and userdata media bounds */
+	{
+		uint32_t saved_meta_bs = metadata_media.block_size;
+		uint64_t saved_meta_lb = metadata_media.last_block;
+		uint32_t saved_ud_bs = userdata_media.block_size;
+		uint64_t saved_ud_lb = userdata_media.last_block;
+
+		phone();
+		metadata(metadata_bytes + 0x3000, "system_gsi", two, 2);
+
+		metadata_media.last_block = ~0ULL / 4096ULL;
+		CHECK(dsu_find(&data) == 0, "metadata last_block == UINT64_MAX/4096 refused");
+		metadata_media.last_block = ~0ULL;
+		CHECK(dsu_find(&data) == 0, "metadata last_block == UINT64_MAX refused");
+		metadata_media.last_block = saved_meta_lb;
+
+		metadata_media.block_size = 0;
+		CHECK(dsu_find(&data) == 0, "metadata block_size == 0 refused");
+		metadata_media.block_size = (uint32_t)sizeof(ufs_buffer) + 4096u;
+		CHECK(dsu_find(&data) == 0, "metadata block_size > chunk refused");
+		metadata_media.block_size = saved_meta_bs;
+
+		userdata_media.last_block = ~0ULL / 4096ULL;
+		CHECK(dsu_find(&data) == 0, "userdata last_block == UINT64_MAX/4096 refused");
+		userdata_media.last_block = ~0ULL;
+		CHECK(dsu_find(&data) == 0, "userdata last_block == UINT64_MAX refused");
+		userdata_media.last_block = saved_ud_lb;
+
+		userdata_media.block_size = 0;
+		CHECK(dsu_find(&data) == 0, "userdata block_size == 0 refused");
+		userdata_media.block_size = saved_ud_bs;
+
+		/* sanity: restored media still finds the valid copy */
+		CHECK(dsu_find(&data) == 1 && data == &userdata_io, "restored media finds system_gsi");
+	}
+
+	/* 2. dsu_parse() with count * 512 and cumulative bytes overflow (must not mutate prior table) */
+	{
+		uint32_t ok_len = metadata(copy, "system_gsi", two, 2);
+		const struct piece single_ovf[] = { { 0, (~0ULL / 512ULL) + 1ULL, 0 } };
+		const uint64_t half_plus = (~0ULL / 512ULL) / 2ULL + 1ULL;
+		const struct piece sum_ovf[] = { { 0, half_plus, 0 }, { half_plus, half_plus, 0 } };
+
+		CHECK(dsu_parse(copy, ok_len, USERDATA_SECTORS) == 1 && dsu_extents == 2, "seed valid extents");
+		CHECK(dsu_parse(copy, metadata(copy, "system_gsi", single_ovf, 1), ~0ULL) == 0,
+		    "single extent count * 512 overflow refused");
+		CHECK(dsu_parse(copy, metadata(copy, "system_gsi", sum_ovf, 2), ~0ULL) == 0,
+		    "cumulative bytes overflow across two extents refused");
+		CHECK(dsu_extents == 2 && dsu_extent[0].sector == 0x100000 && dsu_extent[1].sector == 0x900000 &&
+		    dsu_bytes == 0x5000ULL * 512ULL,
+		    "prior extent table preserved intact after overflow refusal");
+	}
+
+	/* 3. dsu_read() with overflowing extent sector/count or zero block_size */
+	{
+		phone();
+		dsu_extents = 1;
+		dsu_bytes = 4096;
+		read_count = 0;
+
+		dsu_extent[0].sector = 0;
+		dsu_extent[0].count = (~0ULL / 512ULL) + 1ULL;
+		CHECK(dsu_read(&userdata_io, 0, 4096, into) == (EFI_ERROR_BIT | 2) && read_count == 0,
+		    "dsu_read refuses count > UINT64_MAX / 512");
+
+		dsu_extent[0].sector = (~0ULL / 512ULL) + 1ULL;
+		dsu_extent[0].count = 8;
+		CHECK(dsu_read(&userdata_io, 0, 4096, into) == (EFI_ERROR_BIT | 2) && read_count == 0,
+		    "dsu_read refuses sector > UINT64_MAX / 512");
+
+		dsu_extent[0].sector = ~0ULL / 512ULL;
+		dsu_extent[0].count = 16;
+		CHECK(dsu_read(&userdata_io, 0, 4096, into) == (EFI_ERROR_BIT | 2) && read_count == 0,
+		    "dsu_read refuses ext_base + len overflow");
+
+		dsu_extent[0].sector = 80000;
+		dsu_extent[0].count = 8;
+		userdata_media.block_size = 0;
+		CHECK(dsu_read(&userdata_io, 0, 4096, into) == (EFI_ERROR_BIT | 2) && read_count == 0,
+		    "dsu_read refuses block_size == 0");
+		userdata_media.block_size = 4096;
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -638,6 +951,9 @@ main(int argc, char **argv)
 		{ "read_through_extents", read_through_extents }, { "written_through_extents", written_through_extents },
 		{ "only_inside_the_image", only_inside_the_image }, { "not_written_is_said", not_written_is_said }, { "long_patch", long_patch },
 		{ "whole_blocks_before_writing", whole_blocks_before_writing }, { "only_through_uefis_list", only_through_uefis_list },
+		{ "apfs_nxsb_validation", apfs_nxsb_validation }, { "untether_hdr_validation", untether_hdr_validation },
+		{ "large_lp_metadata_straddling", large_lp_metadata_straddling },
+		{ "overflow_and_extreme_bounds", overflow_and_extreme_bounds },
 	};
 
 	if (argc < 2) {
