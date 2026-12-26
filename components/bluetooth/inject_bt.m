@@ -207,6 +207,65 @@ without_controller(void)
 	_exit(1);
 }
 
+static uint32_t
+line_speed(void)
+{
+	uint32_t baud = 0;
+	size_t size = sizeof(baud);
+
+	if (sysctlbyname("kern.hakios.bt_baud", &baud, &size, NULL, 0) != 0 || size != sizeof(baud)) {
+		return 0;
+	}
+	return baud;
+}
+
+/* On a fast UART line (>115200 baud, e.g. WCN7861 at 3.2 or 8 Mbps), stock stereo A2DP (AAC-LC / SBC)
+ * has >10x headroom: strip only known low-baud/mono/AAC-disabling override keys from com.apple.MobileBluetooth.debug
+ * A2DP preferences, preserving any unrelated user/vendor A2DP debug keys. */
+static void
+settings_fast(void)
+{
+	CFStringRef domain = CFSTR("com.apple.MobileBluetooth.debug");
+	CFStringRef key = CFSTR("A2DP");
+	id old = CFBridgingRelease(CFPreferencesCopyAppValue(key, domain));
+
+	if (old == nil) {
+		say("fast-baud stereo active: no stale A2DP overrides");
+		return;
+	}
+	if (![old isKindOfClass:[NSDictionary class]]) {
+		say("fast-baud stereo active: leaving non-dictionary A2DP preference untouched");
+		return;
+	}
+	NSMutableDictionary *copy = [(NSDictionary *)old mutableCopy];
+	static NSString *const stale_keys[] = {
+		@"DisableAAC",
+		@"Bitpool",
+		@"MaxBitpool",
+		@"ChannelMode",
+		@"Mono",
+	};
+	BOOL changed = NO;
+	for (unsigned i = 0; i < sizeof(stale_keys) / sizeof(stale_keys[0]); i++) {
+		if (copy[stale_keys[i]] != nil) {
+			[copy removeObjectForKey:stale_keys[i]];
+			changed = YES;
+		}
+	}
+	if ([copy[@"EnableAAC"] isKindOfClass:[NSNumber class]] && [copy[@"EnableAAC"] intValue] == 0) {
+		[copy removeObjectForKey:@"EnableAAC"];
+		changed = YES;
+	}
+	if (!changed) {
+		say("fast-baud stereo active: A2DP dictionary has no low-baud overrides; preserved");
+		return;
+	}
+	CFPreferencesSetAppValue(key, copy.count > 0 ? (__bridge CFPropertyListRef)copy : NULL, domain);
+	bool ok = CFPreferencesAppSynchronize(domain);
+	say("fast-baud stereo active: cleared stale low-baud A2DP overrides (%s, %lu keys kept)",
+	    ok ? "done" : "sync failed", (unsigned long)copy.count);
+}
+
 __attribute__((constructor))
 static void
 hakios_inject_bt_init(void)
@@ -216,5 +275,10 @@ hakios_inject_bt_init(void)
 	}
 	@autoreleasepool {
 		without_controller();
+		uint32_t baud = line_speed();
+		say("the controller's line: %u baud", baud);
+		if (baud > 115200u) {
+			settings_fast();
+		}
 	}
 }

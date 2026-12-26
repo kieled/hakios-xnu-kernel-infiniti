@@ -147,7 +147,7 @@ scenarios() {
 		timeout 120 $runner "$binary" "$scenario" || failed=1
 	done
 }
-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test speaker_tfa9865_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test pcie_test peach_mhi_test peach_sta_test mic_driver_test mic_wcd9395_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test speaker_tfa9865_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test pcie_test peach_mhi_test peach_sta_test mic_driver_test mic_wcd9395_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test usb_usbmux_gate_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
@@ -205,8 +205,8 @@ if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /de
 	fi
 fi
 
-# pure C11 userland core logic tests (components/power/battery_health_core.h, components/installer/zipread.h, components/video/src/vtpv_wire.h)
-for test in battery_health_test zipread_test vtparavirt_test; do
+# pure C11 userland core logic tests (components/power/battery_health_core.h, components/installer/zipread.h, components/video/src/vtpv_wire.h, components/usb/rw_lockdown_fix_core.h)
+for test in battery_health_test zipread_test vtparavirt_test usb_lockdown_test; do
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$HERE/$test.c" -o "$WORK/$test"; then
 		scenarios "" "$WORK/$test"
@@ -222,6 +222,22 @@ for test in battery_health_test zipread_test vtparavirt_test; do
 		fi
 	fi
 done
+
+# pure C11 SM8850 DWC3 / SMMU SID 0x40 qualification and DMA domain unit tests
+echo "== usb_qualify_test (host${SANITIZE[0]:+, sanitizers})"
+if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 "${SANITIZE[@]}" -I"$SRC" -I"$SRC/board/usbcdc/include" "$HERE/usb_qualify_test.c" -o "$WORK/usb_qualify_test"; then
+	scenarios "" "$WORK/usb_qualify_test"
+else
+	failed=1
+fi
+if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+	echo "== usb_qualify_test (aarch64, qemu-aarch64)"
+	if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -I"$SRC" -I"$SRC/board/usbcdc/include" "$HERE/usb_qualify_test.c" -o "$WORK/usb_qualify_test.a64"; then
+		scenarios qemu-aarch64 "$WORK/usb_qualify_test.a64"
+	else
+		failed=1
+	fi
+fi
 
 # WCN7861 Peach v2 standalone host unit tests (CE/HTC/HTT/WMI and Datapath/SRNG/ReoPool/BA), no fakekernel
 echo "== peach_wmi_test (host${SANITIZE[0]:+, sanitizers})"

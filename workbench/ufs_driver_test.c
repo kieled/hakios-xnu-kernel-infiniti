@@ -238,12 +238,27 @@ int ufshc_switch_in(bool prove __unused) { switched_in++; if (while_switching_in
 int ufshc_switch_out(const char *why __unused) { switched_out++; return 0; }
 bool ufshc_list_in(void) { return list_in; }
 #define DARWIN_ON_ITS_UNIT 0x100000ull         /* (where darwin begins on its unit, as a GPT would say) */
+static unsigned ro_latched_calls, native_writes, native_syncs, windows_set_calls, writes_enable_calls;
+static bool stub_ro_latched, stub_writes_enabled, stub_native_write_ok, stub_readback_corrupt;
+static struct ufshc_window stub_win[16];
+static uint32_t stub_win_n;
+static uint8_t stub_written_buf[4096];
+static uint64_t stub_written_lba;
+static bool stub_has_written;
+
 int
 ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	native_reads++;
 	if (native_error != 0) {
 		return native_error;
+	}
+	if (stub_has_written && len == 4096 && offset == stub_written_lba * 4096) {
+		memcpy(dst, stub_written_buf, 4096);
+		if (stub_readback_corrupt) {
+			dst[0] ^= 0xff;
+		}
+		return 0;
 	}
 	for (uint64_t i = 0; i < len; i++) {
 		dst[i] = made_up(2, offset - DARWIN_ON_ITS_UNIT + i);  /* (darwin's, part 2) */
@@ -253,18 +268,95 @@ ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
 void ufshc_report(const char *when __unused) {}
 /* (the same read, its caller spinning a while before it sleeps: here there is no waiting either way) */
 int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us __unused) { return ufshc_read(lun, offset, dst, len); }
-/* the data volume's writes (ufs_write=1 with the native driver): no controller here, so nothing may be written */
-static unsigned ro_latched_calls;
-static bool stub_ro_latched;
-void ufshc_latch_ro(void) { ro_latched_calls++; stub_ro_latched = true; }
+/* the data volume's writes (ufs_write=1 with the native driver): stubbed with window/RO tracking */
+void ufshc_latch_ro(void) { ro_latched_calls++; stub_ro_latched = true; stub_writes_enabled = false; stub_win_n = 0; }
 bool ufshc_ro_latched(void) { return stub_ro_latched; }
+const char *
+ufshc_windows_check(struct ufshc_window *w, uint32_t n)
+{
+	if (w == NULL || n == 0 || n > HC_WINDOWS_MAX) {
+		return "bad window count";
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].lun >= 8 || w[i].blocks == 0) {
+			return "bad window";
+		}
+	}
+	return NULL;
+}
+int
+ufshc_windows_set(const struct ufshc_window *w, uint32_t n)
+{
+	windows_set_calls++;
+	if (stub_ro_latched) {
+		return EPERM;
+	}
+	if (w == NULL || n == 0 || n > 16) {
+		return EINVAL;
+	}
+	memcpy(stub_win, w, n * sizeof(*w));
+	stub_win_n = n;
+	return 0;
+}
+void
+ufshc_writes_enable(bool on)
+{
+	writes_enable_calls++;
+	stub_writes_enabled = on && !stub_ro_latched && stub_win_n > 0;
+}
 bool ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64_t end __unused) { return false; }
-bool ufshc_can_write(void) { return false; }
-int ufshc_write(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused) { return stub_ro_latched ? EPERM : EROFS; }
-int ufshc_flush(uint8_t lun __unused) { return stub_ro_latched ? EPERM : 0; }
+bool ufshc_can_write(void) { return !stub_ro_latched && stub_writes_enabled && stub_win_n > 0; }
+int
+ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	if (stub_ro_latched || w == NULL || n == 0 || blocks == 0) {
+		return EPERM;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].lun == lun && lba >= w[i].first && lba - w[i].first < w[i].blocks &&
+		    blocks <= w[i].blocks - (lba - w[i].first)) {
+			return 0;
+		}
+	}
+	return EPERM;
+}
+int
+ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+{
+	if (stub_ro_latched) {
+		return EPERM;
+	}
+	if (!stub_native_write_ok || !stub_writes_enabled) {
+		return EROFS;
+	}
+	if (ufshc_write_check(stub_win, stub_win_n, lun, lba, blocks) != 0) {
+		return EPERM;
+	}
+	native_writes++;
+	if (blocks == 1 && src != NULL) {
+		memcpy(stub_written_buf, src, 4096);
+		stub_written_lba = lba;
+		stub_has_written = true;
+	}
+	return 0;
+}
+int
+ufshc_sync(uint8_t lun __unused)
+{
+	if (stub_ro_latched) {
+		return EPERM;
+	}
+	if (!stub_writes_enabled) {
+		return EPERM;
+	}
+	native_syncs++;
+	return 0;
+}
+int ufshc_flush(uint8_t lun) { return ufshc_sync(lun); }
 /* Settings' disk0 (BoardMedia.cpp) and the data volume's last commit (fs/apfs/apfs_rw.c): neither is here */
+static unsigned apfs_sync_calls;
 int hakios_media_publish(const char *bsd_name __unused, uint64_t bytes __unused, uint32_t block_size __unused, int major __unused, int minor __unused) { return 0; }
-void apfs_rw_sync_all(void) {}
+void apfs_rw_sync_all(void) { apfs_sync_calls++; }
 
 static void
 partition(uint32_t index, const char *name, uint32_t block_size, uint64_t blocks, uint64_t start_lba, uint8_t flags)
@@ -1235,6 +1327,141 @@ ufs_native_primes_slot0(void)
 	CHECK(req_err == EPERM && writes_asked == 0, "case %u: BLOCK_OP_WRITE still blocked", i);
 }
 
+/* ufs_nw=1 dry-run plans native pieces via ufshc_write_check(), writes 0 native bytes, and never seals windows */
+static void
+ufs_nw_dry_run_writes_zero_native_bytes(void)
+{
+	static uint8_t data[4096];
+	size_t done = 0;
+
+	loader("ufs_write=1 ufs_nw=1");
+	hakios_ufs_init();
+	/* Simulate native mapping active on LUN 0 and invoke ufs_nw_setup() */
+	ufs_lun[DARWIN] = 0;
+	ufs_lun_offset[DARWIN] = DARWIN_ON_ITS_UNIT;
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	CHECK(ufs_nw == 1 && !ufs_nwr_on, "dry-run active, real native writes OFF");
+	CHECK(windows_set_calls == 0 && !stub_writes_enabled, "dry-run never seals windows or enables native writes");
+	CHECK(ufs_plan != NULL && ufs_plan_n == 1 && ufs_plan[0].lun == 0 &&
+	    ufs_plan[0].first == DARWIN_ON_ITS_UNIT / 4096 + WRITE_FIRST &&
+	    ufs_plan[0].blocks == DARWIN_BLOCKS - WRITE_FIRST,
+	    "plan covers strictly [WRITE_FIRST, DARWIN_BLOCKS) on LUN 0 (RO system blocks excluded)");
+
+	memset(data, 0x42, sizeof(data));
+	CHECK(try_as_root("var_busy", 1) == 0 && fake_dev_open("rufs_darwin", FREAD | FWRITE) == 0, "claim & open");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST), &done) == 0 && done == sizeof(data),
+	    "write went through loader");
+	CHECK(ufs_nw_planned == 1 && ufs_nw_pieces == 1 && ufs_nw_refused == 0,
+	    "planned 1 piece, 0 refused: planned=%llu pieces=%llu refused=%llu",
+	    (unsigned long long)ufs_nw_planned, (unsigned long long)ufs_nw_pieces, (unsigned long long)ufs_nw_refused);
+	CHECK(native_writes == 0 && native_syncs == 0 && ufs_nw_native == 0,
+	    "0 native bytes written in dry-run: writes=%u syncs=%u", native_writes, native_syncs);
+	CHECK(fake_dev_close("rufs_darwin") == 0, "closed");
+}
+
+/* ufs_nwr=1 with ufs_ro=1 is unconditionally blocked */
+static void
+ufs_nwr_blocked_by_ufs_ro(void)
+{
+	static uint8_t data[4096];
+	size_t done = 9;
+
+	loader("ufs_write=1 ufs_nwr=1 ufs_ro=1");
+	hakios_ufs_init();
+	ufs_lun[DARWIN] = 0;
+	ufs_lun_offset[DARWIN] = DARWIN_ON_ITS_UNIT;
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	CHECK(ufs_ro_latched && stub_ro_latched, "RO latch active");
+	CHECK(!ufs_nwr_on && ufs_nwr == 0 && windows_set_calls == 0 && !stub_writes_enabled,
+	    "ufs_nwr=1 blocked by ufs_ro=1");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST), &done) == EPERM && done == 0,
+	    "write rejected with EPERM");
+	CHECK(native_writes == 0 && writes_asked == 0, "zero writes issued");
+}
+
+/* ufs_nwr=1 performs native write + sync + readback verify, and disables native writes on readback mismatch */
+static void
+ufs_nwr_native_write_and_readback_mismatch(void)
+{
+	static uint8_t data[4096];
+	size_t done = 0;
+
+	loader("ufs_write=1 ufs_nwr=1");
+	hakios_ufs_init();
+	ufs_lun[DARWIN] = 0;
+	ufs_lun_offset[DARWIN] = DARWIN_ON_ITS_UNIT;
+	ufs_native_on = true;
+	native_error = 0;
+	stub_native_write_ok = true;
+	ufs_nw_setup();
+
+	CHECK(ufs_nwr_on && windows_set_calls == 1 && stub_writes_enabled, "native writes sealed & enabled");
+	CHECK(try_as_root("var_busy", 1) == 0 && fake_dev_open("rufs_darwin", FREAD | FWRITE) == 0, "claim & open");
+
+	/* First write succeeds natively with sync + clean readback */
+	memset(data, 0x77, sizeof(data));
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST), &done) == 0 && done == sizeof(data),
+	    "native write succeeded");
+	CHECK(native_writes == 1 && native_syncs == 1 && ufs_nw_native == 1 && ufs_nw_bad == 0 && ufs_nwr_on,
+	    "native write + sync + readback ok: writes=%u syncs=%u nw=%llu bad=%llu",
+	    native_writes, native_syncs, (unsigned long long)ufs_nw_native, (unsigned long long)ufs_nw_bad);
+	CHECK(writes_asked == 0, "loader mailbox not used while native writes succeed");
+
+	/* Second write injects readback mismatch: must immediately disable native writes and call ufshc_writes_enable(false) */
+	stub_readback_corrupt = true;
+	memset(data, 0x88, sizeof(data));
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST + 1), &done) == 0 && done == sizeof(data),
+	    "fallback to loader completed after readback mismatch");
+	CHECK(!ufs_nwr_on && !stub_writes_enabled && ufs_nw_bad == 1,
+	    "readback mismatch disabled native writes immediately: nwr_on=%u enabled=%u bad=%llu",
+	    ufs_nwr_on, stub_writes_enabled, (unsigned long long)ufs_nw_bad);
+	CHECK(logged("read back natively DIFFERENT") && logged("native writes OFF for the run"), "logged mismatch: %s", log_text);
+	CHECK(writes_asked == 1, "fell back to loader for the mismatched write");
+	CHECK(fake_dev_close("rufs_darwin") == 0, "closed");
+}
+
+/* var_store_guard shutdown handshake: SIGKILL shield active ONLY for saver PID during VAR_SAVE_WANTED */
+static void *
+shutdown_saver(void *unused __unused)
+{
+	usleep(10000);
+	(void)try_as_root("var_save", VAR_SAVE_DONE);
+	return NULL;
+}
+
+static void
+var_saver_shielded_and_shutdown(void)
+{
+	pthread_t th;
+
+	loader("ufs_write=1");
+	hakios_ufs_init();
+	fake_pid = 4242;
+	CHECK(hakios_var_saver_shielded(4242) == 0, "not shielded before registering");
+	CHECK(try_as_root("var_save", VAR_SAVE_IDLE) == 0, "saver registers as PID 4242");
+	CHECK(hakios_var_saver_shielded(4242) == 0, "not shielded while IDLE");
+
+	/* var_store_guard transitions VAR_SAVE_IDLE -> VAR_SAVE_WANTED */
+	fake_pid = 5555;
+	CHECK(try_as_root("var_save", VAR_SAVE_WANTED) == 0, "var_store_guard triggers VAR_SAVE_WANTED");
+	CHECK(hakios_var_saver_shielded(4242) == 1, "saver PID 4242 shielded during VAR_SAVE_WANTED");
+	CHECK(hakios_var_saver_shielded(5555) == 0, "other PID 5555 NOT shielded");
+	CHECK(hakios_var_saver_shielded(0) == 0 && hakios_var_saver_shielded(-1) == 0, "invalid PIDs NOT shielded");
+
+	/* reboot(2) hook calls apfs_rw_sync_all() and waits until saver writes VAR_SAVE_DONE */
+	apfs_sync_calls = 0;
+	pthread_create(&th, NULL, shutdown_saver, NULL);
+	hakios_var_save_shutdown_wait();
+	pthread_join(th, NULL);
+	CHECK(apfs_sync_calls == 1, "apfs_rw_sync_all() called on shutdown wait");
+	CHECK(get("var_save") == VAR_SAVE_DONE, "saver finished");
+	CHECK(hakios_var_saver_shielded(4242) == 0, "shield released once VAR_SAVE_DONE");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1256,6 +1483,10 @@ main(int argc, char **argv)
 		{ "the_report", the_report, 1 }, { "the_report_read_only", the_report_read_only, 1 }, { "one_past_the_last", one_past_the_last, 1 },
 		{ "ufs_ro_blocks_writes", ufs_ro_blocks_writes, 1 }, { "ufs_ro_default_no_storage", ufs_ro_default_no_storage, 1 },
 		{ "ufs_native_primes_slot0", ufs_native_primes_slot0, 5 },
+		{ "ufs_nw_dry_run_writes_zero_native_bytes", ufs_nw_dry_run_writes_zero_native_bytes, 1 },
+		{ "ufs_nwr_blocked_by_ufs_ro", ufs_nwr_blocked_by_ufs_ro, 1 },
+		{ "ufs_nwr_native_write_and_readback_mismatch", ufs_nwr_native_write_and_readback_mismatch, 1 },
+		{ "var_saver_shielded_and_shutdown", var_saver_shielded_and_shutdown, 1 },
 	};
 
 	if (argc < 2) {

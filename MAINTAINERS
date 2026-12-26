@@ -391,6 +391,7 @@ D:	Documentation/writing-a-driver.md
 SECURITY AND CRYPTOGRAPHY
 F:	security/
 F:	crypto/
+F:	components/passcode/
 F:	components/sep/
 F:	drivers/iokit/MiniAppleKeyStore.cpp
 F:	drivers/iokit/MiniFairPlay.cpp
@@ -402,11 +403,12 @@ F:	drivers/board/ufshc.c
 F:	drivers/board/ufshc.h
 F:	drivers/board/virtio_blk.c
 F:	drivers/iokit/BoardMedia.cpp
+F:	components/storage/
 T:	workbench/ufs_driver_test.c
 T:	workbench/ufs_whitelist_test.c
 T:	workbench/ufs_native_read_test.c
 D:	Documentation/porting.md
-K:	ufs=, ufs_native=, ufs_write=, var_apfs=
+K:	ufs=, ufs_native=, ufs_write=, ufs_nw=, ufs_nwr=, var_apfs=
 
 THE DRIVERS' COMMON PARTS
 F:	drivers/board/kernel.h
@@ -483,6 +485,16 @@ T:	workbench/touch_fts_thread_test.c
 T:	workbench/touch_ft5x06_test.c
 T:	workbench/synaptics_report_test.c
 K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics; touchscreen=
+
+USB
+F:	drivers/board/hakios_usbmux.c
+F:	drivers/board/usbcdc/
+F:	drivers/iokit/RedwoodUSBMux.cpp
+F:	components/usb/
+T:	workbench/usb_lockdown_test.c
+T:	workbench/usb_qualify_test.c
+T:	workbench/usb_usbmux_gate_test.c
+K:	usb-sm8850; usb_apple=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c

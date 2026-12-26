@@ -158,7 +158,17 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	/* One-shot mode: run the kernel that came with the image, then reset. */
 	if (have_payload) {
+		int want_usb_apple = cmdline_has_flag(pi.cmdline, "usb_apple=1");
+
+		if (want_usb_apple) {
+			/* Ensure UEFI initialized USB clocks/PHY before handing DWC3 to XNU. */
+			if (USB == NULL && !usb_start()) {
+				print("usb_apple: UEFI USB start unavailable (proceeding)\n");
+			}
+			usb_xnu_owned = 1;
+		}
 		run_kernel(0, 0);
+		usb_xnu_owned = 0;
 	}
 	reboot();
 	return 0;

@@ -1,4 +1,7 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+/* Opt-in handoff flag: non-zero ONLY when usb_apple=1 was requested on the boot command line. */
+static int usb_xnu_owned;
+
 /* Check that a virtual/identity address is mapped readable in EL1 before touching MMIO. */
 static int
 addr_is_mapped_ro(uint64_t addr)
@@ -401,17 +404,33 @@ fb_command(char *cmd)
 				return;
 			}
 
+			struct payload_info pi;
+			int want_usb_apple = !selftest && parse_payload(&pi, 0) &&
+			    cmdline_has_flag(pi.cmdline, "usb_apple=1");
+
 			set_result("running", cp, 0);
 			download_to_ramdisk = 0;        /* (a download asked for and never sent is not for the next one) */
 			download_ramdisk_append = 0;
 			dsu_patch_data = NULL;
 			fb_reply("OKAY", "");
+			if (want_usb_apple) {
+				/* Let the USB IN status transaction complete before XNU takes over DWC3. */
+				BS->stall(50000);
+				usb_xnu_owned = 1;
+			}
 			log_len = 0;
 			kernel_part_len = 0;            /* the last run's kernel log is not this one's */
 			print("== XNULOADER run (usb) ==\n");
-			if (!run_kernel(have_cp, cp)) {
+			int started = run_kernel(have_cp, cp);
+			usb_xnu_owned = 0;
+			if (!started) {
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
+			} else if (want_usb_apple) {
+				/* XNU drove DWC3 directly; UEFI's UsbDeviceDxe state is stale, so cold-reset after log flush. */
+				print("usb_apple: cold-resetting after kernel return so UEFI DWC3 is not left wedged\n");
+				flush_log();
+				reboot();
 			}
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");
@@ -474,8 +493,8 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
+	if (USB == NULL || usb_xnu_owned) {
+		return;         /* this run was not started over USB, or XNU owns DWC3 (usb_apple=1) */
 	}
 	watch_stage(WATCH_USB_RX, 0);
 	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {

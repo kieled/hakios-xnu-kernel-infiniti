@@ -1481,6 +1481,23 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -199,6 +199,13 @@ reboot_kernel(int howto, char *message)
+ 		return EBUSY;
+ 	}
+ 
++	{
++		/* hakios: a last save of the data volume still being written (bsd/dev/board/ufs.c): waited for, bounded */
++		extern void hakios_var_save_shutdown_wait(void);
++
++		hakios_var_save_shutdown_wait();
++	}
++
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c
@@ -1499,7 +1516,7 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
  	struct uthread *uth;
  
  	target_act = (thread_t)port_name_to_thread(uap->thread_port,
-@@ -2064,6 +2072,18 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+@@ -2064,6 +2072,30 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
  	char                    *launchd_exit_reason_desc = NULL;
  	boolean_t               update_thread_policy = FALSE;
  
@@ -1514,11 +1531,23 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 +		    signal_reason ? signal_reason->osr_namespace : 0, signal_reason ? signal_reason->osr_code : 0ull);
 +		loader_log_line(line);
 +	}
++	/*
++	 * hakios: the data volume's saver making its last save at a shutdown (bsd/dev/board/ufs.c) is not killed: launchd
++	 * gives every process three seconds and a save takes longer; reboot(2) waits for it instead, bounded.
++	 */
++	if (signum == SIGKILL && p != PROC_NULL) {
++		extern int hakios_var_saver_shielded(int pid);
++
++		if (hakios_var_saver_shielded(proc_getpid(p))) {
++			os_reason_free(signal_reason);
++			return;
++		}
++	}
 +
  	if ((u_int)signum >= NSIG || signum == 0) {
  		panic("psignal: bad signal number %d", signum);
  	}
-@@ -3111,6 +3131,14 @@ postsig_locked(int signum)
+@@ -3111,6 +3143,14 @@ postsig_locked(int signum)
  			p->p_sigacts.ps_sig = signum;
  			proc_signalend(p, 1);
  			proc_unlock(p);

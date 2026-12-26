@@ -80,7 +80,16 @@ diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -136,8 +136,12 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+@@ -94,6 +94,8 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	VFSATTR_WANTED(vfap, f_files);
+ 	VFSATTR_WANTED(vfap, f_ffree);
+ 	VFSATTR_WANTED(vfap, f_capabilities);
++	VFSATTR_WANTED(vfap, f_create_time);    /* hakios: this mount's identity (bindfs_vfs_getattr) */
++	VFSATTR_WANTED(vfap, f_uuid);
+ 
+ 	return vfs_getattr(mp, vfap, ctx);
+ }
+@@ -136,8 +138,12 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
  		return ENOTSUP;
  	}
  
@@ -94,6 +103,169 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 +	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) && proc_getpid(current_proc()) != 1) {
  		return EPERM;
  	}
+ 
+@@ -407,12 +413,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+-			/* don't support vget */
+-			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
++			/* hakios: vget is supported (bindfs_vget), and with it the lower volume's object IDs and paths from them */
+ 
+ 			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+-			capabilities.valid[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
+ 
+ 			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+@@ -426,8 +430,37 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 		}
+ 	}
+ 
+-	if (VFSATTR_IS_ACTIVE(vfap, f_create_time)) {
+-		VFSATTR_RETURN(vfap, f_create_time, tzero);
++	/*
++	 * hakios: an identity that lasts from boot to boot, which a bookmark (alias) knows a volume by -- LaunchServices
++	 * keeps each volume it has applications on that way, and one it cannot find again at the next boot loses them.
++	 * Apple's bindfs gives none (no UUID, created at 0). The lower volume's creation date, and its UUID mixed with the
++	 * bound directory's path (FNV-1a): the same at every mount of that directory, another volume's than the lower one's.
++	 */
++	{
++		bool lower = bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0;
++
++		if (VFSATTR_IS_ACTIVE(vfap, f_create_time)) {
++			VFSATTR_RETURN(vfap, f_create_time, lower && VFSATTR_IS_SUPPORTED(&vfa, f_create_time) ? vfa.f_create_time : tzero);
++		}
++		if (VFSATTR_IS_ACTIVE(vfap, f_uuid) && lower && VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
++			char *path = zalloc(ZV_NAMEI);
++			int len = MAXPATHLEN;
++			uint64_t h = 0xcbf29ce484222325ULL;
++
++			if (vn_getpath(bind_mp->bindm_lowerrootvp, path, &len) == 0) {
++				for (int i = 0; path[i] != '\0'; i++) {
++					h = (h ^ (uint8_t)path[i]) * 0x100000001b3ULL;
++				}
++				memcpy(vfap->f_uuid, vfa.f_uuid, sizeof(vfap->f_uuid));
++				for (int i = 0; i < 8; i++) {
++					vfap->f_uuid[8 + i] ^= (uint8_t)(h >> (8 * i));
++				}
++				vfap->f_uuid[6] = (vfap->f_uuid[6] & 0x0f) | 0x40;      /* (an RFC 4122 random UUID's version and variant) */
++				vfap->f_uuid[8] = (vfap->f_uuid[8] & 0x3f) | 0x80;
++				VFSATTR_SET_SUPPORTED(vfap, f_uuid);
++			}
++			zfree(ZV_NAMEI, path);
++		}
+ 	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_modify_time)) {
+@@ -533,6 +566,78 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+ 	return 0;
+ }
+ 
++/*
++ * hakios: a file of this mount by its number -- the lower volume's own, which is what getattr gives (the root's
++ * BIND_ROOT_INO aside). fsgetpath(2) and /.vol come here, and LaunchServices keeps an application as its volume and
++ * file number and finds its path again from them at every start: an application in /private/var/jb/Applications
++ * seen through the union on /Applications was registered (a hakios-lsapps rebuild) and gone after the next boot, as
++ * the dada port found for its RAM file system. Apple's bindfs has no vget and so says no persistent object IDs.
++ *
++ * The lower volume's file by that number, if it lies under the bound directory (by its path), is looked up again by
++ * that path from this mount's root: a vnode of this mount, with the name and the parent build_path() needs. Nothing
++ * outside the bound directory is reachable this way.
++ */
++static int
++bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
++{
++	struct bind_mount * bm = MOUNTTOBINDMOUNT(mp);
++	vnode_t lroot = bm->bindm_lowerrootvp, lvp = NULLVP, root = NULLVP;
++	char * lpath = NULL, * rpath = NULL;
++	int llen = MAXPATHLEN, rlen = MAXPATHLEN, rel = 0, error;
++
++	if (ino == BIND_ROOT_INO) {
++		return bindfs_root(mp, vpp, ctx);
++	}
++	if (lroot == NULLVP || vnode_getwithvid(lroot, bm->bindm_lowerrootvid) != 0) {
++		return ENOENT;
++	}
++	error = VFS_VGET(vnode_mount(lroot), ino, &lvp, ctx);
++	if (error == 0 && lvp == lroot) {
++		vnode_put(lvp);
++		vnode_put(lroot);
++		return bindfs_root(mp, vpp, ctx);
++	}
++	if (error == 0) {
++		lpath = zalloc(ZV_NAMEI);
++		rpath = zalloc(ZV_NAMEI);
++		if (lpath == NULL || rpath == NULL) {
++			error = ENOMEM;
++		} else if (vn_getpath(lvp, lpath, &llen) != 0 || vn_getpath(lroot, rpath, &rlen) != 0 ||
++		    rlen < 2 || rlen >= MAXPATHLEN || llen <= rlen) {
++			error = ENOENT;         /* (not under the bound directory; vn_getpath len includes NUL) */
++		} else if (rlen == 2 && rpath[0] == '/') {
++			if (lpath[0] != '/' || lpath[1] == '\0') {
++				error = ENOENT;
++			} else {
++				rel = 1;
++			}
++		} else if (strncmp(lpath, rpath, (size_t)rlen - 1) != 0 || lpath[rlen - 1] != '/' || lpath[rlen] == '\0') {
++			error = ENOENT;         /* (not under the bound directory) */
++		} else {
++			rel = rlen;
++		}
++		vnode_put(lvp);
++	}
++	vnode_put(lroot);
++	if (error == 0 && (error = bindfs_root(mp, &root, ctx)) == 0) {
++		error = vnode_lookupat(lpath + rel, VNODE_LOOKUP_NOFOLLOW, vpp, ctx, root);
++		vnode_put(root);
++		if (error == 0 && vnode_mount(*vpp) != mp) {
++			/* (a name the union found below this mount: not this file) */
++			vnode_put(*vpp);
++			*vpp = NULLVP;
++			error = ENOENT;
++		}
++	}
++	if (lpath != NULL) {
++		zfree(ZV_NAMEI, lpath);
++	}
++	if (rpath != NULL) {
++		zfree(ZV_NAMEI, rpath);
++	}
++	return error;
++}
++
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+ 
+ const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
+@@ -544,6 +649,7 @@ struct vfsops bindfs_vfsops = {
+ 	.vfs_unmount            = bindfs_unmount,
+ 	.vfs_start              = bindfs_vfs_start,
+ 	.vfs_root               = bindfs_root,
++	.vfs_vget               = bindfs_vget,
+ 	.vfs_getattr            = bindfs_vfs_getattr,
+ 	.vfs_sync               = bindfs_sync,
+ 	.vfs_init               = bindfs_init,
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -81,7 +81,6 @@
+ 
+ #include "bindfs.h"
+ 
+-#define BIND_ROOT_INO 2
+ 
+ vop_t * bindfs_vnodeop_p = NULL;
+ 
+diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -121,6 +121,7 @@ struct vnodeop_desc_fake {
+ #define BINDV_DROP 0x0002
+ 
+ #define MOUNTTOBINDMOUNT(mp) ((struct bind_mount *)(vfs_fsprivate(mp)))
++#define BIND_ROOT_INO 2       /* the root's number, as getattr and readdir give it (bind_vnops.c) */
+ #define VTOBIND(vp) ((struct bind_node *)vnode_fsnode(vp))
+ #define BINDTOV(xp) ((xp)->bind_vnode)
  
 diff --git a/bsd/miscfs/devfs/devfs_vfsops.c b/bsd/miscfs/devfs/devfs_vfsops.c
 --- a/bsd/miscfs/devfs/devfs_vfsops.c

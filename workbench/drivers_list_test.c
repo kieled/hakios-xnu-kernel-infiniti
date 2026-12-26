@@ -15,7 +15,7 @@ extern char log_text[];
 static char started[1024];
 #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
 STARTS(hakios_bt_uart_init)
-STARTS(hakios_bt_wcn6750_init) STARTS(hakios_pcie_init) STARTS(hakios_hid_init)
+STARTS(hakios_bt_wcn6750_init) STARTS(hakios_pcie_init) STARTS(hakios_usbmux_init) STARTS(hakios_hid_init)
 STARTS(hakios_scmi_perf_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
 STARTS(hakios_ft5x06_init) STARTS(hakios_synaptics_init)
@@ -73,7 +73,7 @@ times(const char *name)
 }
 
 static void
-all_once_with_drivers(const char *touch, const char *haptic, const char *speaker, bool expect_bt_wcn6750, bool expect_mic_wcd9395, bool expect_pcie_wcn7861)
+all_once_with_drivers(const char *touch, const char *haptic, const char *speaker, bool expect_bt_wcn6750, bool expect_mic_wcd9395, bool expect_pcie_wcn7861, bool expect_usb_sm8850)
 {
 	static const char *const every[] = {
 		"hakios_bt_uart_init ", "hakios_input_init ", "hakios_board_init ", "hakios_scmi_perf_init ", "hakios_cpufreq_init ", "hakios_virtio_input_init ", "hakios_prof_start ",
@@ -96,6 +96,10 @@ all_once_with_drivers(const char *touch, const char *haptic, const char *speaker
 	if (expect_pcie_wcn7861) {
 		before("hakios_board_init ", "hakios_pcie_init ");
 		before("hakios_bt_uart_init ", "hakios_pcie_init ");
+	}
+	CHECK(times("hakios_usbmux_init ") == (expect_usb_sm8850 ? 1u : 0u), "the SM8850 USB driver: %s", started);
+	if (expect_usb_sm8850) {
+		before("hakios_board_init ", "hakios_usbmux_init ");
 	}
 	CHECK(times("hakios_fts_init ") == (strcmp(touch, "hakios_fts_init ") == 0), "the FT3658U's driver: %s", started);
 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
@@ -135,7 +139,7 @@ all_once_with_drivers(const char *touch, const char *haptic, const char *speaker
 static void
 all_once(const char *touch)
 {
-	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ", true, false, false);
+	all_once_with_drivers(touch, "hakios_haptic_init ", "hakios_speaker_init ", true, false, false, false);
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */
@@ -165,7 +169,7 @@ board_with_goodix(void)
 	board = "phone-video";
 	boot_args = "";
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_goodix_init ", "hakios_haptic_init ", "hakios_speaker_init ", false, false, false);
+	all_once_with_drivers("hakios_goodix_init ", "hakios_haptic_init ", "hakios_speaker_init ", false, false, false, false);
 }
 
 /* a board without a touch controller: no touch driver, and that is said when one was asked for */
@@ -228,7 +232,7 @@ board_with_synaptics_and_hv_haptic(void)
 	use_override_features = true;
 	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV | HAKIOS_HAS_SPEAKER_TFA9865;
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", true, false, false);
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", true, false, false, false);
 	CHECK(!logged("touch:"), "nothing is said of a board with Synaptics: %s", log_text);
 }
 
@@ -240,9 +244,9 @@ board_infiniti(void)
 	use_override_features = true;
 	override_features = HAKIOS_HAS_TOUCH_SYNAPTICS | HAKIOS_HAS_HAPTIC_QCOM_HV |
 	    HAKIOS_HAS_SPEAKER_TFA9865 | HAKIOS_HAS_BLUETOOTH_WCN_UART |
-	    HAKIOS_HAS_MIC_WCD9395 | HAKIOS_HAS_PCIE_WCN7861;
+	    HAKIOS_HAS_MIC_WCD9395 | HAKIOS_HAS_PCIE_WCN7861 | HAKIOS_HAS_USB_SM8850;
 	hakios_drivers_init();
-	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", false, true, true);
+	all_once_with_drivers("hakios_synaptics_init ", "hakios_haptic_qcom_hv_init ", "hakios_speaker_tfa9865_init ", false, true, true, true);
 	CHECK(!logged("touch:"), "nothing is said of infiniti touch: %s", log_text);
 }
 

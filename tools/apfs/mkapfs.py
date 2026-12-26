@@ -288,9 +288,10 @@ def xfields(fields):
 
 
 class Volume:
-    def __init__(self, index, name, root, compress, when, spool=None, plain=()):
+    def __init__(self, index, name, root, compress, when, spool=None, plain=(), plain_exclude=()):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
         self.plain = tuple(d.strip('/') + '/' for d in plain)   # never compressed below these
+        self.plain_exclude = tuple(p.strip('/') for p in plain_exclude if p.strip('/'))
         self.index = index
         self.name = name
         self.root = root
@@ -353,7 +354,9 @@ class Volume:
             pool.shutdown()
 
     def is_plain(self, node):
-        return any(node.path.startswith(p) for p in self.plain)
+        if not any(node.path.startswith(p) for p in self.plain):
+            return False
+        return not any(node.path == ex or node.path.startswith(ex + '/') for ex in self.plain_exclude)
 
     def place(self, first_block):
         """Data in order of private id, each stream in one extent.  Returns the next free block."""
@@ -905,6 +908,8 @@ def main():
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('-z', '--compress', action='store_true', help='zlib in the resource fork where it saves space')
     ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
+    ap.add_argument('--plain-exclude', action='append', default=[],
+                    help='with -z --plain: still compress this path (file or directory) under a --plain directory')
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
@@ -919,7 +924,7 @@ def main():
             k, _, val = opt.partition('=')
             if k == 'manifest':
                 apply_manifest(root, val)
-        vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
+        vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain, args.plain_exclude))
     c = Container(vols, args.slack, os.path.basename(args.output))
     c.layout()
     # written beside it and put in its place when whole: a run that stops half way leaves the image of the

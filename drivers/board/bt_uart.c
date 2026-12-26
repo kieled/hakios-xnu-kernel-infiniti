@@ -881,6 +881,14 @@ uart_loopback(void)
 		uart_stop_rx();
 		wr(SE(0x630), START);
 	}
+	/* At high baud (e.g. 8 Mbps), enabling loopback while RX was low can clock in a break byte;
+	 * drain any stale RX FIFO words and clear sticky S_IRQ before probing. */
+	for (unsigned i = 0; i < 64 && (rd(SE(0x804)) & 0x1ffffffu); i++) {
+		(void)rd(SE(0x780));
+	}
+	wr(SE(0x648), 0xffffffffu);
+	rx_word = 0;
+	rx_left = 0;
 	if (transmit(probe, sizeof(probe))) {
 		deadline = now_us() + 100000;
 		while (got < sizeof(probe) && receive_byte(&back[got], deadline)) {

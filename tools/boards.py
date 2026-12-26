@@ -224,6 +224,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'mic-wcd9395': ('pins', 'lpass'),
                  'pcie-wcn7861': ('pins', 'clocks', 'rpmh', 'smmu', 'pcie'),
+                 'usb-sm8850': ('clocks', 'smmu'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9865': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
@@ -258,11 +259,12 @@ FEATURE_BOOTARGS = {
     'mic-wcd938x': 'mic=N with adsp=1',
     'mic-wcd9395': 'mic=N with adsp=1',
     'pcie-wcn7861': 'pcie=1 looks; pcie=2 brings up link and identifies WCN7861',
+    'usb-sm8850': 'usb_apple=1 (opt-in; default off keeps fastboot on USB)',
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
-PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'pcie')
+PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'pcie', 'usb')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'gpu-gen8': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'speaker-tfa9865': 'speaker', 'mic-wcd938x': 'mic', 'mic-wcd9395': 'mic', 'pcie-wcn7861': 'pcie', 'touch-goodix': 'touch',

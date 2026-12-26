@@ -1990,6 +1990,19 @@ watch(int seconds)
 	}
 	close(fd);
 	fd = -1;
+	/*
+	 * SIGTERM ignored: at a shutdown launchd sends it to every process, and this one has a last save to make when it is
+	 * asked (var_store_guard asks, through kern.hakios.var_save, on its own SIGTERM). SIG_IGN needs no trampoline.
+	 */
+	{
+		struct {
+			long handler, tramp;
+			uint32_t mask;
+			int flags;
+		} ignore = { 1 /* SIG_IGN */, 0, 0, 0 };
+
+		(void)mini_syscall(46 /* sigaction */, 15 /* SIGTERM */, (long)&ignore, 0, 0, 0, 0);
+	}
 	if (sysctl_set_int("kern.hakios.var_save", VAR_SAVE_IDLE) != 0) {
 		printf("var_store: this kernel does not keep the data volume (%s)\n", strerror(errno));
 		return 0;

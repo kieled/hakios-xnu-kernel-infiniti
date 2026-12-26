@@ -74,6 +74,7 @@ enum {
 	HAKIOS_HAS_GPU_GEN8        = 1u << 26,  /* an Adreno of the Gen8 family (e.g. Adreno 840v2) behind a GMU (board/adreno.c, gpu=1) */
 	HAKIOS_HAS_MIC_WCD9395     = 1u << 27,  /* WCD9395 codec over SoundWire v2.0.2 on SM8850 LPASS (board/mic_wcd9395.c) */
 	HAKIOS_HAS_PCIE_WCN7861    = 1u << 28,  /* SM8850 PCIe RC0 + WCN7861 17cb:110e (board/pcie.c) */
+	HAKIOS_HAS_USB_SM8850      = 1u << 29,  /* SM8850 DWC3 Apple USB Mode 1 (0x05AC:0x12A8, opt-in usb_apple=1; board/hakios_usbmux.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

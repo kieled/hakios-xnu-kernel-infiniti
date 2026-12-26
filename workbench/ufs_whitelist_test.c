@@ -299,32 +299,37 @@ answers(void)
 	CHECK(hc_complete(&s, "a test", true) == 0, "to TEST UNIT READY: taken");
 }
 
-/* irreversible RO latch blocks write windows, ufshc_write/ufshc_flush (EPERM), and short-circuits ufshc_permitted() */
+/* irreversible RO latch blocks write windows, ufshc_write/ufshc_sync/ufshc_flush (EPERM), and short-circuits ufshc_permitted() */
 static void
 ro_latch_blocks_write_window(void)
 {
 	struct hc_slot s = a_slot();
 	struct hc_cmd c;
+	struct ufshc_window fake_win = { 0, 1000, 1000 };
 	uint8_t buf[BLOCK] = { 0 };
 	uint8_t upiu[32];
 
-	/* Even if a write window existed before latching, ufshc_latch_ro() zeroes it irreversibly */
+	/* Even if a write window existed before latching, ufshc_latch_ro() detaches and frees it irreversibly */
 	CHECK(ufshc_set_write_window(0, 1000, 2000), "window allowed before RO latch");
-	CHECK(hc_write_first == 1000 && hc_write_end == 2000, "window bounds set before latch");
+	CHECK(hc_win != NULL && hc_win_n == 1 && hc_writes_on, "window active before latch");
 
 	ufshc_latch_ro();
 	CHECK(ufshc_ro_latched(), "RO latch is active");
-	CHECK(hc_write_lun == 0xff && hc_write_first == 0 && hc_write_end == 0, "RO latch zeroed existing write window");
+	CHECK(hc_win == NULL && hc_win_n == 0 && !hc_writes_on, "RO latch detached existing write window");
+	CHECK(ufshc_windows_set(&fake_win, 1) == EPERM, "ufshc_windows_set() returns EPERM when latched");
 	CHECK(!ufshc_set_write_window(0, 1000, 2000), "ufshc_set_write_window() returns false when latched");
-	CHECK(hc_write_lun == 0xff && hc_write_first == 0 && hc_write_end == 0, "window bounds remain zeroed");
+	ufshc_writes_enable(true);
+	CHECK(!hc_writes_on, "ufshc_writes_enable(true) is blocked when latched");
 	CHECK(!ufshc_can_write(), "ufshc_can_write() is false");
-	CHECK(ufshc_write(0, 1000ull * BLOCK, buf, BLOCK) == EPERM, "ufshc_write() returns EPERM immediately");
-	CHECK(ufshc_flush(0) == EPERM, "ufshc_flush() returns EPERM immediately");
+	CHECK(ufshc_write(0, 1000, buf, 1) == EPERM, "ufshc_write() returns EPERM immediately");
+	CHECK(ufshc_sync(0) == EPERM && ufshc_flush(0) == EPERM, "ufshc_sync/flush() return EPERM immediately");
+	CHECK(ufshc_write_check(&fake_win, 1, 0, 1000, 1) == EPERM, "ufshc_write_check() returns EPERM when latched");
 
 	/* Even if someone forcefully populated write-window globals, ufshc_permitted() short-circuits straight to hc_refusal() */
-	hc_write_lun = 0;
-	hc_write_first = 1000;
-	hc_write_end = 2000;
+	hc_win = &fake_win;
+	hc_win_n = 1;
+	hc_win_sealed = true;
+	hc_writes_on = true;
 	hc_make_write(&c, 0, 1, 1000, 1);
 	CHECK(!ufshc_permitted(c.upiu, c.dw0), "WRITE(10) refused despite populated window globals");
 	CHECK(hc_place(&s, &c, BLOCK) == EPERM && slot_ucd[0] == 0xeeeeeeeeu && slot_utrd[0] == 0xeeeeeeeeu,
@@ -337,15 +342,246 @@ ro_latch_blocks_write_window(void)
 	CHECK(!ufshc_permitted(c.upiu, c.dw0), "SYNCHRONIZE CACHE(10) refused despite populated window globals");
 	CHECK(hc_place(&s, &c, 0) == EPERM, "SYNCHRONIZE CACHE(10) not placed into slot");
 
-	/* Calling ufshc_set_write_window() again re-zeroes bounds and still returns false */
-	CHECK(!ufshc_set_write_window(0, 1000, 2000), "ufshc_set_write_window() still returns false");
-	CHECK(hc_write_lun == 0xff && hc_write_first == 0 && hc_write_end == 0, "ufshc_set_write_window() zeroes window bounds");
+	/* Clean up stack pointer before process exit */
+	hc_win = NULL;
+	hc_win_n = 0;
+	hc_writes_on = false;
 
 	/* Read commands and TEST UNIT READY continue to pass */
 	hc_make_read(&c, 0, 1, 1000, 1);
 	CHECK(ufshc_permitted(c.upiu, c.dw0), "READ(10) still permitted when RO latched");
 	hc_make_tur(&c, 0, 0);
 	CHECK(ufshc_permitted(c.upiu, c.dw0), "TEST UNIT READY still permitted when RO latched");
+}
+
+/* multi-extent valid writes: sealed sorted table on LUN 0 and LUN 4, WRITE(10)+FUA and SYNCHRONIZE CACHE(10) */
+static void
+multi_extent_valid_writes(void)
+{
+	static const struct ufshc_window wins[] = {
+		{ 0, 1000, 100 },       /* [1000, 1100) */
+		{ 0, 2000, 50 },        /* [2000, 2050) */
+		{ 0, 2050, 50 },        /* [2050, 2100) touching previous extent */
+		{ 4, 500, 16 },         /* [500, 516) on LUN 4 */
+	};
+	struct hc_slot s = a_slot();
+	struct hc_cmd c;
+
+	ufshc_set_luns((1u << 0) | (1u << 4));
+	CHECK(ufshc_windows_set(wins, 4) == 0, "multi-extent window table sealed");
+	/* Sealed alone does not turn writes on until ufshc_writes_enable(true) */
+	hc_make_write(&c, 0, 1, 1000, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "WRITE(10) refused while writes_on is false");
+	ufshc_writes_enable(true);
+
+	/* First, middle, and last blocks of each extent, plus full extent */
+	hc_make_write(&c, 0, 3, 1000, 1);
+	CHECK(c.upiu[17] == CDB_FUA, "hc_make_write sets CDB_FUA");
+	CHECK(ufshc_permitted(c.upiu, c.dw0) && hc_place(&s, &c, BLOCK) == 0, "first block of extent 0 placed");
+	hc_make_write(&c, 0, 3, 1099, 1);
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "last block of extent 0 permitted");
+	hc_make_write(&c, 0, 3, 2000, 50);
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "whole extent 1 permitted");
+	hc_make_write(&c, 0, 3, 2050, 50);
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "whole extent 2 permitted");
+	hc_make_write(&c, 4, 3, 500, 16);
+	CHECK(ufshc_permitted(c.upiu, c.dw0) && hc_place(&s, &c, 16 * BLOCK) == 0, "whole LUN 4 extent placed");
+
+	/* SYNCHRONIZE CACHE(10) permitted on both LUNs with windows */
+	hc_make_sync(&c, 0, 3);
+	CHECK(ufshc_permitted(c.upiu, c.dw0) && hc_place(&s, &c, 0) == 0, "SYNC LUN 0 placed");
+	hc_make_sync(&c, 4, 3);
+	CHECK(ufshc_permitted(c.upiu, c.dw0) && hc_place(&s, &c, 0) == 0, "SYNC LUN 4 placed");
+
+	/* Dry-run check agrees */
+	CHECK(ufshc_write_check(wins, 4, 0, 1000, 100) == 0, "write_check extent 0 ok");
+	CHECK(ufshc_write_check(wins, 4, 4, 500, 16) == 0, "write_check LUN 4 ok");
+
+	/* Free sealed table cleanly for ASan */
+	ufshc_latch_ro();
+}
+
+/* gap between extents, off-by-one boundaries, and cross-extent spans (both gapped and touching) all rejected */
+static void
+multi_extent_gaps_and_boundaries(void)
+{
+	static const struct ufshc_window wins[] = {
+		{ 0, 1000, 100 },       /* [1000, 1100) */
+		{ 0, 2000, 50 },        /* [2000, 2050) */
+		{ 0, 2050, 50 },        /* [2050, 2100) touching [2000, 2050) */
+		{ 4, 500, 16 },         /* [500, 516) */
+	};
+	struct hc_slot s = a_slot();
+	struct hc_cmd c;
+	uint8_t buf[BLOCK] = { 0 };
+
+	ufshc_set_luns((1u << 0) | (1u << 4));
+	CHECK(ufshc_windows_set(wins, 4) == 0, "table sealed");
+	ufshc_writes_enable(true);
+	hc_usable = hc_in = hc_proven = true;
+
+	/* Off-by-one before first extent */
+	hc_make_write(&c, 0, 3, 999, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && hc_place(&s, &c, BLOCK) == EPERM, "block 999 rejected");
+	CHECK(ufshc_write(0, 999, buf, 1) == EPERM && ufshc_write_check(wins, 4, 0, 999, 1) == EPERM, "off-by-one before rejected");
+	hc_make_write(&c, 0, 3, 999, 2);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "999..1000 crossing start rejected");
+
+	/* Gap between extents [1100, 2000) */
+	hc_make_write(&c, 0, 3, 1100, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && ufshc_write(0, 1100, buf, 1) == EPERM, "first block of gap rejected");
+	hc_make_write(&c, 0, 3, 1500, 10);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && ufshc_write_check(wins, 4, 0, 1500, 10) == EPERM, "middle of gap rejected");
+	hc_make_write(&c, 0, 3, 1999, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "last block of gap rejected");
+
+	/* Off-by-one past end of extent 0 and extent 2 and LUN 4 extent */
+	hc_make_write(&c, 0, 3, 1099, 2);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && ufshc_write(0, 1099, buf, 2) == EPERM, "1 past end of extent 0 rejected");
+	hc_make_write(&c, 0, 3, 2100, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "1 past end of extent 2 rejected");
+	hc_make_write(&c, 4, 3, 515, 2);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && ufshc_write_check(wins, 4, 4, 515, 2) == EPERM, "1 past end of LUN 4 rejected");
+
+	/* Cross-extent spans: across gap [1099, 2001) AND across touching extents [2049, 2051) */
+	hc_make_write(&c, 0, 3, 1099, 902);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && ufshc_write_check(wins, 4, 0, 1099, 902) == EPERM, "cross-extent across gap rejected");
+	hc_make_write(&c, 0, 3, 2049, 2);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0) && ufshc_write(0, 2049, buf, 2) == EPERM &&
+	    ufshc_write_check(wins, 4, 0, 2049, 2) == EPERM, "cross-extent across touching extents rejected");
+
+	/* Slot remained untouched by all refused hc_place calls */
+	CHECK(slot_ucd[0] == 0xeeeeeeeeu && slot_utrd[0] == 0xeeeeeeeeu, "slot untouched");
+
+	ufshc_latch_ro();
+}
+
+/* wrong LUNs (including well-known & unmapped), and forbidden SCSI opcodes/UPIU types all unconditionally rejected */
+static void
+multi_extent_wrong_lun_and_opcodes(void)
+{
+	static const struct ufshc_window wins[] = {
+		{ 0, 1000, 100 },
+		{ 4, 500, 16 },
+	};
+	struct hc_cmd c;
+	uint8_t upiu[32];
+
+	ufshc_set_luns(1u << 0);        /* only LUN 0 in hc_lun_mask */
+	CHECK(ufshc_windows_set(wins, 2) == 0, "table sealed");
+	ufshc_writes_enable(true);
+
+	/* Wrong LUNs */
+	hc_make_write(&c, 1, 1, 1000, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "LUN 1 rejected");
+	hc_make_write(&c, 4, 1, 500, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "LUN 4 rejected when not in hc_lun_mask");
+	ufshc_set_luns((1u << 0) | (1u << 4));
+	hc_make_write(&c, 4, 1, 1000, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "LUN 0's LBA on LUN 4 rejected");
+	hc_make_write(&c, 0, 1, 500, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "LUN 4's LBA on LUN 0 rejected");
+	hc_make_sync(&c, 1, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "SYNC on LUN 1 (no window) rejected");
+
+	/* Well-known LUNs and LUN >= 8 */
+	{
+		static const uint8_t bad_luns[] = { 8, 9, 0x7f, 0x80, 0x81, 0xb0, 0xc4, 0xd0, 0xff };
+
+		for (unsigned i = 0; i < sizeof(bad_luns); i++) {
+			hc_make_write(&c, bad_luns[i], 1, 1000, 1);
+			CHECK(!ufshc_permitted(c.upiu, c.dw0), "WRITE on bad LUN 0x%02x rejected", bad_luns[i]);
+			hc_make_sync(&c, bad_luns[i], 1);
+			CHECK(!ufshc_permitted(c.upiu, c.dw0), "SYNC on bad LUN 0x%02x rejected", bad_luns[i]);
+		}
+	}
+
+	/* Forbidden SCSI opcodes inside valid window LBA 1000 on LUN 0 */
+	{
+		static const struct { uint8_t op; uint32_t expected; uint32_t dd; uint8_t flags; const char *name; } bad_ops[] = {
+			{ 0x8a, 4096, UTRD_DD_OUT, UPIU_FLAG_WRITE, "WRITE(16)" },
+			{ 0x42, 24, UTRD_DD_OUT, UPIU_FLAG_WRITE, "UNMAP" },
+			{ 0x41, 4096, UTRD_DD_OUT, UPIU_FLAG_WRITE, "WRITE SAME(10)" },
+			{ 0x93, 4096, UTRD_DD_OUT, UPIU_FLAG_WRITE, "WRITE SAME(16)" },
+			{ 0x04, 0, UTRD_DD_NONE, 0, "FORMAT UNIT" },
+			{ 0x3b, 4096, UTRD_DD_OUT, UPIU_FLAG_WRITE, "WRITE BUFFER" },
+			{ 0x2e, 4096, UTRD_DD_OUT, UPIU_FLAG_WRITE, "WRITE AND VERIFY(10)" },
+			{ 0xb5, 512, UTRD_DD_OUT, UPIU_FLAG_WRITE, "SECURITY PROTOCOL OUT" },
+		};
+
+		for (unsigned i = 0; i < sizeof(bad_ops) / sizeof(bad_ops[0]); i++) {
+			command(upiu, UPIU_COMMAND, bad_ops[i].flags, 0, bad_ops[i].expected, bad_ops[i].op, 0, 1);
+			upiu[18] = (uint8_t)(1000 >> 24);
+			upiu[19] = (uint8_t)(1000 >> 16);
+			upiu[20] = (uint8_t)(1000 >> 8);
+			upiu[21] = (uint8_t)1000;
+			CHECK(!ufshc_permitted(upiu, UTRD_CT_UFS | bad_ops[i].dd), "%s unconditionally rejected", bad_ops[i].name);
+		}
+	}
+
+	/* Task Management (0x04), Query (0x16), NOP OUT (0x00) unconditionally rejected */
+	command(upiu, 0x04, 0, 0, 0, 0, 0, 0);
+	CHECK(!ufshc_permitted(upiu, UTRD_CT_UFS | UTRD_DD_NONE), "Task Management rejected");
+	command(upiu, 0x16, 0, 0, 0, 0, 0, 0);
+	CHECK(!ufshc_permitted(upiu, UTRD_CT_UFS | UTRD_DD_NONE), "Query Request rejected");
+	command(upiu, 0x00, 0, 0, 0, 0, 0, 0);
+	CHECK(!ufshc_permitted(upiu, UTRD_CT_UFS | UTRD_DD_NONE), "NOP OUT rejected");
+
+	/* WRITE(10) without FUA, with DPO bit (0x10), or SYNCHRONIZE CACHE with IMMED/range rejected */
+	hc_make_write(&c, 0, 1, 1000, 1);
+	c.upiu[17] = 0;
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "WRITE(10) without FUA rejected");
+	hc_make_write(&c, 0, 1, 1000, 1);
+	c.upiu[17] = CDB_FUA | 0x10;
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "WRITE(10) with DPO rejected");
+	hc_make_sync(&c, 0, 1);
+	c.upiu[17] = 0x02;
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "SYNCHRONIZE CACHE with IMMED rejected");
+	hc_make_sync(&c, 0, 1);
+	c.upiu[24] = 1;
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "SYNCHRONIZE CACHE with block range rejected");
+
+	ufshc_latch_ro();
+}
+
+/* unsorted/overlapping/bad window tables rejected (EINVAL), double-seal rejected (EBUSY), ufshc_windows_check sorts valid tables */
+static void
+multi_extent_table_validation(void)
+{
+	struct ufshc_window unsorted_lba[] = { { 0, 2000, 10 }, { 0, 1000, 10 } };
+	struct ufshc_window unsorted_lun[] = { { 4, 10, 10 }, { 0, 1000, 10 } };
+	struct ufshc_window overlapping[] = { { 0, 1000, 20 }, { 0, 1019, 10 } };
+	struct ufshc_window duplicate[] = { { 0, 1000, 10 }, { 0, 1000, 10 } };
+	struct ufshc_window bad_lun[] = { { 8, 1000, 10 } };
+	struct ufshc_window wk_lun[] = { { 0xc4, 1000, 10 } };
+	struct ufshc_window zero_blocks[] = { { 0, 1000, 0 } };
+	struct ufshc_window overflow_lba[] = { { 0, 0xffffffffULL, 2 } };
+	struct ufshc_window valid[] = { { 0, 1000, 10 }, { 0, 2000, 10 } };
+
+	CHECK(ufshc_windows_set(NULL, 1) == EINVAL, "NULL rejected");
+	CHECK(ufshc_windows_set(valid, 0) == EINVAL, "n==0 rejected");
+	CHECK(ufshc_windows_set(valid, HC_WINDOWS_MAX + 1) == EINVAL, "n > HC_WINDOWS_MAX rejected");
+	CHECK(ufshc_windows_set(unsorted_lba, 2) == EINVAL, "unsorted LBA table rejected");
+	CHECK(ufshc_windows_set(unsorted_lun, 2) == EINVAL, "unsorted LUN table rejected");
+	CHECK(ufshc_windows_set(overlapping, 2) == EINVAL, "overlapping table rejected");
+	CHECK(ufshc_windows_set(duplicate, 2) == EINVAL, "duplicate window table rejected");
+	CHECK(ufshc_windows_set(bad_lun, 1) == EINVAL, "LUN 8 rejected");
+	CHECK(ufshc_windows_set(wk_lun, 1) == EINVAL, "well-known RPMB LUN rejected");
+	CHECK(ufshc_windows_set(zero_blocks, 1) == EINVAL, "zero-block window rejected");
+	CHECK(ufshc_windows_set(overflow_lba, 1) == EINVAL, "LBA overflow past 2^32 rejected");
+	CHECK(!hc_win_sealed, "failed calls did not seal");
+
+	/* ufshc_windows_check sorts unsorted valid tables and rejects overlaps */
+	CHECK(ufshc_windows_check(unsorted_lba, 2) == NULL && unsorted_lba[0].first == 1000 && unsorted_lba[1].first == 2000,
+	    "ufshc_windows_check sorted valid table");
+	CHECK(ufshc_windows_check(overlapping, 2) != NULL, "ufshc_windows_check rejects overlap");
+
+	/* Seal once succeeds; any second call is rejected with EBUSY */
+	CHECK(ufshc_windows_set(valid, 2) == 0 && hc_win_sealed, "first seal succeeds");
+	CHECK(ufshc_windows_set(valid, 2) == EBUSY, "second seal with same table rejected with EBUSY");
+	CHECK(ufshc_windows_set(unsorted_lba, 2) == EBUSY, "second seal with different table rejected with EBUSY");
+
+	ufshc_latch_ro();
 }
 
 int
@@ -356,6 +592,10 @@ main(int argc, char **argv)
 		{ "read_lengths", read_lengths }, { "units_past_the_eighth", units_past_the_eighth }, { "permitted_or_said", permitted_or_said },
 		{ "a_read_placed", a_read_placed }, { "entries_exactly", entries_exactly }, { "a_write_not_placed", a_write_not_placed },
 		{ "answers", answers }, { "ro_latch_blocks_write_window", ro_latch_blocks_write_window },
+		{ "multi_extent_valid_writes", multi_extent_valid_writes },
+		{ "multi_extent_gaps_and_boundaries", multi_extent_gaps_and_boundaries },
+		{ "multi_extent_wrong_lun_and_opcodes", multi_extent_wrong_lun_and_opcodes },
+		{ "multi_extent_table_validation", multi_extent_table_validation },
 	};
 
 	if (argc < 2) {

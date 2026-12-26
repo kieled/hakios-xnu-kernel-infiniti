@@ -154,6 +154,11 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #define TIMEOUT_MS          10000
 
+/* the operations writes may use, inside sealed windows only */
+#define OP_WRITE_10         0x2a
+#define OP_SYNC_CACHE_10    0x35
+#define CDB_FUA             0x08                /* WRITE(10) byte 1: force unit access */
+
 struct hc_cmd {
 	uint8_t upiu[32];
 	uint32_t dw0;
@@ -344,22 +349,125 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 }
 
 /*
- * Writes: one window of one logical unit, and nothing else. With ufs_write=1 the window is the data volume's stretch
- * of darwin (board/ufs.c, ufshc_set_write_window), set once for the run and never moved; before it is set, and
- * outside it, every write is refused as it always was. Two commands only: WRITE(10) of whole blocks, all of them
- * inside the window, with no protection field, group or control bits (DPO and FUA may be set), its data direction
- * host to device and its UPIU's flags W alone; and SYNCHRONIZE CACHE(10) of that unit, no data, of the whole unit
- * (0, 0) or of blocks inside the window -- a flush, which changes nothing that is stored. WRITE(16), UNMAP, WRITE
- * SAME, FORMAT, WRITE BUFFER and the rest stay off the list, and so does every other unit, the well-known ones
- * above all. This is a second list, not a change of the first: hc_refusal is the read list as it was, and what
- * UEFI's slot 0 must hold is still judged by it alone.
+ * Writes: a sorted, non-overlapping table of multi-extent windows (up to HC_WINDOWS_MAX), sealed once per boot
+ * (ufshc_windows_set), and writes explicitly enabled (ufshc_writes_enable). Before windows are sealed and enabled,
+ * whenever ufs_ro=1 is latched, or outside every window, every write is refused as it always was. Two commands only:
+ * WRITE(10) of whole 4096-byte blocks all inside one window, with no CDB flag other than CDB_FUA (0x08), no group
+ * or control bits, data direction host to device and UPIU flags W alone; and SYNCHRONIZE CACHE(10) of a whole unit
+ * that has a window (no data, no IMMED, no range, no group or control bits). WRITE(16), UNMAP, WRITE SAME, FORMAT,
+ * WRITE BUFFER, task management, query, and NOP stay unconditionally forbidden, and so does every well-known LUN or
+ * LUN >= 8. This is a second list, not a change of the first: hc_refusal is the read list as it was, and what UEFI's
+ * slot 0 must hold is still judged by it alone.
  */
-static uint8_t hc_write_lun = 0xff;
-static uint64_t hc_write_first, hc_write_end;   /* the window: LBAs [first, end) of hc_write_lun; end 0: none */
-static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_flushes, hc_write_wait_us;
+static struct ufshc_window *hc_win;
+static uint32_t hc_win_n;
+static bool hc_win_sealed, hc_writes_on;
+static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_write_refused, hc_flushes, hc_write_wait_us;
+
+static int
+hc_window_order(const void *a, const void *b)
+{
+	const struct ufshc_window *x = a, *y = b;
+
+	if (x->lun != y->lun) {
+		return x->lun < y->lun ? -1 : 1;
+	}
+	return x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
+}
+
+/* the table sorted by unit, then first block (a shell sort: the kernel exports no qsort to drivers; a few thousand at most) */
+static void
+hc_windows_sort(struct ufshc_window *w, uint32_t n)
+{
+	for (uint32_t gap = n / 2; gap > 0; gap /= 2) {
+		for (uint32_t i = gap; i < n; i++) {
+			struct ufshc_window t = w[i];
+			uint32_t j = i;
+
+			for (; j >= gap && hc_window_order(&w[j - gap], &t) > 0; j -= gap) {
+				w[j] = w[j - gap];
+			}
+			w[j] = t;
+		}
+	}
+}
+
+/* blocks [lba, lba + blocks) of unit lun all inside one window of the (sorted) table */
+static bool
+hc_window_has(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	uint32_t lo = 0, hi = n;
+
+	if (w == NULL || n == 0 || blocks == 0 || lun >= 8) {
+		return false;
+	}
+	/* the last window at or before (lun, lba) */
+	while (hi - lo > 1) {
+		uint32_t mid = lo + (hi - lo) / 2;
+
+		if (w[mid].lun < lun || (w[mid].lun == lun && w[mid].first <= lba)) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return w[lo].lun == lun && lba >= w[lo].first && lba - w[lo].first < w[lo].blocks &&
+	       blocks <= w[lo].blocks - (lba - w[lo].first);
+}
+
+static bool
+hc_window_on_unit(const struct ufshc_window *w, uint32_t n, uint8_t lun)
+{
+	if (lun >= 8) {
+		return false;
+	}
+	for (uint32_t i = 0; w != NULL && i < n; i++) {
+		if (w[i].lun == lun) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* validate an already-sorted table of windows without modifying it: NULL, or why not */
+static const char *
+hc_windows_validate_sorted(const struct ufshc_window *w, uint32_t n)
+{
+	if (w == NULL || n == 0 || n > HC_WINDOWS_MAX) {
+		return "no window, or more than are taken";
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].lun >= 8) {
+			return "a window on a well-known unit, or past unit 7";
+		}
+		if (w[i].blocks == 0 || w[i].first > 0xffffffffULL || w[i].blocks > 0x100000000ULL - w[i].first) {
+			return "a window of no blocks, or past what WRITE(10) reaches";
+		}
+		if (i > 0) {
+			if (hc_window_order(&w[i - 1], &w[i]) > 0) {
+				return "write windows are not sorted";
+			}
+			if (w[i - 1].lun == w[i].lun && w[i - 1].first + w[i - 1].blocks > w[i].first) {
+				return "two windows overlap";
+			}
+		}
+	}
+	return NULL;
+}
+
+/* sort and validate a caller's table of windows: NULL, or why not */
+const char *
+ufshc_windows_check(struct ufshc_window *w, uint32_t n)
+{
+	if (w == NULL || n == 0 || n > HC_WINDOWS_MAX) {
+		return "no window, or more than are taken";
+	}
+	hc_windows_sort(w, n);
+	return hc_windows_validate_sorted(w, n);
+}
 
 static const char *
-hc_write_refusal(const uint8_t *upiu, uint32_t dw0, uint8_t wlun, uint64_t first, uint64_t end)
+hc_write_refusal(const uint8_t *upiu, uint32_t dw0, const struct ufshc_window *ws, uint32_t wn)
 {
 	const uint8_t *cdb = upiu + 16;
 	uint32_t dd = dw0 & UTRD_DD_MASK;
@@ -368,7 +476,7 @@ hc_write_refusal(const uint8_t *upiu, uint32_t dw0, uint8_t wlun, uint64_t first
 	uint64_t blocks = (uint64_t)cdb[7] << 8 | cdb[8];
 	uint8_t lun = upiu[2];
 
-	if (wlun >= 8 || end <= first) {
+	if (ws == NULL || wn == 0) {
 		return "no window to write into";
 	}
 	if ((dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
@@ -380,35 +488,32 @@ hc_write_refusal(const uint8_t *upiu, uint32_t dw0, uint8_t wlun, uint64_t first
 	if (upiu[4] & 0x0f) {
 		return "not the SCSI command set";
 	}
-	if ((lun & LUN_WELL_KNOWN) || lun != wlun) {
-		return "not the logical unit writes go to";
+	if ((lun & LUN_WELL_KNOWN) || lun >= 8) {
+		return "a well-known or out-of-range logical unit";
 	}
 	switch (cdb[0]) {
-	case 0x2a:      /* WRITE(10) */
+	case OP_WRITE_10:      /* WRITE(10) */
 		if (dd != UTRD_DD_OUT || (upiu[1] & (UPIU_FLAG_READ | UPIU_FLAG_WRITE)) != UPIU_FLAG_WRITE) {
 			return "a write without data to the device, or with the R flag";
 		}
-		if ((cdb[1] & ~0x18u) != 0 || cdb[6] != 0 || cdb[9] != 0) {
-			return "a write with a protection field, a group or control bits";
+		if (cdb[1] != CDB_FUA || cdb[6] != 0 || cdb[9] != 0) {
+			return "a write without FUA, or with a CDB bit other than FUA, a group or control bits";
 		}
 		if (blocks == 0 || expected != blocks * BLOCK) {
 			return "a write whose length is not what the UPIU expects";
 		}
-		if (lba < first || lba >= end || blocks > end - lba) {
-			return "a write outside the window";
+		if (!hc_window_has(ws, wn, lun, lba, blocks)) {
+			return "a write outside the windows";
 		}
 		return NULL;
-	case 0x35:      /* SYNCHRONIZE CACHE(10) */
+	case OP_SYNC_CACHE_10: /* SYNCHRONIZE CACHE(10) of a whole unit with a window */
 		if (dd != UTRD_DD_NONE || expected != 0 || (upiu[1] & (UPIU_FLAG_READ | UPIU_FLAG_WRITE)) != 0) {
 			return "SYNCHRONIZE CACHE with data";
 		}
-		if (cdb[1] != 0 || cdb[6] != 0 || cdb[9] != 0) {
-			return "SYNCHRONIZE CACHE with flags, a group or control bits";
+		if (cdb[1] != 0 || (cdb[2] | cdb[3] | cdb[4] | cdb[5] | cdb[6] | cdb[7] | cdb[8] | cdb[9]) != 0) {
+			return "SYNCHRONIZE CACHE with flags, a range, a group or control bits";
 		}
-		if (!(lba == 0 && blocks == 0) && (lba < first || lba >= end || blocks > end - lba)) {
-			return "SYNCHRONIZE CACHE outside the window";
-		}
-		return NULL;
+		return hc_window_on_unit(ws, wn, lun) ? NULL : "SYNCHRONIZE CACHE of a unit without a window";
 	default:
 		return "not a write on the list";
 	}
@@ -418,22 +523,40 @@ static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
 	const char *why = hc_refusal(upiu, dw0, hc_lun_mask, false), *wwhy;
+	bool ro_latched, allowed = false;
 
 	if (why == NULL) {
 		return true;
 	}
-	if (hc_ro_latched) {
-		hc_refused++;
+	lck_mtx_lock(&hc_lock);
+	ro_latched = hc_ro_latched;
+	if (!ro_latched) {
+		if (hc_writes_on && hc_win_sealed && hc_win != NULL && hc_win_n > 0) {
+			if (upiu[2] >= 8 || (hc_lun_mask & (1u << upiu[2])) == 0) {
+				wwhy = "a logical unit reads do not go to now";
+			} else {
+				wwhy = hc_write_refusal(upiu, dw0, hc_win, hc_win_n);
+				if (wwhy == NULL) {
+					allowed = true;
+				}
+			}
+		} else {
+			wwhy = "no window to write into";
+		}
+	} else {
+		wwhy = NULL;
+	}
+	lck_mtx_unlock(&hc_lock);
+	if (allowed) {
+		return true;
+	}
+	hc_refused++;
+	if (ro_latched) {
 		hc_say("ufs: native: REFUSED (%s; read-only latch ufs_ro=1): UPIU %02x %02x %02x %02x, CDB %02x %02x %02x %02x %02x %02x %02x "
 		    "%02x %02x %02x, descriptor %08x; it goes into no slot\n", why, upiu[0], upiu[1], upiu[2], upiu[3], upiu[16],
 		    upiu[17], upiu[18], upiu[19], upiu[20], upiu[21], upiu[22], upiu[23], upiu[24], upiu[25], dw0);
 		return false;
 	}
-	wwhy = hc_write_refusal(upiu, dw0, hc_write_lun, hc_write_first, hc_write_end);
-	if (wwhy == NULL) {
-		return true;
-	}
-	hc_refused++;
 	hc_say("ufs: native: REFUSED (%s; as a write: %s): UPIU %02x %02x %02x %02x, CDB %02x %02x %02x %02x %02x %02x %02x "
 	    "%02x %02x %02x, descriptor %08x; it goes into no slot\n", why, wwhy, upiu[0], upiu[1], upiu[2], upiu[3], upiu[16],
 	    upiu[17], upiu[18], upiu[19], upiu[20], upiu[21], upiu[22], upiu[23], upiu[24], upiu[25], dw0);
@@ -464,6 +587,7 @@ hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t 
 	c->dw0 = UTRD_CT_UFS | UTRD_DD_IN;      /* no interrupt, no inline encryption */
 }
 
+/* WRITE(10), force unit access: the blocks are on the medium when it is answered */
 static void
 hc_make_write(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks)
 {
@@ -478,7 +602,8 @@ hc_make_write(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t
 	c->upiu[13] = (uint8_t)(bytes >> 16);
 	c->upiu[14] = (uint8_t)(bytes >> 8);
 	c->upiu[15] = (uint8_t)bytes;
-	c->upiu[16] = 0x2a;                     /* WRITE(10) */
+	c->upiu[16] = OP_WRITE_10;              /* WRITE(10) */
+	c->upiu[17] = CDB_FUA;                  /* Force Unit Access */
 	c->upiu[18] = (uint8_t)(lba >> 24);
 	c->upiu[19] = (uint8_t)(lba >> 16);
 	c->upiu[20] = (uint8_t)(lba >> 8);
@@ -495,8 +620,42 @@ hc_make_sync(struct hc_cmd *c, uint8_t lun, uint8_t tag)
 	c->upiu[0] = UPIU_COMMAND;
 	c->upiu[2] = lun;
 	c->upiu[3] = tag;
-	c->upiu[16] = 0x35;                     /* SYNCHRONIZE CACHE(10) of the whole unit */
+	c->upiu[16] = OP_SYNC_CACHE_10;         /* SYNCHRONIZE CACHE(10) of the whole unit */
 	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+}
+
+/*
+ * Whether a write of blocks [lba, lba + blocks) of unit lun would be sent against the sorted windows w (n of them):
+ * 0, or EPERM. Pure: what ufshc_write() would make, a slot's buffer at a time, put through the write whitelist;
+ * nothing touches the controller. board/ufs.c's dry run (ufs_nw=1) asks this for every planned piece.
+ */
+int
+ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	uint64_t per = hc_slot_buffer / BLOCK;
+	uint32_t mask = hc_lun_mask;
+
+	if (__atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE) || w == NULL || n == 0 || blocks == 0 || lun >= 8 ||
+	    (mask & (1u << lun)) == 0 || !hc_window_has(w, n, lun, lba, blocks)) {
+		return EPERM;
+	}
+	while (blocks > 0) {
+		uint64_t k = blocks > per ? per : blocks;
+		struct hc_cmd c;
+
+		hc_make_write(&c, lun, 1, (uint32_t)lba, (uint32_t)k);
+		if (hc_write_refusal(c.upiu, c.dw0, w, n) != NULL) {
+			return EPERM;
+		}
+		lba += k;
+		blocks -= k;
+	}
+	{
+		struct hc_cmd c;
+
+		hc_make_sync(&c, lun, 1);
+		return hc_write_refusal(c.upiu, c.dw0, w, n) == NULL ? 0 : EPERM;
+	}
 }
 
 static void
@@ -1012,48 +1171,62 @@ ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32
 }
 
 /*
- * The write list tried, before a window is taken, on commands made up and never sent, against a window made up
- * too (LUN 0, blocks 1000..1999): what must pass and what must not. Pure bytes.
+ * The write list tried, before a window table is sealed, on commands made up and never sent, against a multi-extent
+ * table made up too (LUN 0 blocks 1000..1999, LUN 0 blocks 3000..3099, LUN 4 blocks 50..57): what must pass and what
+ * must not. Pure bytes.
  */
 static bool
 hc_write_selftest(void)
 {
+	static const struct ufshc_window w[] = {
+		{ 0, 1000, 1000 },
+		{ 0, 3000, 100 },
+		{ 4, 50, 8 },
+	};
 	static const struct {
 		uint8_t flags, lun, op, cdb1;
 		uint32_t lba, blocks, expected, dd;
 		bool pass;
 		const char *what;
 	} cases[] = {
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, true, "WRITE(10) of the window's first block" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1999, 1, 4096, UTRD_DD_OUT, true, "WRITE(10) of the window's last block" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0x08, 1500, 64, 64 * 4096, UTRD_DD_OUT, true, "WRITE(10) with FUA" },
-		{ 0, 0, 0x35, 0, 0, 0, 0, UTRD_DD_NONE, true, "SYNCHRONIZE CACHE(10) of the unit" },
-		{ 0, 0, 0x35, 0, 1200, 10, 0, UTRD_DD_NONE, true, "SYNCHRONIZE CACHE(10) of blocks in the window" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 999, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the block before the window" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 2000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the block after the window" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1990, 11, 11 * 4096, UTRD_DD_OUT, false, "WRITE(10) over the window's end" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 0, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of block 0" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1000, 0, 0, UTRD_DD_OUT, false, "WRITE(10) of no blocks" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1000, 2, 4096, UTRD_DD_OUT, false, "WRITE(10) of a length other than expected" },
-		{ UPIU_FLAG_WRITE, 3, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of LUN 3" },
-		{ UPIU_FLAG_WRITE, 0xc4, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the RPMB unit" },
-		{ UPIU_FLAG_WRITE, 0xb0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the BOOT unit" },
-		{ UPIU_FLAG_WRITE, 0xd0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the device unit" },
-		{ UPIU_FLAG_WRITE, 0x80, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of a well-known LUN 0" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0xe0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with a protection field" },
-		{ UPIU_FLAG_WRITE | UPIU_FLAG_READ, 0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with the R flag" },
-		{ UPIU_FLAG_READ, 0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with only the R flag" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_IN, false, "WRITE(10) with data from the device" },
-		{ UPIU_FLAG_WRITE, 0, 0x2a, 0, 1000, 1, 4096, UTRD_DD_MASK, false, "WRITE(10) with direction 3" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, CDB_FUA, 1000, 1, 4096, UTRD_DD_OUT, true, "WRITE(10)+FUA of window 0's first block" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, CDB_FUA, 1999, 1, 4096, UTRD_DD_OUT, true, "WRITE(10)+FUA of window 0's last block" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, CDB_FUA, 1500, 64, 64 * 4096, UTRD_DD_OUT, true, "WRITE(10)+FUA inside window 0" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, CDB_FUA, 3000, 100, 100 * 4096, UTRD_DD_OUT, true, "WRITE(10)+FUA whole window 1" },
+		{ UPIU_FLAG_WRITE, 4, OP_WRITE_10, CDB_FUA, 50, 8, 8 * 4096, UTRD_DD_OUT, true, "WRITE(10)+FUA whole LUN 4 window" },
+		{ 0, 0, OP_SYNC_CACHE_10, 0, 0, 0, 0, UTRD_DD_NONE, true, "SYNCHRONIZE CACHE(10) of LUN 0" },
+		{ 0, 4, OP_SYNC_CACHE_10, 0, 0, 0, 0, UTRD_DD_NONE, true, "SYNCHRONIZE CACHE(10) of LUN 4" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) without FUA" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 999, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the block before window 0" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 2000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) in gap between windows" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 2999, 2, 2 * 4096, UTRD_DD_OUT, false, "WRITE(10) crossing from gap into window 1" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1990, 11, 11 * 4096, UTRD_DD_OUT, false, "WRITE(10) over window 0's end" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1999, 1002, 1002 * 4096, UTRD_DD_OUT, false, "WRITE(10) spanning across gap" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 0, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of block 0" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1000, 0, 0, UTRD_DD_OUT, false, "WRITE(10) of no blocks" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1000, 2, 4096, UTRD_DD_OUT, false, "WRITE(10) of a length other than expected" },
+		{ UPIU_FLAG_WRITE, 3, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of LUN 3" },
+		{ UPIU_FLAG_WRITE, 4, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of LUN 0's blocks on LUN 4" },
+		{ UPIU_FLAG_WRITE, 0xc4, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the RPMB unit" },
+		{ UPIU_FLAG_WRITE, 0xb0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the BOOT unit" },
+		{ UPIU_FLAG_WRITE, 0xd0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of the device unit" },
+		{ UPIU_FLAG_WRITE, 0x80, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) of a well-known LUN 0" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0x10, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with DPO bit" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0xe0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with a protection field" },
+		{ UPIU_FLAG_WRITE | UPIU_FLAG_READ, 0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with the R flag" },
+		{ UPIU_FLAG_READ, 0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(10) with only the R flag" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_IN, false, "WRITE(10) with data from the device" },
+		{ UPIU_FLAG_WRITE, 0, OP_WRITE_10, 0, 1000, 1, 4096, UTRD_DD_MASK, false, "WRITE(10) with direction 3" },
 		{ UPIU_FLAG_WRITE, 0, 0x8a, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE(16)" },
 		{ UPIU_FLAG_WRITE, 0, 0x42, 0, 0, 0, 24, UTRD_DD_OUT, false, "UNMAP" },
 		{ UPIU_FLAG_WRITE, 0, 0x41, 0, 1000, 1, 4096, UTRD_DD_OUT, false, "WRITE SAME(10)" },
 		{ UPIU_FLAG_WRITE, 0, 0x3b, 0, 0, 0, 4096, UTRD_DD_OUT, false, "WRITE BUFFER" },
 		{ 0, 0, 0x04, 0, 0, 0, 0, UTRD_DD_NONE, false, "FORMAT UNIT" },
 		{ 0, 0, 0x1b, 0, 0, 0, 0, UTRD_DD_NONE, false, "START STOP UNIT" },
-		{ 0, 3, 0x35, 0, 0, 0, 0, UTRD_DD_NONE, false, "SYNCHRONIZE CACHE(10) of LUN 3" },
-		{ 0, 0, 0x35, 0, 0, 0, 4096, UTRD_DD_OUT, false, "SYNCHRONIZE CACHE(10) with data" },
-		{ 0, 0, 0x35, 0, 10, 10, 0, UTRD_DD_NONE, false, "SYNCHRONIZE CACHE(10) outside the window" },
+		{ 0, 3, OP_SYNC_CACHE_10, 0, 0, 0, 0, UTRD_DD_NONE, false, "SYNCHRONIZE CACHE(10) of LUN 3" },
+		{ 0, 0, OP_SYNC_CACHE_10, 0x02, 0, 0, 0, UTRD_DD_NONE, false, "SYNCHRONIZE CACHE(10) with IMMED" },
+		{ 0, 0, OP_SYNC_CACHE_10, 0, 0, 0, 4096, UTRD_DD_OUT, false, "SYNCHRONIZE CACHE(10) with data" },
+		{ 0, 0, OP_SYNC_CACHE_10, 0, 1200, 10, 0, UTRD_DD_NONE, false, "SYNCHRONIZE CACHE(10) with a range" },
 	};
 	bool right = true;
 
@@ -1076,7 +1249,7 @@ hc_write_selftest(void)
 		upiu[21] = (uint8_t)cases[i].lba;
 		upiu[23] = (uint8_t)(cases[i].blocks >> 8);
 		upiu[24] = (uint8_t)cases[i].blocks;
-		passed = hc_write_refusal(upiu, UTRD_CT_UFS | cases[i].dd, 0, 1000, 2000) == NULL;
+		passed = hc_write_refusal(upiu, UTRD_CT_UFS | cases[i].dd, w, 3) == NULL;
 		if (passed != cases[i].pass) {
 			hc_say("ufs: native: the write list %s %s\n", passed ? "LETS THROUGH" : "refuses", cases[i].what);
 			right = false;
@@ -1087,179 +1260,254 @@ hc_write_selftest(void)
 			right = false;
 		}
 	}
-	/* no window: nothing passes */
+	/* no window: nothing passes; what this file makes passes inside windows and is refused outside */
 	{
 		struct hc_cmd c;
 
 		hc_make_write(&c, 0, 1, 1000, 1);
-		right &= hc_write_refusal(c.upiu, c.dw0, 0, 1000, 2000) == NULL;
-		right &= hc_write_refusal(c.upiu, c.dw0, 0xff, 1000, 2000) != NULL;
-		right &= hc_write_refusal(c.upiu, c.dw0, 0, 0, 0) != NULL;
+		right &= hc_write_refusal(c.upiu, c.dw0, w, 3) == NULL;
+		right &= hc_write_refusal(c.upiu, c.dw0, NULL, 0) != NULL;
 		hc_make_write(&c, 0, 1, 2000, 1);
-		right &= hc_write_refusal(c.upiu, c.dw0, 0, 1000, 2000) != NULL;
+		right &= hc_write_refusal(c.upiu, c.dw0, w, 3) != NULL;
 		hc_make_sync(&c, 0, 1);
-		right &= hc_write_refusal(c.upiu, c.dw0, 0, 1000, 2000) == NULL;
+		right &= hc_write_refusal(c.upiu, c.dw0, w, 3) == NULL;
+		right &= hc_write_refusal(c.upiu, c.dw0, NULL, 0) != NULL;
 		hc_make_sync(&c, 1, 1);
-		right &= hc_write_refusal(c.upiu, c.dw0, 0, 1000, 2000) != NULL;
+		right &= hc_write_refusal(c.upiu, c.dw0, w, 3) != NULL;
 	}
-	hc_say("ufs: native: the write list tried on %u commands made up and never sent, against a window made up: %s\n",
+	hc_say("ufs: native: the write list tried on %u commands made up and never sent, against a multi-extent table: %s\n",
 	    (unsigned)(sizeof(cases) / sizeof(cases[0])) + 6, right ? "as it should" : "WRONG");
 	return right;
 }
 
 /*
- * Irreversible read-only latch: once set (by ufs_ro=1 or a board with no storage { }), any write window is zeroed
- * and refused, ufshc_write()/ufshc_flush() return EPERM, and ufshc_permitted() short-circuits to hc_refusal().
+ * Irreversible read-only latch: once set (by ufs_ro=1 or a board with no storage { }), any write windows are detached
+ * and refused, ufshc_write()/ufshc_sync()/ufshc_flush() return EPERM, and ufshc_permitted() short-circuits to hc_refusal().
  */
 void
 ufshc_latch_ro(void)
 {
+	struct ufshc_window *old;
+	uint32_t old_n;
+
 	lck_mtx_lock(&hc_lock);
-	hc_ro_latched = true;
-	hc_write_lun = 0xff;
-	hc_write_first = 0;
-	hc_write_end = 0;
+	__atomic_store_n(&hc_ro_latched, true, __ATOMIC_RELEASE);
+	hc_writes_on = false;
+	old = hc_win;
+	old_n = hc_win_n;
+	hc_win = NULL;
+	hc_win_n = 0;
 	lck_mtx_unlock(&hc_lock);
+	if (old != NULL) {
+		(void)old_n;
+		kfree_data(old, old_n * sizeof(*old));
+	}
 }
 
 bool
 ufshc_ro_latched(void)
 {
-	return hc_ro_latched;
+	return __atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE);
 }
 
 /*
- * The window writes may go to: LBAs [first, end) of logical unit lun. Once for the run: a second call is refused
- * unless it asks for the very same window. true on success, false if latched read-only, invalid, or mismatched.
+ * The run's write windows, sealed once per boot: caller must pass a sorted, non-overlapping table (LUN < 8,
+ * 1..HC_WINDOWS_MAX entries, every window inside WRITE(10)'s 32-bit LBA range). Returns 0, EPERM (RO latched),
+ * EBUSY (already sealed), EINVAL (bad/unsorted/overlapping table), EIO (write whitelist self-test failed), or ENOMEM.
+ * Writes remain off until ufshc_writes_enable(true).
+ */
+int
+ufshc_windows_set(const struct ufshc_window *w, uint32_t n)
+{
+	struct ufshc_window *copy;
+	const char *why;
+
+	if (hc_ro_latched) {
+		hc_say("ufs: native: write windows refused: read-only latch is set (ufs_ro=1)\n");
+		return EPERM;
+	}
+	if (hc_win_sealed) {
+		hc_say("ufs: native: a second table of write windows: refused\n");
+		return EBUSY;
+	}
+	why = hc_windows_validate_sorted(w, n);
+	if (why != NULL) {
+		hc_say("ufs: native: write windows refused: %s\n", why);
+		return EINVAL;
+	}
+	if (!hc_write_selftest()) {
+		hc_say("ufs: native: write windows refused: the write list is wrong\n");
+		return EIO;
+	}
+	copy = kalloc_data(n * sizeof(*copy), Z_WAITOK);
+	if (copy == NULL) {
+		return ENOMEM;
+	}
+	memcpy(copy, w, n * sizeof(*copy));
+	lck_mtx_lock(&hc_lock);
+	if (hc_ro_latched) {
+		lck_mtx_unlock(&hc_lock);
+		kfree_data(copy, n * sizeof(*copy));
+		return EPERM;
+	}
+	if (hc_win_sealed) {
+		lck_mtx_unlock(&hc_lock);
+		kfree_data(copy, n * sizeof(*copy));
+		return EBUSY;
+	}
+	hc_win = copy;
+	hc_win_n = n;
+	hc_win_sealed = true;
+	lck_mtx_unlock(&hc_lock);
+	{
+		uint64_t blocks = 0;
+
+		for (uint32_t i = 0; i < n; i++) {
+			blocks += copy[i].blocks;
+		}
+		hc_say("ufs: native: %u write windows, %llu blocks (%llu MB), sealed for the run: nothing outside them is ever written\n",
+		    n, blocks, blocks * BLOCK >> 20);
+	}
+	return 0;
+}
+
+void
+ufshc_writes_enable(bool on)
+{
+	lck_mtx_lock(&hc_lock);
+	hc_writes_on = on && !hc_ro_latched && hc_win_sealed && hc_win != NULL && hc_win_n > 0;
+	lck_mtx_unlock(&hc_lock);
+}
+
+/*
+ * Single-window convenience wrapper around ufshc_windows_set() + ufshc_writes_enable(true): LBAs [first, end) of
+ * logical unit lun. Returns false if latched read-only, invalid, or already sealed with a different window.
  */
 bool
 ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end)
 {
-	if (hc_ro_latched) {
-		lck_mtx_lock(&hc_lock);
-		hc_write_lun = 0xff;
-		hc_write_first = 0;
-		hc_write_end = 0;
-		lck_mtx_unlock(&hc_lock);
+	struct ufshc_window w;
+	int err;
+
+	if (__atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE)) {
 		hc_say("ufs: native: no window for writes: read-only latch is set (ufs_ro=1)\n");
 		return false;
 	}
 	if (lun >= 8 || end <= first || end > 0x100000000ULL) {
 		return false;
 	}
-	if (hc_write_end != 0) {
-		return hc_write_lun == lun && hc_write_first == first && hc_write_end == end;
-	}
-	if (!hc_write_selftest()) {
-		hc_say("ufs: native: no window for writes: the write list is wrong\n");
-		return false;
-	}
 	lck_mtx_lock(&hc_lock);
 	if (hc_ro_latched) {
-		hc_write_lun = 0xff;
-		hc_write_first = 0;
-		hc_write_end = 0;
 		lck_mtx_unlock(&hc_lock);
 		return false;
 	}
-	hc_write_lun = lun;
-	hc_write_first = first;
-	hc_write_end = end;
+	if (hc_win_sealed) {
+		bool same = hc_win != NULL && hc_win_n == 1 && hc_win[0].lun == lun &&
+		    hc_win[0].first == first && hc_win[0].blocks == end - first;
+		if (same) {
+			hc_writes_on = true;
+		}
+		lck_mtx_unlock(&hc_lock);
+		return same;
+	}
 	lck_mtx_unlock(&hc_lock);
-	hc_say("ufs: native: writes may go to LUN %u, blocks %llu..%llu (%llu MB), and nowhere else\n", lun, first, end - 1,
-	    (end - first) * BLOCK >> 20);
-	return true;
+	w.lun = lun;
+	w.first = first;
+	w.blocks = end - first;
+	err = ufshc_windows_set(&w, 1);
+	if (err != 0) {
+		return false;
+	}
+	ufshc_writes_enable(true);
+	return ufshc_can_write() || (!ufshc_ro_latched() && hc_writes_on);
 }
 
 bool
 ufshc_can_write(void)
 {
-	return !hc_ro_latched && hc_usable && hc_in && !hc_dead && !hc_closed && hc_write_end != 0;
+	bool ok;
+
+	lck_mtx_lock(&hc_lock);
+	ok = !hc_ro_latched && hc_usable && hc_in && !hc_dead && !hc_closed &&
+	    hc_writes_on && hc_win_sealed && hc_win != NULL && hc_win_n > 0;
+	lck_mtx_unlock(&hc_lock);
+	return ok;
+}
+
+static void
+hc_write_said(const char *why, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	if (hc_write_refused++ < 8) {
+		hc_say("ufs: native: a write of %llu blocks from %llu of LUN %u: REFUSED (%s)\n", blocks, lba, lun, why);
+	}
 }
 
 /*
- * Whole blocks [offset, offset + len) of logical unit lun written from src: a slot's buffer at a time, as many
- * slots in flight as are free; each one's command made, judged by both lists, put in the slot and rung -- it
- * must be inside the window, or it goes nowhere.
+ * Blocks [lba, lba + blocks) of logical unit lun written from src, a slot's buffer at a time, one command in flight,
+ * each WRITE(10) with Force Unit Access (CDB_FUA). Double-checked: here before anything is sent (so a write outside
+ * the sealed windows is never half-done), and again in hc_place() before and after writing the slot.
  */
 int
-ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
+ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
 {
-	struct hc_slot *q[SLOTS];
-	uint32_t qlba[SLOTS], qblocks[SLOTS];
-	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+	uint64_t per = hc_slot_buffer / BLOCK;
 	uint64_t started;
+	const char *deny = NULL;
 	int error = 0;
 
+	if (__atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE)) {
+		hc_write_said("read-only latch ufs_ro=1", lun, lba, blocks);
+		return EPERM;
+	}
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&hc_lock);
 	if (hc_ro_latched) {
+		deny = "read-only latch ufs_ro=1";
+	} else if (!hc_writes_on || !hc_win_sealed || hc_win == NULL || hc_win_n == 0) {
+		deny = "writes are off";
+	} else if (src == NULL || blocks == 0 || lba > 0xffffffffULL || blocks > 0x100000000ULL - lba ||
+	    !hc_window_has(hc_win, hc_win_n, lun, lba, blocks)) {
+		deny = "not inside one window";
+	}
+	lck_mtx_unlock(&hc_lock);
+	if (deny != NULL) {
+		hc_write_said(deny, lun, lba, blocks);
 		return EPERM;
 	}
 	started = mach_absolute_time();
-	if (!ufshc_can_write()) {
-		return ENXIO;
-	}
-	if (offset % BLOCK != 0 || len % BLOCK != 0) {
-		return EINVAL;
-	}
-	while ((len > 0 && error == 0) || head != tail) {
-		while (len > 0 && error == 0 && tail - head < SLOTS) {
-			uint64_t first = offset / BLOCK, blocks = len / BLOCK;
-			struct hc_slot *s = hc_take(head == tail);
-			struct hc_cmd c;
-			int e;
+	while (blocks > 0 && error == 0) {
+		uint64_t k = blocks > per ? per : blocks;
+		struct hc_slot *s = hc_take(true);
+		struct hc_cmd c;
+		char what[56];
 
-			if (s == NULL) {
-				if (head == tail) {
-					error = ENXIO;
-				}
-				break;
-			}
-			if (blocks > per) {
-				blocks = per;
-			}
-			if (first + blocks > 0xffffffffULL) {
-				hc_give(s);
-				error = EINVAL;
-				break;
-			}
-			memcpy(s->data, src, (size_t)blocks * BLOCK);
-			/* out of this core's cache before the controller reads it */
-			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
-			hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)first, (uint32_t)blocks);
-			e = hc_place(s, &c, (uint32_t)blocks * BLOCK);
-			if (e == 0) {
-				e = hc_ring(s);
-			}
-			if (e != 0) {
-				hc_give(s);
-				error = e;
-				break;
-			}
-			q[tail % SLOTS] = s;
-			qlba[tail % SLOTS] = (uint32_t)first;
-			qblocks[tail % SLOTS] = (uint32_t)blocks;
-			tail++;
-			offset += blocks * BLOCK;
-			src += blocks * BLOCK;
-			len -= blocks * BLOCK;
+		if (s == NULL) {
+			error = ENXIO;
+			break;
 		}
-		if (head != tail) {
-			char what[56];
-			int r;
-
-			snprintf(what, sizeof(what), "a write of LUN %u, blocks %u..%u", lun, qlba[head % SLOTS],
-			    qlba[head % SLOTS] + qblocks[head % SLOTS] - 1);
-			r = hc_complete_spin(q[head % SLOTS], what, false, 2000);
-			if (r == 0) {
-				os_atomic_inc(&hc_writes, relaxed);
-				os_atomic_add(&hc_write_bytes, (uint64_t)qblocks[head % SLOTS] * BLOCK, relaxed);
-			} else if (error == 0) {
-				error = r;
-			}
-			if (r != ETIMEDOUT) {
-				hc_give(q[head % SLOTS]);
-			}
-			head++;
+		memcpy(s->data, src, (size_t)(k * BLOCK));
+		/* out of this core's cache before the controller reads it */
+		FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)(k * BLOCK));
+		hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)lba, (uint32_t)k);
+		error = hc_place(s, &c, (uint32_t)(k * BLOCK));
+		if (error == 0) {
+			error = hc_ring(s);
+		}
+		if (error == 0) {
+			snprintf(what, sizeof(what), "WRITE LUN %u, blocks %llu..%llu", lun, lba, lba + k - 1);
+			error = hc_complete_spin(s, what, false, 2000);
+		}
+		if (error != ETIMEDOUT) {
+			hc_give(s);
+		}
+		if (error == 0) {
+			os_atomic_inc(&hc_writes, relaxed);
+			os_atomic_add(&hc_write_bytes, k * BLOCK, relaxed);
+			lba += k;
+			src += k * BLOCK;
+			blocks -= k;
 		}
 	}
 	if (error != 0) {
@@ -1271,17 +1519,30 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 
 /* The unit's write cache to the flash (SYNCHRONIZE CACHE(10)): what was written before it is stored when it is done */
 int
-ufshc_flush(uint8_t lun)
+ufshc_sync(uint8_t lun)
 {
 	struct hc_slot *s;
 	struct hc_cmd c;
+	const char *deny = NULL;
 	int e;
 
-	if (hc_ro_latched) {
+	if (__atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE)) {
+		hc_write_said("read-only latch ufs_ro=1", lun, 0, 0);
 		return EPERM;
 	}
-	if (!ufshc_can_write()) {
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
 		return ENXIO;
+	}
+	lck_mtx_lock(&hc_lock);
+	if (hc_ro_latched) {
+		deny = "read-only latch ufs_ro=1";
+	} else if (!hc_writes_on || !hc_win_sealed || !hc_window_on_unit(hc_win, hc_win_n, lun)) {
+		deny = "a cache flush of a unit without a window, or writes off";
+	}
+	lck_mtx_unlock(&hc_lock);
+	if (deny != NULL) {
+		hc_write_said(deny, lun, 0, 0);
+		return EPERM;
 	}
 	if ((s = hc_take(true)) == NULL) {
 		return ENXIO;
@@ -1295,12 +1556,22 @@ ufshc_flush(uint8_t lun)
 		e = hc_complete_spin(s, "SYNCHRONIZE CACHE", false, 5000);
 		if (e == 0) {
 			os_atomic_inc(&hc_flushes, relaxed);
+		} else {
+			os_atomic_inc(&hc_write_errors, relaxed);
 		}
+	} else {
+		os_atomic_inc(&hc_write_errors, relaxed);
 	}
 	if (e != ETIMEDOUT) {
 		hc_give(s);
 	}
 	return e;
+}
+
+int
+ufshc_flush(uint8_t lun)
+{
+	return ufshc_sync(lun);
 }
 
 /* ---- the proof, and the switches ---- */
@@ -1838,10 +2109,10 @@ hc_report(const char *when, bool late)
 		    hc_flight_hist[3], hc_flight_hist[4], hc_flight_hist[5]);
 		(late ? hc_say_late : hc_say)("ufs: native: %s: waiters spin %u us, then sleep: %llu slept; the poller %llu "
 		    "rounds, %llu doorbell reads\n", when, hc_spin_us, hc_sleeps, hc_poller_rounds, hc_poller_polls);
-		if (late || hc_ro_latched || hc_write_end != 0 || hc_writes != 0) {
-			(late ? hc_say_late : hc_say)("ufs: native: %s: ro=%u, hc_writes=%llu, hc_write_bytes=%llu, flushes=%llu, "
-			    "write_errors=%llu\n", when, hc_ro_latched ? 1u : 0u, hc_writes, hc_write_bytes, hc_flushes,
-			    hc_write_errors);
+		if (late || hc_ro_latched || hc_win_sealed || hc_writes != 0) {
+			(late ? hc_say_late : hc_say)("ufs: native: %s: ro=%u, windows=%u, writes_on=%u, hc_writes=%llu, hc_write_bytes=%llu, "
+			    "flushes=%llu, write_errors=%llu, write_refused=%llu\n", when, hc_ro_latched ? 1u : 0u, hc_win_n,
+			    hc_writes_on ? 1u : 0u, hc_writes, hc_write_bytes, hc_flushes, hc_write_errors, hc_write_refused);
 		}
 	}
 }
@@ -1851,9 +2122,10 @@ ufshc_report(const char *when)
 {
 	if (hc_usable) {
 		hc_report(when, false);
-		if (hc_write_end != 0) {
-			hc_say("ufs: native: %s: %llu writes, %llu MB, %llu flushes, %llu failed, %llu ms in them\n", when, hc_writes,
-			    hc_write_bytes >> 20, hc_flushes, hc_write_errors, hc_write_wait_us / 1000);
+		if (hc_win_sealed || hc_writes != 0) {
+			hc_say("ufs: native: %s: %llu writes, %llu MB, %llu flushes, %llu failed, %llu refused, %llu ms in them\n",
+			    when, hc_writes, hc_write_bytes >> 20, hc_flushes, hc_write_errors, hc_write_refused,
+			    hc_write_wait_us / 1000);
 		}
 	}
 }

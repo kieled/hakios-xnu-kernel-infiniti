@@ -194,6 +194,13 @@ hakios_drivers_init(void)
 			hakios_say("pcie: this board's PCIe WCN7861 has no driver in this kernel (CONFIG_PCIE_WCN7861)\n");
 		}
 	}
+	if (hakios_board_has(HAKIOS_HAS_USB_SM8850)) {
+		if (CONFIG_USB_SM8850) {
+			hakios_usbmux_init();  /* boot-arg usb_apple=1: opt-in SM8850 Apple USB Mode 1 (0x05AC:0x12A8) */
+		} else {
+			hakios_say("usb: this board's SM8850 USB has no driver in this kernel (CONFIG_USB_SM8850)\n");
+		}
+	}
 
 	/* storage that is not the phone's own */
 	if (CONFIG_VIRTIO_BLK) {

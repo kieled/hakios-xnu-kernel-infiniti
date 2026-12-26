@@ -7,6 +7,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define HC_WINDOWS_MAX      8192u
+
+/* a window writes may go to: blocks [first, first + blocks) of 4096 bytes of logical unit lun */
+struct ufshc_window {
+	uint8_t lun;
+	uint64_t first, blocks;
+};
+
 /* what the loader's page says about it (struct loader_block's native sections) */
 struct ufshc_loader {
 	uint64_t hc_pa;                         /* the controller's registers; 0: not offered */
@@ -31,11 +39,16 @@ int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, ui
 /* irreversible read-only latch (ufs_ro=1 or board without storage { }) */
 void ufshc_latch_ro(void);
 bool ufshc_ro_latched(void);
-/* writes: only into the one window set for the run (hakios_ufshc.c, "Writes") */
+/* writes: multi-extent windows sealed once per boot, writes explicitly enabled, WRITE(10)+FUA and SYNCHRONIZE CACHE(10) only */
+int ufshc_windows_set(const struct ufshc_window *w, uint32_t n);
+const char *ufshc_windows_check(struct ufshc_window *w, uint32_t n);
+void ufshc_writes_enable(bool on);
 bool ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end);
 bool ufshc_can_write(void);
-int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+int ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks);
+int ufshc_sync(uint8_t lun);
 int ufshc_flush(uint8_t lun);
+int ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
 

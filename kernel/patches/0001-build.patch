@@ -67,7 +67,7 @@ diff --git a/SETUP/kextsymboltool/kextsymboltool.c b/SETUP/kextsymboltool/kextsy
 diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 --- a/bsd/conf/Makefile.arm64
 +++ b/bsd/conf/Makefile.arm64
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,22 @@
  # Inline assembly doesn't interact well with LTO
  fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
  
@@ -76,13 +76,24 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 +# so the kernel's <stdint.h> and the rest are still the ones found.
 +apfs_deflate.o_CFLAGS_ADD += -idirafter $(shell $(CC) -print-resource-dir)/include
 +
++# SM8850 USB Apple Mode 1 (usbcdc freestanding DWC3 + SMMU bypass)
++USBCDC_CFLAGS = -I$(SRCROOT)/bsd/dev/board/usbcdc/include -Wno-error -Wno-unused-function -Wno-unused-const-variable -Wno-missing-prototypes -Wno-shorten-64-to-32 -Wno-sign-conversion -Wno-conversion -Wno-implicit-int-conversion -Wno-cast-qual -Wno-cast-align -Wno-shadow -Wno-strict-prototypes
++QcomUsbPrepare.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbQualify.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbBypass.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbDmaDomain.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++Dwc3.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomUsbScreenshot.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++QcomXnuUsbDebug.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++hakios_usbmux.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
++
  kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,76 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,84 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -127,6 +138,14 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/haptic_qcom_hv.c	standard
 +bsd/dev/board/imu.c	standard
 +bsd/dev/board/torch.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbPrepare.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbQualify.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbBypass.c	standard
++bsd/dev/board/usbcdc/soc/QcomUsbDmaDomain.c	standard
++bsd/dev/board/usbcdc/usb/Dwc3.c	standard
++bsd/dev/board/usbcdc/kernel/QcomUsbScreenshot.c	standard
++bsd/dev/board/usbcdc/kernel/QcomXnuUsbDebug.c	standard
++bsd/dev/board/hakios_usbmux.c	standard
 +bsd/dev/board/board.c	standard
 +bsd/dev/board/backlight.c	standard
 +bsd/dev/board/thermal.c	standard
@@ -159,7 +178,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +225,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +233,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -179,7 +198,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +463,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +471,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -187,7 +206,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +487,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +495,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -234,7 +253,7 @@ diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
 diff --git a/iokit/conf/files b/iokit/conf/files
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,6 +80,22 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -253,10 +272,11 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
 +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
 +iokit/Kernel/MiniIOReport.cpp				optional iokitcpp
++iokit/Kernel/RedwoodUSBMux.cpp			optional iokitcpp
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
-@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -111,8 +127,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp

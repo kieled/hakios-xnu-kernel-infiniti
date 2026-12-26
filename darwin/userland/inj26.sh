@@ -148,6 +148,13 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib \
 	-framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc \
 	-o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
+# Settings > General > iPhone Storage: volume roles and folder sizes for spaceattributiond (components/storage/storage_sizes.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-storage.dylib \
+	-o "$O/libhakios-storage.dylib" "$RN/../components/storage/storage_sizes.c"
+# Software passcode for SpringBoard and Settings (components/passcode/passcode.m; nopin=1 + 6-start crash bypass)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-passcode.dylib \
+	-framework Foundation -lobjc \
+	-o "$O/libhakios-passcode.dylib" "$RN/../components/passcode/passcode.m"
 # Software H.264 + HEVC for VideoToolbox: in-process 'vtpv' paravirtual host + VTRegisterVideoDecoder fallback
 # (components/video/src/{videodec.c,vtparavirt.c,photos_save.c}; static FFmpeg n7.1 from external/ffmpeg/build.sh,
 # optional Cisco OpenH264 encoder gated behind HAKIOS_HAVE_OPENH264).
@@ -182,6 +189,11 @@ $DYN -fblocks -framework CoreFoundation -framework IOKit \
 pac_strip "$O/bluetool"
 "$LDID" -S "$O/bluetool"
 echo "  bluetool: $(file -b "$O/bluetool" | cut -c1-60)"
+# lockdownd pairing & USB service routing fix (opt-in Apple USB Mode 1, OP15 iPhone12,1 0x8030/0x04 + dynamic ECID)
+$DYN -fobjc-arc -Wall -Wextra -Werror -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
+	-framework Foundation -framework CoreFoundation -framework IOKit -framework Security -lobjc \
+	-Wl,-undefined,dynamic_lookup \
+	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	base=$(basename "$f")
 	# Never re-strip/re-sign Turnip Vulkan ICD, Gallium AIR, or preserved libhakios-mad.dylib here.

@@ -183,6 +183,8 @@ bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
 uint64_t hakios_gpu_stuck_ms(void);
 void hakios_gpu_next_ring(uint32_t ring);
+void hakios_usbmux_init(void);         /* boot-arg usb_apple=1: opt-in SM8850 DWC3 Apple USB Mode 1 (0x05AC:0x12A8) */
+void hakios_usbmux_quiesce(void);      /* halt DWC3 and restore SMMU SID 0x40 lease on loader_return if active */
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */

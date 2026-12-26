@@ -113,6 +113,16 @@ memory_and_strings(void)
 	CHECK(loader_memcmp("abc", "abd", 2) == 0 && loader_memcmp("\x80", "\x7f", 1) > 0, "... as far as told, bytes without a sign");
 	CHECK(str_len("") == 0 && str_len("kernel") == 6, "str_len");
 	CHECK(str_eq("usb", "usb") && !str_eq("usb", "usbx") && !str_eq("usbx", "usb") && str_eq("", "") && !str_eq("a", ""), "str_eq");
+	/* token-boundary cmdline_has_flag (used by opt-in usb_apple=1 gate) */
+	CHECK(cmdline_has_flag("usb_apple=1", "usb_apple=1"), "exact sole token");
+	CHECK(cmdline_has_flag("bootcpu=6 usb_apple=1 wifi=1", "usb_apple=1"), "middle token");
+	CHECK(cmdline_has_flag("bootcpu=6 usb_apple=1", "usb_apple=1"), "trailing token");
+	CHECK(cmdline_has_flag("usb_apple=1\twifi=1", "usb_apple=1"), "tab-delimited token");
+	CHECK(!cmdline_has_flag("bootcpu=6 wifi=1", "usb_apple=1"), "absent token");
+	CHECK(!cmdline_has_flag("usb_apple=0", "usb_apple=1"), "value 0 rejected");
+	CHECK(!cmdline_has_flag("myusb_apple=1", "usb_apple=1"), "prefix collision rejected");
+	CHECK(!cmdline_has_flag("usb_apple=10", "usb_apple=1"), "suffix collision rejected");
+	CHECK(!cmdline_has_flag("", "usb_apple=1") && !cmdline_has_flag(NULL, "usb_apple=1"), "empty/NULL rejected");
 }
 
 /* ---- the device tree, read back as its users read it --------------------------------------------- */

@@ -369,6 +369,15 @@ config BT_WCN6750
 	  board/bt_host.c, the board's "bluetooth-wcn6750", bt=). What ran on the phone; bt_uart.c takes the wiring from
 	  the board instead.
 
+config USB_SM8850
+	bool "SM8850 DWC3 Apple USB Mode 1 (0x05AC:0x12A8, opt-in usb_apple=1)"
+	default y
+	select QCOM_SMMU
+	help
+	  Opt-in SM8850 DWC3 Apple USB Mode 1 device bridge (/dev/hakios-usbmux) with read-only inherited-state
+	  qualification and SMMU SID 0x40 bypass (board/hakios_usbmux.c, board/usbcdc/, iokit/RedwoodUSBMux.cpp,
+	  the board's "usb-sm8850", usb_apple=1). Strictly off by default so xnuloader keeps USB fastboot.
+
 endmenu
 
 menu "The emulator (QEMU)"

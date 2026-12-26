@@ -92,6 +92,10 @@ pac_strip "$OBJ/devname_test"
 # connect UUID), with the entitlement TCC asks of it
 $DYN -fobjc-arc -framework Foundation -framework CoreBluetooth -o "$OBJ/blue_test" "$RN/userland/blue_test.m"
 pac_strip "$OBJ/blue_test"
+# Apple USB Mode 1 usbmuxd TCP-over-USB multiplexer (/dev/hakios-usbmux -> 127.0.0.1:62078 etc.; opt-in usb_apple=1)
+$DYN -Wall -Wextra -Werror -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
+pac_strip "$OBJ/hakios-usbmuxd"
+"$LDID" -Cadhoc -S "$OBJ/hakios-usbmuxd"
 "$LDID" -S"$RN/userland/blue_test.entitlements" "$OBJ/blue_test"
 # the system's log as it is written (darwin/userland/oslog/oslog.m: oslog [PREDICATE]; oslog --boot, a line of rc.jobs, with
 # boot-arg oslog=NAME,...): XPC services and extensions are heard only this way, their stderr goes nowhere
@@ -102,6 +106,9 @@ pac_strip "$OBJ/oslog"
 $DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
+# Shutdown persistence guard (init/var_store_guard.c): catches SIGTERM / SpringBoard power-off and triggers var_store save
+$DYN -o "$OBJ/var_store_guard" "$RN/../init/var_store_guard.c"
+pac_strip "$OBJ/var_store_guard"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -111,6 +118,7 @@ cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit 
 # /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
 # job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
 cp "$OBJ/var_store" "$T/bin/var_store"
+cp "$OBJ/var_store_guard" "$T/bin/var_store_guard"
 # files for the bench through /dev/hakios-out, boot-arg out_mb=N (init/to_bench.c; "bench out" on the host)
 cp "$OBJ/to_bench" "$T/bin/to_bench"
 cp "$OBJ/net_test" "$T/bin/net_test"
@@ -122,6 +130,8 @@ if [ -f "$OBJ/bluetool" ]; then
 	cp "$OBJ/bluetool" "$T/bin/bluetool"
 	chmod 755 "$T/bin/bluetool"
 fi
+cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
+chmod 755 "$T/bin/hakios-usbmuxd"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
 	pac_strip "$f" "$T/bin/$(basename "$f")"
@@ -165,8 +175,11 @@ cp "$OBJ"/*.dylib "$T/lib/"
 if [ "${METAL_M2V:-0}" = 1 ]; then
 	# M2V mode uses Turnip + metal2vulkan instead of Mesa 26.2.5 Gallium libhakios-air.dylib
 	rm -f "$T/lib/libhakios-air.dylib"
-	# arm64-only OpenGL ES (Zink/OSMesa) libraries for arm64 apps; kept in $OBJ/arm64-apps so inj26.sh does not pacstrip them
-	[ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
+	# arm64-only OpenGL ES (Zink/OSMesa) libraries for arm64 apps; kept in $OBJ/arm64-apps so inj26.sh does not pacstrip them.
+	# Gate behind OPENGL_APPS so non-OpenGL boots reclaim ~3.8 MiB (libOSMesa.8.dylib + openglcore/loader) without touching libvulkan_freedreno.dylib.
+	if [ -n "${OPENGL_APPS:-}" ] && [ -d "$OBJ/arm64-apps" ]; then
+		cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
+	fi
 	# Pre-warmed metal2vulkan shader/pipeline cache from an earlier boot ($OBJ/m2v-cache-seed): packaged at
 	# /hakios/share/m2v-seed so HakiosMetalCA.m can seed /private/var/db/m2v on cold RAM boots.
 	M2V_SEED=${M2V_CACHE_SEED:-$OBJ/m2v-cache-seed}
@@ -273,12 +286,18 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-tweakprefs.dylib Preferences
+/hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
+/hakios/lib/libhakios-storage.dylib spaceattributiond
 /hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
 /hakios/lib/libhakios-ids.dylib identityservicesd
 CONF
+# Opt-in Apple USB Mode 1 lockdown pairing fix (inert unless kern.hakios.usb_apple=1)
+if [ -f "$OBJ/libhakios-lockdown.dylib" ]; then
+	echo "/hakios/lib/libhakios-lockdown.dylib lockdownd remotepairingdeviced" >> "$T/etc/inject.conf"
+fi
 # Optional OpenGL ES (Zink/OSMesa) injection for arm64 apps when METAL_M2V=1 (e.g. OPENGL_APPS="GeometryJump minecraftpe")
 if [ "${METAL_M2V:-0}" = 1 ] && [ -n "${OPENGL_APPS:-}" ] && [ -f "$T/lib/libhakios-opengl.dylib" ]; then
 	echo "/hakios/lib/libhakios-opengl.dylib $OPENGL_APPS" >> "$T/etc/inject.conf"
@@ -307,7 +326,7 @@ if [ -n "$FW_SRC" ] && [ -d "$FW_SRC" ]; then
 			echo "  SHARE=1: fw/network left out"
 		fi
 	fi
-	PLAIN=(--plain fw)
+	PLAIN=(--plain fw --plain-exclude fw/peach)
 	echo "  firmware from $FW_SRC: $(find "$T/fw" -type f | wc -l) files"
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
@@ -320,7 +339,7 @@ if [ -n "${WIFI_NETWORK_FILE:-}" ]; then
 	elif [ -r "$WIFI_NETWORK_FILE" ] && [ -s "$WIFI_NETWORK_FILE" ]; then
 		mkdir -p "$T/fw"
 		install -m 0600 "$WIFI_NETWORK_FILE" "$T/fw/network"
-		PLAIN=(--plain fw)
+		PLAIN=(--plain fw --plain-exclude fw/peach)
 		echo "  fw/network staged from WIFI_NETWORK_FILE (mode 0600)"
 	else
 		echo "root26-darwin.sh: WIFI_NETWORK_FILE is not a readable non-empty file; skipped" >&2
@@ -443,9 +462,8 @@ PRUNE_JOBS=(
 	com.apple.PerfPowerServices
 	com.apple.powerlogHelperd
 	com.apple.batteryintelligenced
-	# Crash / respawn loops
+	# Crash / respawn loops (spaceattributiond is served by libhakios-storage.dylib)
 	com.apple.safetyalertsd
-	com.apple.spaceattributiond
 	com.apple.icloudmailagent
 	com.apple.finhealthd
 	# Background asset downloads over Wi-Fi fill /private/var ramfs to 65536/65536 (ENOSPC / SpringBoard restart loop)
@@ -876,7 +894,25 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# Opt-in SM8850 Apple USB Mode 1 (0x05AC:0x12A8) + hakios-usbmuxd: strictly gated on usb_apple=1.
+cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
+#!/hakios/bin/sh
+export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
+usb_apple=$(sysctl -n kern.hakios.usb_apple 2>/dev/null || echo 0)
+if [ "$usb_apple" != "1" ]; then
+	case " $(sysctl -n kern.bootargs 2>/dev/null) " in
+		*" usb_apple=1 "*) ;;
+		*) exit 0 ;;
+	esac
+fi
+mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
+touch /private/var/hakios/lockdown_loopback_selftest
+sleep 6
+sysctl -w kern.hakios.usb_enable=2 || exit 0
+exec /hakios/bin/hakios-usbmuxd
+USBEOF
+chmod 755 "$T/bin/usb-autostart.sh"
+{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/var_store_guard &"; echo "/hakios/bin/sh /hakios/bin/usb-autostart.sh &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

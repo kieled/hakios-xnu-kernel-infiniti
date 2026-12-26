@@ -78,6 +78,7 @@ extern void hakios_mic_quiesce(void);
 extern void hakios_bt_uart_quiesce(void);
 extern void hakios_pcie_stop(void);
 extern void hakios_pcie_quiesce(void);
+extern void hakios_usbmux_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_ufs_close(void);
 extern void hakios_virtio_net_quiesce(void);
@@ -679,6 +680,7 @@ loader_return(void)
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
 	loader_log_step("--- loader_return: pcie_quiesce ---\n");
 	hakios_pcie_quiesce();        /* SM8850 PCIe RC0 + WCN7861 link/PERST#/WLAN_EN quiesced if started */
+	hakios_usbmux_quiesce();      /* SM8850 DWC3 Apple USB Mode 1 halted & SMMU lease restored if usb_apple=1 started it */
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */

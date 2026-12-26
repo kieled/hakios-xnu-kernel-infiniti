@@ -102,6 +102,27 @@ str_eq(const char *a, const char *b)
 	return *a == *b;
 }
 
+static int
+cmdline_has_flag(const char *cmdline, const char *flag)
+{
+	if (cmdline == NULL || flag == NULL || *flag == 0) {
+		return 0;
+	}
+	for (const char *c = cmdline; *c; c++) {
+		if (c != cmdline && c[-1] != ' ' && c[-1] != '\t') {
+			continue;
+		}
+		size_t i = 0;
+		while (flag[i] != 0 && c[i] == flag[i]) {
+			i++;
+		}
+		if (flag[i] == 0 && (c[i] == 0 || c[i] == ' ' || c[i] == '\t')) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /*
  * The loader's printf subset -- %s, %x and %d of 64-bit values, %u of an unsigned int, %% -- each character handed to PUT
  * with TO: print() puts them on the screen and into the log, format_into() into a string of its own.
