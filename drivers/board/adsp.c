@@ -3805,10 +3805,35 @@ battmgr_stop(void)
 static volatile bool link_wanted, link_runs;
 static uint32_t link_wake;
 static uint32_t link_sync_waiters;
+static uint32_t link_nudge_seq;
+
+/*
+ * Adaptive GLINK/SMP2P poll cadence once audio/GPR services are up:
+ *   - 0..2 idle rounds (< 3 ms after real traffic) or sync waiter present: 1 ms fast-spin
+ *   - 3..11 idle rounds (recent traffic / active stream): 8 ms wait (instant link_nudge wakeup)
+ *   - >= 12 idle rounds (sustained idle): 25 ms wait (instant link_nudge wakeup)
+ */
+#define LINK_FAST_IDLE_ROUNDS   3u
+#define LINK_DEEP_IDLE_ROUNDS   12u
+#define LINK_IDLE_POLL_MS       8u
+#define LINK_DEEP_IDLE_POLL_MS  25u
+
+static uint32_t
+link_poll_ms(unsigned idle_rounds, uint32_t sync_waiters, bool up)
+{
+	if (sync_waiters != 0u || !up || idle_rounds < LINK_FAST_IDLE_ROUNDS) {
+		return 0u;
+	}
+	if (idle_rounds >= LINK_DEEP_IDLE_ROUNDS) {
+		return LINK_DEEP_IDLE_POLL_MS;
+	}
+	return LINK_IDLE_POLL_MS;
+}
 
 static void
 link_nudge(void)
 {
+	__atomic_add_fetch(&link_nudge_seq, 1u, __ATOMIC_RELEASE);
 	thread_wakeup((event_t)&link_wake);
 }
 
@@ -3819,22 +3844,39 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 	unsigned idle_rounds = 0;
+	uint32_t nudge_seen = __atomic_load_n(&link_nudge_seq, __ATOMIC_ACQUIRE);
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
 		bool active = false;
+		uint32_t wait_ms = link_poll_ms(idle_rounds,
+		    __atomic_load_n(&link_sync_waiters, __ATOMIC_ACQUIRE), audio_up || gpr_up);
 
-		if (idle_rounds >= 16u && __atomic_load_n(&link_sync_waiters, __ATOMIC_ACQUIRE) == 0u &&
-		    (audio_up || gpr_up)) {
-			assert_wait_timeout((event_t)&link_wake, THREAD_UNINT, 8, NSEC_PER_MSEC);
-			thread_block(THREAD_CONTINUE_NULL);
+		if (wait_ms != 0u) {
+			assert_wait_timeout((event_t)&link_wake, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			if (!link_wanted ||
+			    __atomic_load_n(&link_sync_waiters, __ATOMIC_ACQUIRE) != 0u ||
+			    __atomic_load_n(&link_nudge_seq, __ATOMIC_ACQUIRE) != nudge_seen) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				idle_rounds = 0;
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		} else {
 			sleep_us(1000);
 		}
 		if (!link_wanted) {
 			break;
+		}
+		{
+			uint32_t nudge_now = __atomic_load_n(&link_nudge_seq, __ATOMIC_ACQUIRE);
+
+			if (nudge_now != nudge_seen) {
+				nudge_seen = nudge_now;
+				active = true;
+			}
 		}
 		{
 			uint32_t db_before = doorbell.glink + doorbell.smp2p;
@@ -3903,7 +3945,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_unlock(&qrtr_calling);
 		if (active || __atomic_load_n(&link_sync_waiters, __ATOMIC_ACQUIRE) != 0u || (!audio_up && !gpr_up)) {
 			idle_rounds = 0;
-		} else if (idle_rounds < 16u) {
+		} else if (idle_rounds < LINK_DEEP_IDLE_ROUNDS) {
 			idle_rounds++;
 		}
 	}

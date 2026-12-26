@@ -157,6 +157,7 @@ static void
 three_keys(void)
 {
 	phone("phone-cmd");
+	CHECK(POLL_MS == 16 && POLL_IDLE_MS == 100, "poll cadence: active=%d ms idle=%d ms", POLL_MS, POLL_IDLE_MS);
 	boot_args = "buttons=1";
 	hakios_buttons_init();
 	WAIT_FOR(logged("step 5: watching power volume-up volume-down"), 3000);
@@ -358,6 +359,7 @@ one_look_is_not_a_press(void)
 	};
 
 	phone("phone-cmd");
+	CHECK(POLL_MS == 16 && POLL_IDLE_MS == 100, "poll cadence: active=%d ms idle=%d ms", POLL_MS, POLL_IDLE_MS);
 	boot_args = "buttons=1";
 	hakios_buttons_init();
 	WAIT_FOR(logged("step 5: watching power volume-up volume-down"), 3000);

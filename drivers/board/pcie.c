@@ -1504,8 +1504,12 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 
 	/* Step 8: DW Root Port DBI configuration (regions >= 0x40000000 MUST use ml_io_map_unmappable) */
 	say("pcie: step 8: DW Root Port DBI configuration (target Gen%u)\n", target_gen);
-	dbi_base = ml_io_map_unmappable(b->pcie.dbi, 0x1000u, VM_WIMG_IO);
-	atu_base = ml_io_map_unmappable(b->pcie.atu, 0x1000u, VM_WIMG_IO);
+	if (!dbi_base) {
+		dbi_base = ml_io_map_unmappable(b->pcie.dbi, 0x1000u, VM_WIMG_IO);
+	}
+	if (!atu_base) {
+		atu_base = ml_io_map_unmappable(b->pcie.atu, 0x1000u, VM_WIMG_IO);
+	}
 	if (!dbi_base || !atu_base) {
 		say("pcie: failed to map DBI (%#x) or iATU (%#x)\n", b->pcie.dbi, b->pcie.atu);
 		return -13;
@@ -1638,7 +1642,9 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 	}
 	__atomic_store_n(&atu0_enabled, true, __ATOMIC_RELEASE);
 
-	cfg_base = ml_io_map_unmappable(b->pcie.cfg, 0x100000u, VM_WIMG_IO);
+	if (!cfg_base) {
+		cfg_base = ml_io_map_unmappable(b->pcie.cfg, 0x100000u, VM_WIMG_IO);
+	}
 	if (!cfg_base) {
 		say("pcie: failed to map CFG0 (%#x)\n", b->pcie.cfg);
 		return -18;
@@ -1775,7 +1781,9 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 	}
 
 	/* Map BAR0 and read MHI/BHI registers with strict bounds check */
-	bar0_base = ml_io_map_unmappable((vm_offset_t)bar0_phys, (vm_size_t)bar0_size, VM_WIMG_IO);
+	if (!bar0_base) {
+		bar0_base = ml_io_map_unmappable((vm_offset_t)bar0_phys, (vm_size_t)bar0_size, VM_WIMG_IO);
+	}
 	if (!bar0_base) {
 		say("pcie: failed to map BAR0 (%#llx/%#llx)\n",
 		    (unsigned long long)bar0_phys, (unsigned long long)bar0_size);
@@ -1992,6 +2000,16 @@ pcie_thread(__unused void *arg, __unused wait_result_t wait_result)
 
 	rc = pcie_bringup(mode, gen, physeq, do_rails, ant_rail, do_wcal, stop_after, keep_up, qdss,
 	    rddm_mode, rddm_segs);
+	/* Clean single-retry on transient WCN7861 MHI bring-up timeout (rc=-27) after full rollback. */
+	if (rc == -27 && stop_after == 0u && !__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE)) {
+		say("pcie: MHI bring-up failed (rc=-27); rolling back cleanly and retrying once\n");
+		pcie_teardown(false);
+		sleep_ms(200);
+		if (!__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE)) {
+			rc = pcie_bringup(mode, gen, physeq, do_rails, ant_rail, do_wcal, stop_after, keep_up, qdss,
+			    rddm_mode, rddm_segs);
+		}
+	}
 	if (rc > 0) {
 		say("pcie: stopped cleanly after step %u (pcie_stop=%u); quiescing\n", stop_after, stop_after);
 		pcie_teardown(false);

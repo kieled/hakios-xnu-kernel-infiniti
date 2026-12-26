@@ -102,6 +102,7 @@ static LCK_GRP_DECLARE(sound_lock_group, "hakios-sound");
 static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
 
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+static uint32_t sound_idle_pause = 1;   /* boot-arg sound_idle_pause=0: keep submitting silent 20 ms periods while idle */
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
 
@@ -1905,11 +1906,15 @@ play(uint32_t ms, bool amplifiers)
 #define RING_FRAMES             32768           /* 0.68 s; a power of two, the indices run on and wrap */
 #define SILENCE                 8               /* samples no larger than this are silence (as board/audio.c's) */
 #define QUIET_BEFORE_OFF_US     3000000ull
+#define RESUME_LEAD_PERIODS     4u              /* 80 ms silent lead-in on resume so amps power up before first audio frame */
+#define WATCH_IDLE_WAIT_MS      250u            /* idle watcher poll cadence (wakes immediately on last_sound_us) */
 
 static int16_t ring[RING_FRAMES * 2];
 static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
 static volatile uint64_t last_sound_us;         /* when the latest write that was not silence came */
+static volatile uint32_t sound_seq;             /* monotonic non-silent write counter (guards pause-entry drain) */
 static volatile bool feeder_runs, watcher_runs;
+static volatile bool feeder_paused;             /* true while feeder_thread pauses silent GPR submission */
 static uint64_t fed_frames, silent_frames, darwin_frames, dropped_frames;
 static volatile bool cut_off;                   /* the amplifiers given up on: none of Darwin's sound goes to the DSP */
 static volatile uint32_t darwin_peak;              /* the largest sample since the amplifiers last started */
@@ -1918,8 +1923,34 @@ static volatile uint32_t darwin_peak;              /* the largest sample since t
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
 {
-	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
+	uint32_t head, room, taken;
 	bool sound = false;
+
+	/*
+	 * While feeder_thread is paused in silence, scan incoming frames first so pure-silence
+	 * writes do not fill ring[] with stale zeros ahead of the next real audio burst.
+	 */
+	if (__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE)) {
+		for (uint32_t i = 0; i < count; i++) {
+			int16_t left = frames[2 * i], right = frames[2 * i + 1];
+			uint32_t l = left < 0 ? (uint32_t)-(int32_t)left : (uint32_t)left;
+			uint32_t r = right < 0 ? (uint32_t)-(int32_t)right : (uint32_t)right;
+
+			if (l > SILENCE || r > SILENCE) {
+				sound = true;
+				break;
+			}
+		}
+		if (!sound) {
+			darwin_frames += count;
+			return count;
+		}
+		sound = false;
+	}
+
+	head = __atomic_load_n(&ring_head, __ATOMIC_RELAXED);
+	room = RING_FRAMES - (head - __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE));
+	taken = count < room ? count : room;
 
 	for (uint32_t i = 0; i < taken; i++) {
 		int16_t left = frames[2 * i], right = frames[2 * i + 1];
@@ -1932,12 +1963,15 @@ darwin_sink(const int16_t *frames, uint32_t count)
 			darwin_peak = l > r ? l : r;
 		}
 	}
-	OSMemoryBarrier();
-	ring_head = head + taken;
 	darwin_frames += taken;
 	if (sound) {
-		last_sound_us = now_us();
+		__atomic_store_n(&last_sound_us, now_us(), __ATOMIC_RELEASE);
+		__atomic_add_fetch(&sound_seq, 1u, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&ring_head, head + taken, __ATOMIC_SEQ_CST);
 		thread_wakeup((event_t)&last_sound_us);
+		thread_wakeup((event_t)&returned);
+	} else {
+		__atomic_store_n(&ring_head, head + taken, __ATOMIC_RELEASE);
 	}
 	return taken;
 }
@@ -1982,17 +2016,17 @@ static void
 period_fill_darwin(unsigned period)
 {
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
-	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
+	uint32_t tail = __atomic_load_n(&ring_tail, __ATOMIC_RELAXED);
+	uint32_t available = __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE) - tail;
+	uint32_t n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
 	uint32_t kept = cut_off ? 0 : n;
 
-	OSMemoryBarrier();
 	for (uint32_t i = 0; i < kept; i++) {
 		samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
 		samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
 	}
 	bzero(samples + 2 * kept, (PERIOD_FRAMES - kept) * 4);
-	OSMemoryBarrier();
-	ring_tail = tail + n;
+	__atomic_store_n(&ring_tail, tail + n, __ATOMIC_RELEASE);
 	/* the guard, on every period, silence too: its filter and its averages go on (board/guard.c) */
 	hakios_guard_process(samples, PERIOD_FRAMES);
 	/*
@@ -2014,9 +2048,68 @@ period_fill_darwin(unsigned period)
 	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
 }
 
+/* Fill one period with silence through the guard without consuming Darwin's ring (used for resume lead-in). */
+static void
+period_fill_silent_leadin(unsigned period)
+{
+	int16_t *samples = (int16_t *)(buffer + 4096 * period);
+
+	bzero(samples, PERIOD_BYTES);
+	hakios_guard_process(samples, PERIOD_FRAMES);
+	silent_frames += PERIOD_FRAMES;
+	guard_periods++;
+	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+}
+
+static bool
+feeder_should_pause(uint64_t now)
+{
+	uint64_t sounded;
+
+	if (sound_idle_pause == 0 || guard_on) {
+		return false;
+	}
+	sounded = __atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE);
+	if (sounded > now) {
+		sounded = now;
+	}
+	if (sounded != 0 && now - sounded <= QUIET_BEFORE_OFF_US) {
+		return false;
+	}
+	return true;
+}
+
+static bool
+feeder_try_enter_pause(uint32_t seq0)
+{
+	__atomic_store_n(&feeder_paused, true, __ATOMIC_SEQ_CST);
+	uint32_t head = __atomic_load_n(&ring_head, __ATOMIC_SEQ_CST);
+	uint32_t seq1 = __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE);
+
+	if (seq1 == seq0 && feeder_should_pause(now_us())) {
+		__atomic_store_n(&ring_tail, head, __ATOMIC_RELEASE);
+		return true;
+	}
+	__atomic_store_n(&feeder_paused, false, __ATOMIC_RELEASE);
+	return false;
+}
+
+static uint32_t
+mask_popcount(uint32_t m)
+{
+	uint32_t n = 0;
+
+	while (m != 0) {
+		n += m & 1u;
+		m >>= 1;
+	}
+	return n;
+}
+
 static void
 feeder_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	const uint32_t all_periods = (1u << PERIODS) - 1u;
 	uint32_t sent = 0, failed = 0;
 	/*
 	 * The periods whose write could not be sent (the link found no room at the DSP for five seconds, say): the DSP
@@ -2025,8 +2118,16 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 	 * would ever come back to be written: silence until the run ends.
 	 */
 	uint32_t unsent = 0;
+	/*
+	 * Periods returned by the DSP while paused in silence (sound_idle_pause=1). They remain host-owned
+	 * with zero in-flight GPR traffic until darwin_sink() wakes the feeder on the first non-silent write.
+	 */
+	uint32_t parked = 0;
+	bool was_on = false;
 
 	returned = 0;
+	__atomic_store_n(&sound_seq, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&feeder_paused, false, __ATOMIC_RELEASE);
 	for (unsigned p = 0; p < PERIODS; p++) {
 		period_fill_darwin(p);
 		if (period_write(p)) {
@@ -2038,7 +2139,8 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	while (!stopping) {
 		uint32_t back = returned, due;
-		static bool was_on;
+		uint32_t seq0;
+		bool pause_now;
 
 		if (guard_on && !was_on) {
 			guard_say("", true);    /* (what it did to the silence meanwhile is of no interest) */
@@ -2053,8 +2155,73 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		if (back != 0) {
 			OSBitAndAtomic(~back, &returned);
 		}
+		seq0 = __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE);
+		pause_now = (unsent == 0) && feeder_should_pause(now_us());
+		if (pause_now) {
+			parked = (parked | back) & all_periods;
+			if (!__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE)) {
+				if (!feeder_try_enter_pause(seq0)) {
+					continue;
+				}
+			}
+			assert_wait_timeout((event_t)&returned, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+			if (stopping || returned != 0 ||
+			    __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE) != seq0 ||
+			    !feeder_should_pause(now_us())) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			continue;
+		}
+
+		/* Active or resuming from idle pause. */
+		if (__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&feeder_paused, false, __ATOMIC_RELEASE);
+			/*
+			 * On resume from an empty or shallow DSP queue, pre-queue silent lead-in periods
+			 * (RESUME_LEAD_PERIODS = 80 ms) WITHOUT draining ring[], so the amplifiers finish
+			 * powering on before the first real audio period reaches them and no silent gap is
+			 * inserted between consecutive Darwin periods.
+			 */
+			uint32_t avail_mask = (back | parked) & all_periods;
+			uint32_t in_flight = PERIODS - mask_popcount((avail_mask | unsent) & all_periods);
+			uint32_t lead_need = in_flight < RESUME_LEAD_PERIODS ? RESUME_LEAD_PERIODS - in_flight : 0u;
+
+			for (unsigned p = 0; p < PERIODS && lead_need > 0u; p++) {
+				if (avail_mask & (1u << p)) {
+					period_fill_silent_leadin(p);
+					if (period_write(p)) {
+						sent++;
+						back &= ~(1u << p);
+						parked &= ~(1u << p);
+						lead_need--;
+					} else {
+						failed++;
+						unsent |= 1u << p;
+						back &= ~(1u << p);
+						parked &= ~(1u << p);
+						break;
+					}
+				}
+			}
+		}
+
 		/* (filled anew also when it is one that could not be sent: not Darwin's sound of long ago, nor any once given up on) */
-		due = (back | unsent) & ((1u << PERIODS) - 1);
+		due = (back | unsent) & all_periods;
+		/* If we still hold parked periods and Darwin already buffered >= 1 full period, promote them with real audio. */
+		if (parked != 0) {
+			uint32_t queued = __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE) -
+			    __atomic_load_n(&ring_tail, __ATOMIC_RELAXED);
+
+			for (unsigned p = 0; p < PERIODS && queued >= PERIOD_FRAMES; p++) {
+				if (parked & (1u << p)) {
+					due |= 1u << p;
+					parked &= ~(1u << p);
+					queued -= PERIOD_FRAMES;
+				}
+			}
+		}
 		for (unsigned p = 0; p < PERIODS; p++) {
 			if (due & 1u << p) {
 				period_fill_darwin(p);
@@ -2078,6 +2245,7 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 	}
+	__atomic_store_n(&feeder_paused, false, __ATOMIC_RELEASE);
 	say("sound: the feeder stops: %u periods written (%u could not be sent), %u given back (%u with an error), %u underflows; "
 	    "from Darwin %llu frames came, %llu went to the DSP, %llu were dropped (the amplifiers given up on), %llu of silence "
 	    "filled in\n", sent, failed, written_done, write_errors, underflows, darwin_frames, fed_frames, dropped_frames, silent_frames);
@@ -2251,7 +2419,7 @@ watch(void)
 			}
 		}
 		{
-			uint32_t wait_ms = (on || given_up) ? 20u : 100u;
+			uint32_t wait_ms = (on || given_up) ? 20u : WATCH_IDLE_WAIT_MS;
 
 			assert_wait_timeout((event_t)&last_sound_us, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
 			if (stopping || (!on && !given_up && !muted && last_sound_us > sounded)) {
@@ -2528,6 +2696,7 @@ hakios_sound_dsp_up(void)
 	}
 	/* boot-arg sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) */
 	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
+	PE_parse_boot_argn("sound_idle_pause", &sound_idle_pause, sizeof(sound_idle_pause));
 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
 	if (gain > HAKIOS_GUARD_MAX_GAIN) {

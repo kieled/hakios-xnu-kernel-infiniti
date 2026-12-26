@@ -107,4 +107,79 @@ th_backlight_cap(uint32_t step, uint32_t most, uint32_t lowest)
 	return 1000 - (1000 - lowest) * step / most;
 }
 
+/*
+ * Recommended-core mask when parking Prime cores (those without l2_access_penalty): keeps every
+ * non-Prime (Perf/small) core and ALWAYS preserves XNU logical boot CPU 0 (bit 0) so the boot
+ * processor is never excluded from the recommended mask (under bootcpu=2 CPU 0 is Perf, so all
+ * Prime cores park; under bootcpu=6 CPU 0 is Prime, so only secondary Prime cores park).
+ * Returns 0 when Prime parking is a no-op (homogeneous topology, no non-Prime cores, or keeping
+ * CPU 0 leaves all cores recommended).
+ */
+static inline uint32_t
+th_prime_park_mask(uint32_t all_mask, uint32_t small_mask)
+{
+	uint32_t park_mask;
+
+	if (all_mask == 0u || small_mask == 0u || small_mask == all_mask) {
+		return 0u;
+	}
+	park_mask = (small_mask | (all_mask & 1u)) & all_mask;
+	if (park_mask == 0u || park_mask == all_mask) {
+		return 0u;
+	}
+	return park_mask;
+}
+
+/*
+ * Adaptive idle Prime-core parking state machine (boot-arg park_prime_idle=1, park_small=0).
+ *   - Park after PRIME_IDLE_CALM_TICKS (32 ticks, ~256 ms) with Prime cluster max busy < 15%,
+ *     aggregate busy < 120%, and neither touch nor frame UI movement.
+ *   - Instant unpark on touch_moving || total_busy >= 140% || any Perf core busy >= 85%.
+ *   - Clean 120..139% aggregate deadband prevents park/unpark oscillation.
+ *   - While screen_off is true, resets idle state so HAKIOS_PRIME_PARK_SCREEN_OFF owns parking
+ *     and screen wake unparks immediately without a stale idle hold.
+ */
+#define PRIME_IDLE_CALM_TICKS           32u
+#define PRIME_IDLE_MAX_PRIME_BUSY       15u
+#define PRIME_IDLE_MAX_TOTAL_BUSY       120u
+#define PRIME_IDLE_UNPARK_TOTAL_BUSY    140u
+#define PRIME_IDLE_UNPARK_PERF_BUSY     85u
+
+struct prime_idle_state {
+	uint32_t calm_ticks;
+	bool parked;
+};
+
+static inline bool
+prime_idle_step(struct prime_idle_state *st, uint32_t prime_max_busy, uint32_t perf_max_busy,
+    uint32_t total_busy, bool touch_moving, bool frame_moving, bool screen_off)
+{
+	if (screen_off) {
+		st->calm_ticks = 0u;
+		st->parked = false;
+		return false;
+	}
+	if (st->parked) {
+		if (touch_moving || total_busy >= PRIME_IDLE_UNPARK_TOTAL_BUSY ||
+		    perf_max_busy >= PRIME_IDLE_UNPARK_PERF_BUSY) {
+			st->parked = false;
+			st->calm_ticks = 0u;
+		}
+		return st->parked;
+	}
+	if (!touch_moving && !frame_moving &&
+	    prime_max_busy < PRIME_IDLE_MAX_PRIME_BUSY &&
+	    total_busy < PRIME_IDLE_MAX_TOTAL_BUSY) {
+		if (st->calm_ticks < PRIME_IDLE_CALM_TICKS) {
+			st->calm_ticks++;
+		}
+		if (st->calm_ticks >= PRIME_IDLE_CALM_TICKS) {
+			st->parked = true;
+		}
+	} else {
+		st->calm_ticks = 0u;
+	}
+	return st->parked;
+}
+
 #endif /* _HAKIOS_THERMAL_CORE_H */

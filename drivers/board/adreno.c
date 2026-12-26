@@ -7782,14 +7782,45 @@ gen8_set_perf_level(uint32_t perf_idx)
 }
 
 #define GPU_GOV_MS                16u
-#define GPU_GOV_IDLE_MS           600u
-#define GPU_GOV_BOOST_MS          200u
-#define GPU_GOV_BOOST_IDX         11u   /* 646 MHz on SM8850 Bin 1 */
-#define GPU_GOV_WAKE_IDX          9u    /* 500 MHz on wake from idle_sleep */
-#define GPU_GOV_DOWN_HYST         8u    /* 8 ticks (~128 ms at 16 ms) before stepping down */
-#define GPU_GOV_THERMAL_START     7u    /* ~35% of 20: begin GPU thermal capping alongside CPU braking */
-#define GPU_GOV_THERMAL_CRIT      18u   /* critical thermal: allow dropping below active floor */
-#define GPU_GOV_THERMAL_FLOOR_IDX 8u    /* 461 MHz active floor while th_s < GPU_GOV_THERMAL_CRIT */
+#define GPU_GOV_IDLE_MS           250u
+#define GPU_GOV_BOOST_MS          120u
+#define GPU_GOV_BOOST_KHZ         580000u /* ~578 MHz (idx 10 on SM8850 Bin 1) */
+#define GPU_GOV_BOOST_IDX         10u     /* fallback when profile speeds are unavailable */
+#define GPU_GOV_WAKE_KHZ          425000u /* ~422 MHz (idx 7 on SM8850 Bin 1) on wake from idle_sleep */
+#define GPU_GOV_WAKE_IDX          7u      /* fallback when profile speeds are unavailable */
+#define GPU_GOV_DOWN_HYST         4u      /* 4 ticks (~64 ms at 16 ms) before stepping down */
+#define GPU_GOV_THERMAL_START     5u      /* ~25% of 20: begin GPU thermal capping alongside CPU braking */
+#define GPU_GOV_THERMAL_CRIT      18u     /* critical thermal: allow dropping below active floor */
+#define GPU_GOV_THERMAL_FLOOR_KHZ 385000u /* ~382 MHz (idx 6 on SM8850 Bin 1) active floor while th_s < crit */
+#define GPU_GOV_THERMAL_FLOOR_IDX 6u      /* fallback when profile speeds are unavailable */
+
+static uint32_t
+gpu_gov_idx_for_khz(const struct adreno_board_profile *p, uint32_t target_khz, uint32_t fallback_idx)
+{
+	uint32_t best = 0u;
+	bool has_nonzero = false;
+
+	if (p == NULL || p->speed_count <= 1u) {
+		return fallback_idx > 0u ? fallback_idx : 1u;
+	}
+	uint32_t top = p->speed_count - 1u;
+
+	for (uint32_t i = 1u; i <= top; i++) {
+		uint32_t khz = p->speeds[i].khz;
+
+		if (khz == 0u) {
+			continue;
+		}
+		has_nonzero = true;
+		if (khz <= target_khz) {
+			best = i;
+		}
+	}
+	if (!has_nonzero) {
+		return MIN(top, MAX(1u, fallback_idx));
+	}
+	return best != 0u ? best : 1u;
+}
 
 void hakios_gpu_boost(void);
 
@@ -7803,9 +7834,9 @@ hakios_gpu_boost(void)
 }
 
 /*
- * Compute the thermal-capped GPU OPP ceiling. Begin stepping the GPU ceiling down smoothly at ~35%
- * of th_of (step 7 of 20, or step 4 of 11 when narrowed by scmi_max/scmi_prime_max) down to an
- * active floor at idx 8 (~461 MHz on SM8850 Bin 1), lifting that floor below critical thermal
+ * Compute the thermal-capped GPU OPP ceiling. Begin stepping the GPU ceiling down smoothly at ~25%
+ * of th_of (step 5 of 20, or step 3 of 11 when narrowed by scmi_max/scmi_prime_max) down to an
+ * active floor at idx 6 (~382 MHz on SM8850 Bin 1), lifting that floor below critical thermal
  * (step >= 18 when th_of >= 20, or ~90% when th_of < 20).
  */
 static uint32_t
@@ -7815,19 +7846,21 @@ gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, uint32_t 
 
 	if (th_of != 0) {
 		uint32_t start = th_of >= 20u ? GPU_GOV_THERMAL_START :
-		    MIN(th_of, MAX(1u, (th_of * 35u + 50u) / 100u));
+		    MIN(th_of, MAX(1u, (th_of * 25u + 50u) / 100u));
 		uint32_t crit = th_of >= 20u ? GPU_GOV_THERMAL_CRIT :
 		    MIN(th_of, MAX(start + 1u, (th_of * 90u + 50u) / 100u));
 
 		if (th_s >= start) {
 			uint32_t eff_s = MIN(th_s, th_of);
+			uint32_t floor_ref = gpu_gov_idx_for_khz(gpu_profile, GPU_GOV_THERMAL_FLOOR_KHZ,
+			    GPU_GOV_THERMAL_FLOOR_IDX);
 			uint32_t floor_idx = th_s >= crit ? min_idx :
-			    MIN(max_idx, MAX(min_idx, GPU_GOV_THERMAL_FLOOR_IDX));
+			    MIN(max_idx, MAX(min_idx, floor_ref));
 
 			if (th_of >= start) {
 				uint32_t num = eff_s - (start - 1u);
 				uint32_t den = th_of - (start - 1u);
-				uint32_t drop = (max_idx - min_idx) * num / den;
+				uint32_t drop = ((max_idx - min_idx) * num + den / 2u) / den;
 
 				cap = max_idx > min_idx + drop ? max_idx - drop : min_idx;
 			} else {
@@ -7851,9 +7884,9 @@ gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, uint32_t 
 }
 
 static uint32_t
-gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t raw_busy, uint32_t ewma_busy,
-    uint32_t dsub, bool active_now, bool idle_expired, bool boost_active, bool woke_from_idle,
-    uint32_t *down_ticks, uint32_t *high_ticks)
+gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wake_idx, uint32_t boost_idx,
+    uint32_t raw_busy, uint32_t ewma_busy, uint32_t dsub, bool active_now, bool idle_expired,
+    bool boost_active, bool woke_from_idle, uint32_t *down_ticks, uint32_t *high_ticks)
 {
 	uint32_t target = cur;
 	uint32_t eff_busy = MAX(raw_busy, ewma_busy);
@@ -7863,7 +7896,7 @@ gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t ra
 		*down_ticks = 0;
 		*high_ticks = 0;
 	} else if (woke_from_idle && (active_now || dsub != 0)) {
-		uint32_t wake_target = MIN(cap, MAX(min_idx, GPU_GOV_WAKE_IDX));
+		uint32_t wake_target = MIN(cap, MAX(min_idx, wake_idx));
 
 		target = MAX(cur, wake_target);
 		*down_ticks = 0;
@@ -7900,7 +7933,7 @@ gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t ra
 		}
 	}
 	if (boost_active) {
-		uint32_t boost_target = MIN(cap, MAX(min_idx, GPU_GOV_BOOST_IDX));
+		uint32_t boost_target = MIN(cap, MAX(min_idx, boost_idx));
 
 		if (target < boost_target) {
 			target = boost_target;
@@ -7921,6 +7954,8 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const uint32_t min_idx = gpu_profile->default_speed;
 	const uint32_t max_idx = MAX(min_idx, gpu_gov_max_idx);
+	const uint32_t wake_idx = gpu_gov_idx_for_khz(gpu_profile, GPU_GOV_WAKE_KHZ, GPU_GOV_WAKE_IDX);
+	const uint32_t boost_idx = gpu_gov_idx_for_khz(gpu_profile, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_IDX);
 	uint64_t prev_ticks = os_atomic_load(&gpu_total_ticks, relaxed);
 	uint64_t prev_sample_us = 0, gpu_active_since_us = 0, init_ns = 0;
 	uint32_t prev_seq = os_atomic_load(&gpu_submit_seq, acquire);
@@ -8038,8 +8073,8 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		bool idle_expired = last_sub == 0 || idle_ns >= (uint64_t)GPU_GOV_IDLE_MS * NSEC_PER_MSEC;
 
 		cap = gpu_gov_compute_cap(min_idx, max_idx, th_s, th_of, th_g);
-		target = gpu_gov_compute_target(min_idx, cap, cur, raw_busy_pct, ewma_busy, dsub, active_now,
-		    idle_expired, boost_active, woke_from_idle, &down_ticks, &high_ticks);
+		target = gpu_gov_compute_target(min_idx, cap, cur, wake_idx, boost_idx, raw_busy_pct, ewma_busy,
+		    dsub, active_now, idle_expired, boost_active, woke_from_idle, &down_ticks, &high_ticks);
 		if (target != cur) {
 			if (!gen8_set_perf_level(target)) {
 				if (++failures >= 3u) {

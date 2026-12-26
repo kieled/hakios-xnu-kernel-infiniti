@@ -12,6 +12,7 @@ extern "C" {
 
 #include <pexpert/arm64/board_config.h>
 #include <kern/cpu_number.h>        /* boot_cpu_id: the boot processor's number (arm_init()) */
+#include "../../bsd/dev/board/board.h"
 }
 #include <machine/machine_routines.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -158,6 +159,7 @@ GenericARMCPU::initCPU(bool boot)
  * On the processor itself, at the end of processor_exit() (cpu_sleep()): it is to stop, for good or until the system
  * wakes. The boot processor comes here only when the system sleeps (IOCPUSleepKernel(), the last processor to go): it
  * sleeps in osfmk/arm64/psci_smp.c and goes from there the way Apple's take on waking (arm_init_cpu()).
+ * Full-SoC S3 sleep entry is gated upstream by s3SleepAllowed() via hakios_cpus_ready (IOPMrootDomain.cpp).
  */
 void
 GenericARMCPU::quiesceCPU(void)
@@ -247,6 +249,24 @@ GenericARMPE::probe(IOService * provider, SInt32 * score)
  */
 static GenericARMCPU * gCPUs[MAX_CPUS];
 
+/*
+ * Full-SoC S3 sleep (IOCPUSleepKernel -> quiesceCPU -> psci_smp_sleep_boot_cpu):
+ * allow_s3_sleep=0|1 gates full-SoC S3 sleep entry via hakios_cpus_ready (IOPMrootDomain):
+ * defaults to 0 on SM8850 (screen_stays_on=0 uses safe display-off WFI/PC-C3 idle sleep) and
+ * 1 on all other SoCs (preserving syssleep=1).
+ */
+static bool
+s3SleepAllowed(void)
+{
+	const struct hakios_board * board = hakios_board();
+	const bool is_sm8850 = board != NULL && board->soc != NULL &&
+	    (strcmp(board->soc, "sm8850") == 0 || strcmp(board->soc, "SM8850") == 0);
+	uint32_t allow = is_sm8850 ? 0u : 1u;
+
+	(void)PE_parse_boot_argn("allow_s3_sleep", &allow, sizeof(allow));
+	return allow != 0u;
+}
+
 static void
 cpusReady(thread_call_param_t, thread_call_param_t)
 {
@@ -265,10 +285,12 @@ cpusReady(thread_call_param_t, thread_call_param_t)
 
 	looks++;
 	if (running == topology) {
+		const bool allow_s3 = s3SleepAllowed();
+
 		ml_cpu_init_completed();
-		hakios_cpus_ready = true;
-		snprintf(line, sizeof(line), "GenericARMPE: all %u processors are running (%s): the scheduler is told\n", topology,
-		    states);
+		hakios_cpus_ready = allow_s3;
+		snprintf(line, sizeof(line), "GenericARMPE: all %u processors are running (%s): the scheduler is told%s\n", topology,
+		    states, allow_s3 ? "" : " (full-SoC S3 sleep gated; allow_s3_sleep=1 to enable)");
 		loader_log_line(line);
 		return;
 	}

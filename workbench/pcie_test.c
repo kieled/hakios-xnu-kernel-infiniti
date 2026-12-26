@@ -721,6 +721,7 @@ static unsigned mhi_quiesce_seq, mhi_quiesce_smmu_seq;
 static bool wifi_start_scan_only;
 static struct hakios_pcie_ep last_ep;
 static bool fault_mhi_start, fault_wlfw_start, fault_wifi_start;
+static unsigned fault_mhi_start_fail_count;
 static bool freeze_in_wifi_stop, freeze_in_mhi_stop, cancel_in_mhi_start;
 static bool wait_quiesce_in_wifi_stop;
 static volatile bool wifi_stop_entered;
@@ -735,6 +736,10 @@ peach_mhi_start(const struct hakios_pcie_ep *ep)
 	}
 	if (cancel_in_mhi_start && quiesce_req_ptr != NULL) {
 		__atomic_store_n(quiesce_req_ptr, true, __ATOMIC_RELEASE);
+	}
+	if (fault_mhi_start_fail_count > 0u) {
+		fault_mhi_start_fail_count--;
+		return false;
 	}
 	return !fault_mhi_start;
 }
@@ -1082,6 +1087,7 @@ static const char *const scenarios[] = {
 	"wifi1_station_and_quiesce",
 	"pcie6_explicit_keep0",
 	"fault_wifi_start_rollback",
+	"mhi_retry_once_on_rc27",
 	"quiesce_shared_rails",
 	"quiesce_bt_coex",
 	"quiesce_loader_return",
@@ -1489,6 +1495,29 @@ main(int argc, char **argv)
 		CHECK(wifi_stop_seq < wlfw_stop_seq && wlfw_stop_seq < mhi_stop_seq &&
 		    mhi_stop_seq < mhi_quiesce_seq && mhi_quiesce_seq < perst_quiesce_low_seq &&
 		    perst_quiesce_low_seq < mhi_quiesce_smmu_seq, "rollback followed strict teardown order");
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	/* Test Group 5j: transient MHI CMD_START rc=-27 triggers clean rollback + single retry */
+	} else if (!strcmp(scenario, "mhi_retry_once_on_rc27")) {
+		fake_delay_divisor = 50u;
+		mock_amss_present = true;
+		fault_mhi_start_fail_count = 1u;
+		boot_args = "wifi=1";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 4000, "mhi_retry_once_on_rc27 finished");
+		CHECK(pcie_result == 0, "transient MHI rc=-27 recovered on retry (rc=%d)", pcie_result);
+		CHECK(mhi_start_calls == 2u && wlfw_start_calls == 1u && wifi_start_calls == 1u,
+		    "MHI tried twice, WLFW/Wi-Fi started once (mhi=%u wlfw=%u wifi=%u)",
+		    mhi_start_calls, wlfw_start_calls, wifi_start_calls);
+		CHECK(mhi_stop_calls == 1u && mhi_free_calls == 1u,
+		    "first attempt rolled back MHI cleanly (stop=%u free=%u)", mhi_stop_calls, mhi_free_calls);
+		CHECK(logged("MHI bring-up failed (rc=-27); rolling back cleanly and retrying once"),
+		    "logged clean rc=-27 retry:\n%s", log_text);
+		in_return = true;
+		hakios_pcie_quiesce();
+		in_return = false;
+		CHECK(lock_at_return == 0u, "ZERO locks during loader_return quiesce");
 		check_shared_rails_never_violated();
 		check_common_invariants();
 

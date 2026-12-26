@@ -1259,6 +1259,185 @@ tfa_startup_and_volume_guard(void)
 	pthread_join(thread, NULL);
 }
 
+/*
+ * Silent idle GPR/APR feeder pause (sound_idle_pause=1 default) and clean resume:
+ * - When quiet for > QUIET_BEFORE_OFF_US and amps/guard are off, feeder parks returned periods
+ *   instead of sending continuous silent 20 ms writes at 50 Hz.
+ * - Pure silence writes from Darwin while paused are dropped without filling ring[] or waking DSP.
+ * - First non-silent write immediately wakes feeder_thread, which queues RESUME_LEAD_PERIODS (4)
+ *   silent lead-in periods first (preserving real frames in ring[]) and then feeds real audio.
+ * - sound_idle_pause=0 disables pausing and restores continuous silent feeding.
+ */
+static void
+silent_idle_pause_and_resume(void)
+{
+	static int16_t periods[PERIODS * 4096 / 2] __attribute__((aligned(4096)));
+	const int16_t quiet[4] = { 0, 0, 4, -4 };
+	const int16_t loud[4] = { 1200, -1200, 1500, -1500 };
+	thread_t thread;
+
+	buffer = (vm_offset_t)periods;
+	CHECK(WATCH_IDLE_WAIT_MS == 250u && sound_idle_pause == 1u,
+	    "WATCH_IDLE_WAIT_MS=%u sound_idle_pause=%u", WATCH_IDLE_WAIT_MS, sound_idle_pause);
+
+	/* Pure helper checks */
+	guard_on = false;
+	last_sound_us = 0;
+	CHECK(feeder_should_pause(now_us()), "pauses when silent and guard_on=false");
+	guard_on = true;
+	CHECK(!feeder_should_pause(now_us()), "never pauses while guard_on=true");
+	guard_on = false;
+	last_sound_us = now_us();
+	CHECK(!feeder_should_pause(last_sound_us), "never pauses with recent sound");
+	sound_idle_pause = 0u;
+	CHECK(!feeder_should_pause(last_sound_us + QUIET_BEFORE_OFF_US + 1000000ull),
+	    "sound_idle_pause=0 disables silent pause");
+	sound_idle_pause = 1u;
+
+	/* Start feeder while silent: initial PERIODS are sent, then once DSP returns them they stay parked */
+	last_sound_us = 0;
+	writes_sent = 0;
+	feeder_runs = true;
+	CHECK(kernel_thread_start(feeder_thread, NULL, &thread) == KERN_SUCCESS, "feeder started");
+	thread_deallocate(thread);
+	WAIT_FOR(writes_sent == PERIODS, 2000);
+	CHECK(writes_sent == PERIODS, "initial %u periods primed (sent=%u)", PERIODS, writes_sent);
+
+	/* Simulate DSP returning all PERIODS buffers -> feeder must park them and enter feeder_paused */
+	__atomic_or_fetch(&returned, (1u << PERIODS) - 1u, __ATOMIC_ACQ_REL);
+	thread_wakeup((event_t)&returned);
+	WAIT_FOR(__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE), 2000);
+	CHECK(__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE), "feeder entered paused state on sustained silence");
+	usleep(50000);
+	CHECK(writes_sent == PERIODS, "zero extra silent writes while paused (sent=%u)", writes_sent);
+
+	/* Pure silence from Darwin while paused must NOT fill ring[] or wake the feeder */
+	CHECK(darwin_sink(quiet, 2) == 2 && ring_head == ring_tail &&
+	    __atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE),
+	    "silent darwin_sink write dropped cleanly while paused");
+
+	/* First non-silent Darwin write wakes feeder immediately: queues 4 silent lead-in periods + 1 audio period */
+	fed_frames = 0;
+	CHECK(darwin_sink(loud, 2) == 2 && ring_head - ring_tail == 2u, "loud frames buffered in ring");
+	WAIT_FOR(!__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE) && writes_sent >= PERIODS + RESUME_LEAD_PERIODS, 2000);
+	CHECK(!__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE), "feeder exited paused state on non-silent audio");
+	/* Lead-in silent periods must NOT have consumed our 2 real frames yet (until ring reaches PERIOD_FRAMES or DSP returns a lead-in period) */
+	CHECK(writes_sent == PERIODS + RESUME_LEAD_PERIODS && fed_frames == 0u && ring_head - ring_tail == 2u,
+	    "queued %u silent lead-in periods preserving real audio frames (sent=%u fed=%llu ring=%u)",
+	    RESUME_LEAD_PERIODS, writes_sent, (unsigned long long)fed_frames, ring_head - ring_tail);
+
+	/* Returning one lead-in period lets feeder drain the buffered real audio frames */
+	__atomic_or_fetch(&returned, 1u, __ATOMIC_ACQ_REL);
+	thread_wakeup((event_t)&returned);
+	WAIT_FOR(fed_frames == 2u, 2000);
+	CHECK(fed_frames == 2u && writes_sent == PERIODS + RESUME_LEAD_PERIODS + 1u,
+	    "real audio frames drained on next period after lead-in (fed=%llu sent=%u)",
+	    (unsigned long long)fed_frames, writes_sent);
+
+	stopping = true;
+	thread_wakeup((event_t)&returned);
+	WAIT_FOR(!feeder_runs, 2000);
+	CHECK(!feeder_runs, "feeder stopped cleanly");
+}
+
+/*
+ * Pause-entry race regression: a non-silent darwin_sink() write arriving concurrently while
+ * feeder_thread is entering pause MUST bump sound_seq before publishing ring_head so pause-entry
+ * drain aborts without advancing ring_tail, preserving 100% of real audio frames.
+ */
+static void
+pause_entry_race_preserves_audio(void)
+{
+	static int16_t periods[PERIODS * 4096 / 2] __attribute__((aligned(4096)));
+	const int16_t quiet[8] = { 0, 0, 2, -2, 0, 0, 4, -4 };
+	const int16_t loud[8] = { 1200, -1200, 1500, -1500, 1800, -1800, 2100, -2100 };
+	thread_t thread;
+
+	buffer = (vm_offset_t)periods;
+	guard_on = false;
+	sound_idle_pause = 1u;
+	__atomic_store_n(&last_sound_us, 0ull, __ATOMIC_RELEASE);
+	__atomic_store_n(&sound_seq, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&ring_head, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&ring_tail, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&feeder_paused, false, __ATOMIC_RELEASE);
+
+	/* 1. Deterministic pause-entry race: non-silent write arrives between seq0 snapshot and drain check */
+	CHECK(darwin_sink(quiet, 4) == 4 && __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE) == 0u,
+	    "silent write does not advance sound_seq");
+	uint32_t seq0 = __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE);
+	CHECK(feeder_should_pause(now_us()), "feeder eligible to pause before concurrent non-silent write");
+	CHECK(darwin_sink(loud, 4) == 4, "concurrent non-silent write enters ring");
+	CHECK(__atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE) == seq0 + 1u,
+	    "non-silent write incremented sound_seq (%u -> %u)", seq0, __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE));
+	CHECK(!feeder_try_enter_pause(seq0), "pause entry aborts when non-silent write raced");
+	CHECK(!__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE) == 8u,
+	    "zero frames discarded on concurrent non-silent write (paused=%u tail=%u head=%u)",
+	    __atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE));
+
+	/* Even if last_sound_us were stale/0 (clock skew), sound_seq mismatch still prevents draining real frames */
+	__atomic_store_n(&last_sound_us, 0ull, __ATOMIC_RELEASE);
+	CHECK(!feeder_try_enter_pause(seq0), "sound_seq mismatch alone aborts pause-entry drain");
+	CHECK(!__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE) == 0u,
+	    "ring_tail still untouched under stale last_sound_us");
+
+	/* 2. Pure silent write (sound_seq unchanged) DOES drain cleanly when entering pause */
+	__atomic_store_n(&ring_tail, __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+	uint32_t seq_quiet = __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE);
+	CHECK(darwin_sink(quiet, 4) == 4 && __atomic_load_n(&sound_seq, __ATOMIC_ACQUIRE) == seq_quiet,
+	    "silent frames queued without bumping sound_seq");
+	CHECK(feeder_try_enter_pause(seq_quiet), "pure silence enters pause cleanly");
+	CHECK(__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE) == __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE),
+	    "silent frames drained on clean pause entry");
+
+	/* 3. Concurrent multi-threaded pause-entry cycles with feeder_thread: zero real audio frames lost */
+	__atomic_store_n(&feeder_paused, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&ring_head, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&ring_tail, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_sound_us, 0ull, __ATOMIC_RELEASE);
+	fed_frames = 0;
+	writes_sent = 0;
+	stopping = false;
+	feeder_runs = true;
+	CHECK(kernel_thread_start(feeder_thread, NULL, &thread) == KERN_SUCCESS, "feeder started for race stress");
+	thread_deallocate(thread);
+	WAIT_FOR(writes_sent == PERIODS, 2000);
+
+	uint64_t total_loud = 0;
+	for (unsigned iter = 0; iter < 25; iter++) {
+		/* Force feeder toward pause entry, then race a non-silent darwin_sink() write against it */
+		__atomic_store_n(&last_sound_us, 0ull, __ATOMIC_RELEASE);
+		__atomic_or_fetch(&returned, (1u << PERIODS) - 1u, __ATOMIC_ACQ_REL);
+		thread_wakeup((event_t)&returned);
+		if (iter % 2 == 0) {
+			usleep(200);
+		}
+		uint32_t wrote = darwin_sink(loud, 4);
+		CHECK(wrote == 4u, "iter %u wrote 4 loud frames", iter);
+		total_loud += wrote;
+
+		/* Wait until feeder is active and return a period to drain the newly written loud frames */
+		WAIT_FOR(!__atomic_load_n(&feeder_paused, __ATOMIC_ACQUIRE), 1000);
+		__atomic_or_fetch(&returned, 1u, __ATOMIC_ACQ_REL);
+		thread_wakeup((event_t)&returned);
+		WAIT_FOR(fed_frames >= total_loud, 1000);
+		CHECK(fed_frames == total_loud,
+		    "iter %u: zero loud frames discarded (fed=%llu expected=%llu)",
+		    iter, (unsigned long long)fed_frames, (unsigned long long)total_loud);
+	}
+
+	stopping = true;
+	thread_wakeup((event_t)&returned);
+	WAIT_FOR(!feeder_runs, 2000);
+	CHECK(!feeder_runs, "feeder stopped cleanly after race stress");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1282,6 +1461,8 @@ main(int argc, char **argv)
 		{ "gpr_graph_and_stream", gpr_graph_and_stream, 1 },
 		{ "gpr_fallback_teardown_and_smmu", gpr_fallback_teardown_and_smmu, 1 },
 		{ "tfa_startup_and_volume_guard", tfa_startup_and_volume_guard, 1 },
+		{ "silent_idle_pause_and_resume", silent_idle_pause_and_resume, 1 },
+		{ "pause_entry_race_preserves_audio", pause_entry_race_preserves_audio, 1 },
 	};
 	char name[64];
 	const char *colon;

@@ -516,6 +516,23 @@ bool hakios_display_colour(const int64_t matrix[9]);
 /* Serialize CTL_FLUSH read-modify-write between DSPP PCC (backlight.c) and pipe flip (MiniIOMobileFramebuffer.cpp). */
 void hakios_display_ctl_flush_or(volatile uint32_t *ctl_flush_reg, uint32_t bits);
 
+/* Lock-free accessor: true iff the display backlight is currently dark (hw.backlight.power == 0 / apply_dark active). */
+bool hakios_backlight_is_off(void);
+
+/*
+ * Unified Prime-core parking arbitration (drivers/board/thermal.c, single owner of the scheduler's
+ * recommended-core mask when park_small == 0). Callers vote with one of these reason bits; Prime cores
+ * stay parked while any reason bit is set, and logical CPU 0 is never omitted from the mask.
+ */
+enum {
+	HAKIOS_PRIME_PARK_THERMAL    = 1u << 0,
+	HAKIOS_PRIME_PARK_LOW_POWER  = 1u << 1,
+	HAKIOS_PRIME_PARK_SCREEN_OFF = 1u << 2,
+	HAKIOS_PRIME_PARK_IDLE       = 1u << 3,
+};
+bool hakios_prime_park_vote(uint32_t reason, bool want_park);
+uint32_t hakios_prime_park_reasons(void);
+
 /* True while bt_uart.c is pulsing BT_EN or downloading Peri/BT firmware (shared WCN7861 Wi-Fi coex). */
 bool hakios_bt_uart_busy(void);
 

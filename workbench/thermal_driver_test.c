@@ -36,6 +36,8 @@ static unsigned same_again;             /* writes of the row a group already had
 static unsigned between[2][16];         /* a sensor caught between two readings: this many reads in a row give none */
 static unsigned asked[2][16];
 static volatile uint32_t cap = 1000;
+static volatile bool fake_backlight_off;
+bool hakios_backlight_is_off(void) { return fake_backlight_off; }
 
 /* the frequency table: 300 MHz (alternate source), then multiples of 19.2 MHz, then the last again */
 static const uint32_t table_mult[ROWS] = { 0, 30, 40, 53, 65, 78, 89, 94, 100 };   /* 576 ... 1920 MHz */
@@ -929,6 +931,129 @@ low_power_mode(void)
 	    "prime cores unparked when low_power=0 and guard=0: rec=%#x log=%s", fake_recommended_cores, log_text);
 }
 
+/* Unified Prime-park arbitration: bootcpu=2 vs bootcpu=6 (never drops CPU 0!), multi-reason OR,
+ * screen-off parking/wake, and park_small=1 safety */
+static void
+prime_park_arbitration_and_bootcpu_safety(void)
+{
+	/* 1. bootcpu=2 topology (CPU 0..3 Perf = 0x0f, CPU 4..5 Prime = 0x30): both Prime cores park safely */
+	phone(500);
+	fake_cores = 6;
+	fake_small_cores = 0x0fu;
+	fake_recommended_cores = 0x3fu;
+	boot_args = "thermal=2 th_period_ms=100 park_small=0 low_power_steps=3";
+	hakios_thermal_init();
+	CHECK(hakios_prime_park_reasons() == 0u && fake_recommended_cores == 0x3fu,
+	    "starts unparked: reasons=%#x rec=%#x", hakios_prime_park_reasons(), fake_recommended_cores);
+
+	/* Screen-off immediately parks Prime cores via backlight hook */
+	fake_backlight_off = true;
+	hakios_thermal_backlight_changed(true);
+	CHECK(fake_recommended_cores == 0x0fu && (hakios_prime_park_reasons() & HAKIOS_PRIME_PARK_SCREEN_OFF),
+	    "bootcpu=2 screen-off parks Prime 0x30 (rec=%#x reasons=%#x)",
+	    fake_recommended_cores, hakios_prime_park_reasons());
+
+	/* Overlapping IDLE + LOW_POWER votes: clearing IDLE and SCREEN_OFF keeps parked while LOW_POWER holds */
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, true), "IDLE joins park");
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_LOW_POWER, true), "LOW_POWER joins park");
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, false), "clearing IDLE stays parked");
+	fake_backlight_off = false;
+	hakios_thermal_backlight_changed(false);
+	CHECK(fake_recommended_cores == 0x0fu && hakios_prime_park_reasons() == HAKIOS_PRIME_PARK_LOW_POWER,
+	    "screen wake stays parked while LOW_POWER holds: rec=%#x reasons=%#x",
+	    fake_recommended_cores, hakios_prime_park_reasons());
+	/* Clearing final reason immediately unparks all 6 cores */
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_LOW_POWER, false) && fake_recommended_cores == 0x3fu,
+	    "clearing final reason unparks to 0x3f: rec=%#x", fake_recommended_cores);
+
+	/* Polling path in th_thread also observes hakios_backlight_is_off() directly */
+	fake_backlight_off = true;
+	EVENTUALLY(fake_recommended_cores == 0x0fu, 2000, "th_thread observes screen_off: rec=%#x", fake_recommended_cores);
+	fake_backlight_off = false;
+	EVENTUALLY(fake_recommended_cores == 0x3fu, 2000, "th_thread unparks on screen wake: rec=%#x", fake_recommended_cores);
+
+	/* 2. bootcpu=6 topology (CPU 0..1 Prime, CPU 2..5 Perf = 0x3c): NEVER omits boot CPU 0 (bit 0)! */
+	fake_cores = 6;
+	fake_small_cores = 0x3cu;
+	fake_recommended_cores = 0x3fu;
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, true), "bootcpu=6 parks secondary Prime");
+	CHECK(fake_recommended_cores == 0x3du && (fake_recommended_cores & 1u) != 0u,
+	    "bootcpu=6 keeps CPU 0 (bit 0) + Perf 2..5, parks only CPU 1: rec=%#x", fake_recommended_cores);
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, false) && fake_recommended_cores == 0x3fu,
+	    "bootcpu=6 unparks cleanly to 0x3f: rec=%#x", fake_recommended_cores);
+
+	/* 3. Single Prime at CPU 0 (0x0e Perf, 0x01 Prime): keeping CPU 0 leaves all cores -> safe no-op */
+	fake_cores = 4;
+	fake_small_cores = 0x0eu;
+	fake_recommended_cores = 0x0fu;
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, true) && fake_recommended_cores == 0x0fu,
+	    "single Prime at CPU 0 is a no-op (CPU 0 never dropped): rec=%#x", fake_recommended_cores);
+	(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, false);
+}
+
+/* When park_small=1 (legacy cpufreq ownership), hakios_prime_park_vote never touches recommended cores */
+static void
+prime_park_disabled_with_park_small(void)
+{
+	phone(500);
+	fake_cores = 6;
+	fake_small_cores = 0x0fu;
+	fake_recommended_cores = 0x30u;         /* cpufreq parked small cores */
+	boot_args = "thermal=2 th_period_ms=100 park_small=1";
+	hakios_thermal_init();
+	fake_backlight_off = true;
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, true), "park_small=1 refuses prime park");
+	CHECK(fake_recommended_cores == 0x30u, "recommended cores untouched under park_small=1: rec=%#x",
+	    fake_recommended_cores);
+}
+
+/* hakios_thermal_quiesce() must unconditionally clear all prime-park reason bits, restore recommended_cores
+ * to all CPUs (even when scmi == true and step == 0), and reject late park votes after quiesce */
+static void
+prime_park_quiesce_clears_and_rejects_late_votes(void)
+{
+	scmi_phone(500);
+	fake_cores = 6;
+	fake_small_cores = 0x0fu;
+	fake_recommended_cores = 0x3fu;
+	boot_args = "thermal=2 th_period_ms=100 park_small=0";
+	hakios_thermal_init();
+	CHECK(scmi && get("step") == 0, "SCMI board initialized cool (scmi=%u step=%u)", scmi, get("step"));
+
+	/* Park via all four reason bits simultaneously */
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, true), "THERMAL parks prime cores");
+	guard_park_voted = true;
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_LOW_POWER, true), "LOW_POWER joins");
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, true), "SCREEN_OFF joins");
+	CHECK(hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, true), "IDLE joins");
+	CHECK(fake_recommended_cores == 0x0fu && prime_parked &&
+	    hakios_prime_park_reasons() == (HAKIOS_PRIME_PARK_THERMAL | HAKIOS_PRIME_PARK_LOW_POWER |
+	    HAKIOS_PRIME_PARK_SCREEN_OFF | HAKIOS_PRIME_PARK_IDLE),
+	    "all reasons parked: rec=%#x reasons=%#x", fake_recommended_cores, hakios_prime_park_reasons());
+
+	/* Quiesce must run BEFORE the scmi/step==0 early return, clear all masks, and unpark to all 6 CPUs */
+	hakios_thermal_quiesce();
+	CHECK(prime_park_quiesced && !prime_parked && !guard_park_voted,
+	    "quiesce latched prime_park_quiesced=%u prime_parked=%u guard_park_voted=%u",
+	    prime_park_quiesced, prime_parked, guard_park_voted);
+	CHECK(hakios_prime_park_reasons() == 0u && fake_recommended_cores == 0x3fu,
+	    "quiesce cleared all reason bits and restored all CPUs on SCMI: reasons=%#x rec=%#x",
+	    hakios_prime_park_reasons(), fake_recommended_cores);
+
+	/* Late votes from cpufreq, backlight, low_power, or thermal thread must be rejected */
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, true), "late IDLE vote rejected");
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, true), "late SCREEN_OFF vote rejected");
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_LOW_POWER, true), "late LOW_POWER vote rejected");
+	CHECK(!hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, true), "late THERMAL vote rejected");
+	fake_backlight_off = true;
+	hakios_thermal_backlight_changed(true);
+	low_power = 1;
+	usleep(250000);                         /* let th_thread run multiple ticks after quiesce */
+	CHECK(hakios_prime_park_reasons() == 0u && !prime_parked && fake_recommended_cores == 0x3fu,
+	    "late votes and polling never re-park after quiesce: reasons=%#x parked=%u rec=%#x",
+	    hakios_prime_park_reasons(), prime_parked, fake_recommended_cores);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -945,6 +1070,9 @@ main(int argc, char **argv)
 		{ "scmi_guard_telemetry_matches_min", scmi_guard_telemetry_matches_min },
 		{ "scmi_guard_large_limits_no_wrap", scmi_guard_large_limits_no_wrap },
 		{ "low_power_mode", low_power_mode },
+		{ "prime_park_arbitration_and_bootcpu_safety", prime_park_arbitration_and_bootcpu_safety },
+		{ "prime_park_disabled_with_park_small", prime_park_disabled_with_park_small },
+		{ "prime_park_quiesce_clears_and_rejects_late_votes", prime_park_quiesce_clears_and_rejects_late_votes },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
 	};

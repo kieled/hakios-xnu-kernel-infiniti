@@ -58,6 +58,15 @@ synaptics_sleep_ms(uint32_t ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+void hakios_synaptics_backlight_changed(bool off);
+void
+hakios_synaptics_backlight_changed(bool off)
+{
+	if (!off) {
+		thread_wakeup((event_t)&sleep_event);
+	}
+}
+
 /* ---- pins (TLMM) ------------------------------------------------------------------------------- */
 
 #define TLMM_PHYS               (hakios_board()->pins.tlmm)
@@ -516,7 +525,7 @@ tcm_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 static uint8_t tcm_tx[TCM_BUF_MAX], tcm_rx[TCM_BUF_MAX], tcm_cont[TCM_BUF_MAX];
 static uint32_t flip, spi_hz = 10000000, trace;
 static uint32_t panel_x, panel_y;
-static struct { bool down; uint32_t x, y; } contact[SYNAPTICS_CONTACTS];
+static struct synaptics_contact_state contact[SYNAPTICS_CONTACTS];
 static struct { uint32_t polls, reports, bad, spi_fail, positions; } seen;
 
 /*
@@ -766,33 +775,19 @@ synaptics_probe(void)
 }
 
 static void
+synaptics_emit_touch(void *ctx __unused, uint32_t kind, uint32_t id, uint32_t x, uint32_t y)
+{
+	if (kind == HAKIOS_TOUCH_DOWN && trace && seen.positions < 40) {
+		printf("synaptics: finger %u DOWN at %u,%u\n", id, x, y);
+	}
+	hakios_touch_post((uint16_t)kind, (uint8_t)id, (uint16_t)x, (uint16_t)y);
+}
+
+static void
 synaptics_dispatch(const struct synaptics_contact parsed[SYNAPTICS_CONTACTS])
 {
-	for (uint32_t id = 0; id < SYNAPTICS_CONTACTS; id++) {
-		if (!parsed[id].active) {
-			if (contact[id].down) {
-				hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
-				contact[id].down = false;
-			}
-			continue;
-		}
-		uint32_t x = parsed[id].x;
-		uint32_t y = parsed[id].y;
-		if (flip & 1) { x = 65535 - x; }
-		if (flip & 2) { y = 65535 - y; }
-		if (!contact[id].down) {
-			if (trace && seen.positions < 40) {
-				printf("synaptics: finger %u DOWN at %u,%u\n", id, x, y);
-			}
-			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
-		} else if (contact[id].x != x || contact[id].y != y) {
-			hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
-		}
-		contact[id].down = true;
-		contact[id].x = x;
-		contact[id].y = y;
-		seen.positions++;
-	}
+	seen.positions += synaptics_dispatch_contacts(contact, parsed, flip, hakios_backlight_is_off(),
+	    HAKIOS_TOUCH_DOWN, HAKIOS_TOUCH_MOVE, HAKIOS_TOUCH_UP, synaptics_emit_touch, NULL);
 }
 
 static void
@@ -986,11 +981,6 @@ synaptics_done(void)
 
 #define SYNAPTICS_LIFT_US               250000
 #define SYNAPTICS_TROUBLE_FORGOTTEN_US  (60 * 1000000ull)
-#define SYNAPTICS_ACTIVE_PERIOD_US      4152u           /* ~240.8 Hz (2x 120.42 Hz panel) fixed-deadline cadence during/after touch */
-#define SYNAPTICS_IDLE_PERIOD_US        20000u          /* 50 Hz warm-idle GPIO158 polling (1..5 s without touch) */
-#define SYNAPTICS_DEEP_IDLE_PERIOD_US   50000u          /* 20 Hz deep-idle GPIO158 polling (>= 5 s without touch) */
-#define SYNAPTICS_RECENT_TOUCH_US       1000000ull      /* stay at 240.8 Hz for 1000 ms after last touch activity */
-#define SYNAPTICS_DEEP_IDLE_US          5000000ull      /* drop to 20 Hz after 5 s without touch activity */
 #define SYNAPTICS_MAX_DRAIN_PER_TICK    4u              /* bounded multi-report drain while PIN_INT remains low */
 #define SYNAPTICS_ACTIVE_SAFETY_US      500000ull       /* infrequent safety SPI poll while finger down w/o IRQ */
 #define SYNAPTICS_IDLE_SAFETY_US        2000000ull      /* infrequent safety SPI poll when idle (0.5 Hz) */
@@ -1141,7 +1131,7 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	synaptics_done();
-	printf("synaptics: touchscreen ready, %ux%u, %u contacts; polling 240.8 Hz active / 50 Hz warm-idle / 20 Hz deep-idle\n",
+	printf("synaptics: touchscreen ready, %ux%u, %u contacts; polling 240.8 Hz active / 50 Hz warm-idle / 20 Hz deep-idle / 10 Hz screen-off\n",
 	    panel_x, panel_y, SYNAPTICS_CONTACTS);
 
 	uint64_t active_period_abs, idle_period_abs, deep_idle_period_abs;
@@ -1155,10 +1145,32 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 	last_spi_poll_us = start_us;
 	last_stats_us = start_us;
 
-	bool fast_mode = true;
+	bool fast_mode = true, was_dark = false;
 	uint64_t next_deadline = mach_absolute_time();
 
 	while (synaptics_begin()) {
+		if (hakios_backlight_is_off()) {
+			if (!was_dark) {
+				synaptics_release();
+				was_dark = true;
+				fast_mode = false;
+			}
+			synaptics_done();
+			if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+				break;
+			}
+			synaptics_sleep_ms(SYNAPTICS_DARK_PERIOD_US / 1000u);
+			continue;
+		}
+		if (was_dark) {
+			uint64_t wake_us = now_us();
+
+			was_dark = false;
+			last_touch_us = wake_us;
+			last_spi_poll_us = wake_us;
+			next_deadline = mach_absolute_time();
+			fast_mode = false;
+		}
 		bool touched_or_active = false;
 
 		if (!synaptics_poll(&touched_or_active)) {
@@ -1175,14 +1187,14 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 			    seen.polls, seen.reports, seen.bad, seen.spi_fail, seen.positions,
 			    gpio_get(PIN_INT) ? "high" : "low");
 		}
-		bool want_fast = touched_or_active || (now - last_touch_us < SYNAPTICS_RECENT_TOUCH_US);
-		bool deep_idle = !want_fast && (now - last_touch_us >= SYNAPTICS_DEEP_IDLE_US);
+		uint64_t idle_us = now >= last_touch_us ? (now - last_touch_us) : 0ull;
+		uint32_t period_us = synaptics_poll_period_us(false, touched_or_active, idle_us);
 		synaptics_done();
 
 		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 			break;
 		}
-		if (want_fast) {
+		if (period_us == SYNAPTICS_ACTIVE_PERIOD_US) {
 			uint64_t cur = mach_absolute_time();
 
 			if (!fast_mode || next_deadline + active_period_abs <= cur) {
@@ -1194,7 +1206,8 @@ synaptics_thread(__unused void *parameter, __unused wait_result_t result)
 			clock_delay_until(next_deadline);
 		} else {
 			fast_mode = false;
-			next_deadline = mach_absolute_time() + (deep_idle ? deep_idle_period_abs : idle_period_abs);
+			next_deadline = mach_absolute_time() +
+			    (period_us == SYNAPTICS_DEEP_IDLE_PERIOD_US ? deep_idle_period_abs : idle_period_abs);
 			clock_delay_until(next_deadline);
 		}
 	}
@@ -1244,6 +1257,7 @@ void
 hakios_synaptics_quiesce(void)
 {
 	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&sleep_event);
 	for (unsigned i = 0; i < 100 && __atomic_load_n(&busy, __ATOMIC_SEQ_CST); i++) {
 		spin_us(1000);
 	}

@@ -49,6 +49,7 @@
  * melvincarroz/ios-hyper.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -291,12 +292,16 @@ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to
 static int poke;
 
 /*
- * Thermal guard & Low Power Mode (ported from melvincarroz/ios-hyper):
+ * Thermal guard, unified Prime-core parking arbitration, and Low Power Mode:
  *   - Independent 0..9 step guard (default 82/74/100 C, boot-args th_guard=1, th_gtrip, th_gclear)
- *     that caps GPU/SCMI ceilings and parks prime cores (when park_small=0) at step >= 2 for at
- *     least TH_GUARD_PARK_S (20 s).
+ *     that caps GPU/SCMI ceilings and votes HAKIOS_PRIME_PARK_THERMAL at step >= 2 for at least
+ *     TH_GUARD_PARK_S (20 s).
  *   - Low Power Mode (sysctl kern.hakios.low_power, written by components/power/sb_lowpower.c):
- *     forces at least low_power_steps (default 3) and parks prime cores while enabled.
+ *     forces at least low_power_steps (default 3) and votes HAKIOS_PRIME_PARK_LOW_POWER.
+ *   - Display-off sleep (hakios_backlight_is_off()): votes HAKIOS_PRIME_PARK_SCREEN_OFF.
+ *   - Adaptive idle Prime parking (cpufreq.c, boot-arg park_prime_idle=1): votes HAKIOS_PRIME_PARK_IDLE.
+ * All Prime-core recommended-core mask updates go through hakios_prime_park_vote() under prime_park_lock
+ * (single owner when park_small == 0) using th_prime_park_mask(), which never omits logical CPU 0.
  */
 #define TH_GUARD_MOST           9u
 #define TH_GUARD_PARK           2u
@@ -304,12 +309,20 @@ static int poke;
 static struct th_policy guard_policy = { 820, 740, 1000 };
 static uint32_t guard_on = 1;                   /* boot-arg th_guard (default 1) */
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
-static bool guard_may_park, guard_parked;
+static bool guard_may_park, guard_park_voted;
 static uint64_t guard_parked_at;
 
 static uint32_t low_power_steps = 3;            /* boot-arg low_power_steps (default 3) */
 static volatile uint32_t low_power;
 static bool low_power_was;
+
+static LCK_GRP_DECLARE(prime_park_lock_group, "thermal-park");
+static LCK_MTX_DECLARE(prime_park_lock, &prime_park_lock_group);
+static bool prime_park_inited;
+static bool prime_park_allowed;
+static bool prime_park_quiesced;
+static uint32_t prime_park_reasons_mask;
+static bool prime_parked;
 
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 
@@ -321,28 +334,110 @@ hakios_thermal_guard(void)
 	return low_power ? MAX(guard, MIN(low_power_steps, TH_GUARD_MOST)) : guard;
 }
 
-/* park or unpark prime cores (those without l2_access_penalty) via scheduler recommended-core mask */
 static void
-guard_park(bool park)
+prime_park_init_locked(void)
 {
-	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t small = 0, all = 0;
+	uint32_t park_small = 1;
 
-	if (topology == NULL) {
+	if (prime_park_inited) {
 		return;
 	}
-	for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
-		uint32_t bit = 1u << i;
+	/* (with cpufreq.c's park_small on, cpufreq owns the scheduler's recommended-core mask) */
+	(void)PE_parse_boot_argn("park_small", &park_small, sizeof(park_small));
+	prime_park_allowed = park_small == 0;
+	prime_park_inited = true;
+}
 
-		all |= bit;
-		small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
+/*
+ * Single owner of Prime-core recommended-core mask arbitration (when park_small == 0).
+ * Safe to call before hakios_thermal_init() (e.g. from cpufreq.c or backlight.c).
+ */
+bool
+hakios_prime_park_vote(uint32_t reason, bool want_park)
+{
+	const ml_topology_info_t *topology;
+	uint32_t small = 0, all = 0, park_mask = 0;
+	bool should_park, result;
+
+	lck_mtx_lock(&prime_park_lock);
+	if (prime_park_quiesced) {
+		lck_mtx_unlock(&prime_park_lock);
+		return false;
 	}
-	if (!guard_may_park || small == 0 || small == all || park == guard_parked) {
-		return;
+	prime_park_init_locked();
+	if (want_park) {
+		prime_park_reasons_mask |= reason;
+	} else {
+		prime_park_reasons_mask &= ~reason;
 	}
-	sched_perfcontrol_update_recommended_cores(park ? small : all);
-	guard_parked = park;
-	say("thermal: the guard: the prime cores (%#x) %s\n", all & ~small, park ? "parked" : "back");
+	topology = ml_get_topology_info();
+	if (topology != NULL) {
+		for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+			uint32_t bit = 1u << i;
+
+			all |= bit;
+			small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
+		}
+		park_mask = th_prime_park_mask(all, small);
+	}
+	should_park = prime_park_allowed && park_mask != 0u && prime_park_reasons_mask != 0u;
+	if (should_park != prime_parked) {
+		uint32_t next_mask = should_park ? park_mask : all;
+
+		sched_perfcontrol_update_recommended_cores(next_mask);
+		prime_parked = should_park;
+		if ((reason & ~HAKIOS_PRIME_PARK_IDLE) != 0u) {
+			say("thermal: prime cores (%#x) %s (reasons %#x, mask %#x)\n",
+			    all & ~park_mask, should_park ? "parked" : "back",
+			    prime_park_reasons_mask, next_mask);
+		}
+	}
+	result = prime_parked;
+	lck_mtx_unlock(&prime_park_lock);
+	return result;
+}
+
+static void
+prime_park_quiesce(void)
+{
+	lck_mtx_lock(&prime_park_lock);
+	prime_park_quiesced = true;
+	prime_park_reasons_mask = 0u;
+	guard_park_voted = false;
+	if (prime_parked) {
+		const ml_topology_info_t *topology = ml_get_topology_info();
+		uint32_t all = 0u;
+
+		if (topology != NULL) {
+			for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+				all |= 1u << i;
+			}
+		}
+		if (all != 0u) {
+			sched_perfcontrol_update_recommended_cores(all);
+		}
+		prime_parked = false;
+	}
+	lck_mtx_unlock(&prime_park_lock);
+}
+
+uint32_t
+hakios_prime_park_reasons(void)
+{
+	uint32_t reasons;
+
+	lck_mtx_lock(&prime_park_lock);
+	reasons = prime_park_reasons_mask;
+	lck_mtx_unlock(&prime_park_lock);
+	return reasons;
+}
+
+void hakios_thermal_backlight_changed(bool off);
+void
+hakios_thermal_backlight_changed(bool off)
+{
+	(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, off);
+	wakeup(&poke);
 }
 
 static void
@@ -350,12 +445,13 @@ guard_unpark_when_due(void)
 {
 	uint64_t ns = 0;
 
-	if (!guard_parked || low_power) {
+	if (!guard_park_voted) {
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
 	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
-		guard_park(false);
+		guard_park_voted = false;
+		(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, false);
 	}
 }
 
@@ -370,11 +466,13 @@ low_power_look(void)
 	low_power_was = on;
 	say("thermal: Low Power Mode %s: the processors and the GPU held back %u steps at least\n", on ? "on" : "off",
 	    on ? MIN(low_power_steps, TH_GUARD_MOST) : 0);
-	if (on) {
-		guard_park(true);
-	} else if (guard == 0) {
-		guard_park(false);
-	}
+	(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_LOW_POWER, on);
+}
+
+static void
+screen_off_look(void)
+{
+	(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, hakios_backlight_is_off());
 }
 
 static void
@@ -383,6 +481,7 @@ guard_look(int32_t t, unsigned silent)
 	uint32_t next;
 
 	low_power_look();
+	screen_off_look();
 	if (!guard_on) {
 		return;
 	}
@@ -396,10 +495,11 @@ guard_look(int32_t t, unsigned silent)
 	guard = next;
 	say("thermal: the guard: %d tenths C: step %u of %u\n", t, next, TH_GUARD_MOST);
 	if (next >= TH_GUARD_PARK) {
-		if (!guard_parked) {
+		if (!guard_park_voted) {
 			guard_parked_at = mach_absolute_time();
+			guard_park_voted = true;
 		}
-		guard_park(true);
+		(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_THERMAL, true);
 	} else if (next == 0) {
 		guard_unpark_when_due();
 	}
@@ -546,6 +646,10 @@ hakios_thermal_init(void)
 	thread_t thread;
 	int32_t value;
 
+	lck_mtx_lock(&prime_park_lock);
+	prime_park_quiesced = false;
+	lck_mtx_unlock(&prime_park_lock);
+
 	PE_parse_boot_argn("thermal", &mode, sizeof(mode));
 	if (mode == 0) {
 		return;
@@ -624,13 +728,12 @@ hakios_thermal_init(void)
 		}
 	}
 	{
-		uint32_t park_small = 1;
-
-		/* (with cpufreq.c's park_small on, cpufreq owns the scheduler's recommended-core mask) */
-		(void)PE_parse_boot_argn("park_small", &park_small, sizeof(park_small));
+		lck_mtx_lock(&prime_park_lock);
+		prime_park_init_locked();
+		guard_may_park = prime_park_allowed;
+		lck_mtx_unlock(&prime_park_lock);
 		(void)PE_parse_boot_argn("th_guard", &guard_on, sizeof(guard_on));
 		(void)PE_parse_boot_argn("low_power_steps", &low_power_steps, sizeof(low_power_steps));
-		guard_may_park = park_small == 0;
 		{
 			uint32_t gtrip = (uint32_t)guard_policy.trip, gclear = (uint32_t)guard_policy.clear;
 
@@ -663,6 +766,7 @@ hakios_thermal_init(void)
 void
 hakios_thermal_quiesce(void)
 {
+	prime_park_quiesce();
 	/* SCMI: nothing is asked here -- hakios_scmi_perf_quiesce(), called after this, asks each domain back to the level
 	 * it was found at, held back or not */
 	if (mode < 2 || step == 0 || scmi) {

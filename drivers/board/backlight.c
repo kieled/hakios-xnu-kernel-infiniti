@@ -188,6 +188,7 @@ bl_choose(void)
 static volatile uint32_t user_level = 600;      /* the slider */
 static volatile uint32_t automatic;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
+static volatile uint32_t bl_off;                /* 1 while apply_dark() is active and power == 0 */
 static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel may show while the phone is hot */
 static volatile int32_t auto_offset;            /* the user's move of the curve */
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
@@ -209,6 +210,41 @@ bl_poke(void)
 {
 	pokes++;
 	thread_wakeup(&poke);
+}
+
+#if !defined(FAKEKERNEL_H)
+void hakios_thermal_backlight_changed(bool off);
+__attribute__((weak)) void
+hakios_thermal_backlight_changed(bool off __unused)
+{
+}
+
+void hakios_cpufreq_backlight_changed(bool off);
+__attribute__((weak)) void
+hakios_cpufreq_backlight_changed(bool off __unused)
+{
+}
+
+void hakios_synaptics_backlight_changed(bool off);
+__attribute__((weak)) void
+hakios_synaptics_backlight_changed(bool off __unused)
+{
+}
+#endif
+
+static void
+bl_set_off(bool off)
+{
+	uint32_t next = off ? 1u : 0u;
+	uint32_t prev = __atomic_exchange_n(&bl_off, next, __ATOMIC_ACQ_REL);
+
+	if (prev != next) {
+#if !defined(FAKEKERNEL_H)
+		hakios_thermal_backlight_changed(off);
+		hakios_cpufreq_backlight_changed(off);
+		hakios_synaptics_backlight_changed(off);
+#endif
+	}
 }
 
 /* ---- backend dcs: a Qualcomm DSI controller (dsi_ctrl_reg.h, dsi_ctrl_hw_cmn.c of Linux's SDE driver) --- */
@@ -546,7 +582,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * middle of a turn is not seen as two different things in it (the change pokes the thread,
 		 * and the next turn sees it).
 		 */
-		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
+		uint32_t seen = pokes, on = __atomic_load_n(&power, __ATOMIC_ACQUIRE), cap = thermal_cap, lux = ambient_mlx, goal, want;
 		bool by_hand = automatic == 0;
 
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
@@ -554,6 +590,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
 				dark = apply_dark();
+			}
+			if (dark && __atomic_load_n(&power, __ATOMIC_ACQUIRE) == 0u) {
+				bl_set_off(true);
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
 			if (dark || broken) {
@@ -569,6 +608,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			continue;
 		}
 		dark = false;
+		bl_set_off(false);
 
 		if (by_hand) {
 			target = want;
@@ -628,6 +668,14 @@ void
 hakios_backlight_set_redraw(void (*redraw)(void))
 {
 	soft_redraw = redraw;
+}
+
+/* lock-free accessor: true iff the panel backlight is currently dark (hw.backlight.power == 0 / apply_dark active) */
+bool
+hakios_backlight_is_off(void)
+{
+	return __atomic_load_n(&bl_off, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&power, __ATOMIC_ACQUIRE) == 0u;
 }
 
 /* the thermal limiter (bsd/dev/board/thermal.c): the most the panel may show, 0 to 1000 */
@@ -696,7 +744,10 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		if (value == old) {
 			return 0;
 		}
-		power = value;
+		__atomic_store_n(&power, value, __ATOMIC_RELEASE);
+		if (value != 0u) {
+			bl_set_off(false);
+		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_source = "virtual";
 		if (value == old) {
@@ -789,6 +840,7 @@ static bool colour_gcc_cbcr_ours, colour_dispcc_cbcr_ours;
 void
 hakios_backlight_quiesce(void)
 {
+	bl_set_off(false);
 	if (profile.backend == BL_DCS && profile.raw_restore != 0) {
 		if (dcs_send(profile.raw_restore)) {
 			say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);

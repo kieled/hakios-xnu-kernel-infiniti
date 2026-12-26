@@ -3089,7 +3089,13 @@ peach_mhi_start(const struct hakios_pcie_ep *ep)
 		    num_segs, (unsigned long long)sbl_ms, (unsigned long long)amss_ms, msi_sink_word);
 	}
 
-	/* 9. Drain ER[0], start IPCR ch 20 (UL) then ch 21 (DL), then pre-queue 63 DL RX buffers. */
+	/*
+	 * 9. Settle briefly after AMSS/M0 so WCN7861 finishes arming its MHI command-ring handler
+	 *    after emitting EE_CHANGE -> AMSS (prevents intermittent CMD_START ch 20 timeout),
+	 *    drain ER[0], start IPCR ch 20 (UL) then ch 21 (DL), then pre-queue 63 DL RX buffers.
+	 */
+	(void)peach_poll_event_ring(0u);
+	sleep_ms(20);
 	(void)peach_poll_event_ring(0u);
 	if (!peach_ipcr_start_channel(&g_peach.ch_out)) {
 		return false;

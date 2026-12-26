@@ -32,6 +32,9 @@
 #include "board/peach_dp.h"
 #include "board/peach_wpa.h"
 
+static volatile bool g_fake_backlight_off;
+bool hakios_backlight_is_off(void) { return g_fake_backlight_off; }
+
 /* ---- Test assertions & logging -------------------------------------------------------------------- */
 
 static int g_failures;
@@ -518,6 +521,9 @@ struct sim_chip {
 	bool                reo_iova_monotonic;
 	uint32_t            reo_ba_tid;
 	uint32_t            reo_ba_win;
+	uint32_t            sta_ps_last_mode;
+	uint32_t            sta_ps_mode_on_seen;
+	uint32_t            sta_ps_inactivity_ms;
 	bool                reo_ba_valid;
 	uint32_t            deauth_tx_count;
 	bool                addba_resp_ok;
@@ -1341,18 +1347,38 @@ sim_handle_wmi(struct sim_chip *s, const uint8_t *pay, uint32_t len)
 		sim_send_wmi(s, evbuf, wmi_end(&wr), 1u);
 		break;
 
-	case PEACH_WMI_CMD_STA_POWERSAVE_PARAM:
+	case PEACH_WMI_CMD_STA_POWERSAVE_PARAM: {
+		uint32_t sz = 0u;
+		const uint8_t *c = wmi_find(body, body_len, PEACH_WMI_TAG_STA_PS_PARAM_CMD, &sz);
+
+		if (c && sz >= 12u) {
+			uint32_t param = wmi_get(c, 1u);
+			uint32_t val = wmi_get(c, 2u);
+
+			if (param == PEACH_WMI_STA_PS_PARAM_INACTIVITY_TIME)
+				s->sta_ps_inactivity_ms = val;
+		}
 		s->sta_ps_cmds++;
 		wmi_begin(&wr, evbuf, sizeof(evbuf), PEACH_WMI_EVT_DEBUG_MSG);
 		sim_send_wmi(s, evbuf, wmi_end(&wr), 1u);
 		break;
+	}
 
-	case PEACH_WMI_CMD_STA_POWERSAVE_MODE:
+	case PEACH_WMI_CMD_STA_POWERSAVE_MODE: {
+		uint32_t sz = 0u;
+		const uint8_t *c = wmi_find(body, body_len, PEACH_WMI_TAG_STA_PS_MODE_CMD, &sz);
+
+		if (c && sz >= 8u) {
+			s->sta_ps_last_mode = wmi_get(c, 1u);
+			if (s->sta_ps_last_mode == PEACH_WMI_STA_PS_ON)
+				s->sta_ps_mode_on_seen++;
+		}
 		s->sta_ps_cmds++;
 		sim_ord_push(s, ORD_STA_PS_MODE);
 		wmi_begin(&wr, evbuf, sizeof(evbuf), PEACH_WMI_EVT_DEBUG_MSG);
 		sim_send_wmi(s, evbuf, wmi_end(&wr), 1u);
 		break;
+	}
 
 	case PEACH_WMI_CMD_SCAN_CHAN_LIST: {
 		uint32_t sz = 0u;
@@ -3684,6 +3710,82 @@ scenario_5g_bleed_rank_and_auth_fallback(void)
 	sim_teardown();
 }
 
+/* ---- Scenario 14: 3-tier idle sleep backoff (2 -> 10 -> 25 ms) & opt-in wifi_ps=1 ----------------- */
+
+static void
+scenario_idle_sleep_backoff_and_wifi_ps(void)
+{
+	struct hakios_pcie_ep ep;
+	struct hakios_sta_scan scan;
+	struct hakios_sta_join join;
+
+	/* 1. Pure 3-tier + screen-off sleep backoff checks */
+	CHECK(peach_sta_sleep_interval_ms(false, false, 0ULL, 25u, false) == 10u &&
+	    peach_sta_sleep_interval_ms(false, false, 5000000ULL, 25u, false) == 25u,
+	    "unassociated idle backs off cleanly (10 -> 25 ms; commands wake immediately)");
+	CHECK(peach_sta_sleep_interval_ms(true, true, 0ULL, 25u, false) == 2u &&
+	    peach_sta_sleep_interval_ms(true, true, 499999ULL, 25u, false) == 2u &&
+	    peach_sta_sleep_interval_ms(true, true, 5000000ULL, 25u, true) == 2u,
+	    "sn4_active stays at 2 ms even while screen_off");
+	CHECK(peach_sta_sleep_interval_ms(true, false, 500000ULL, 25u, false) == 10u &&
+	    peach_sta_sleep_interval_ms(true, false, 1999999ULL, 25u, false) == 10u &&
+	    peach_sta_sleep_interval_ms(true, false, 1999999ULL, 25u, true) == 10u,
+	    "0.5..2 s idle uses 10 ms");
+	CHECK(peach_sta_sleep_interval_ms(true, false, 2000000ULL, 25u, false) == 25u &&
+	    peach_sta_sleep_interval_ms(true, false, 10000000ULL, 40u, false) == 40u,
+	    ">= 2 s screen-on idle uses configured deep_idle_ms");
+	CHECK(peach_sta_sleep_interval_ms(true, false, 2000000ULL, 25u, true) == 50u &&
+	    peach_sta_sleep_interval_ms(true, false, 2000000ULL, 80u, true) == 80u &&
+	    peach_sta_sleep_interval_ms(true, false, 2000000ULL, 250u, true) == 100u,
+	    ">= 2 s screen-off idle relaxes to at least 50 ms (capped at 100 ms)");
+	CHECK(peach_sta_sleep_interval_ms(true, false, 2000000ULL, 5u, false) == 10u &&
+	    peach_sta_sleep_interval_ms(true, false, 2000000ULL, 250u, false) == 100u,
+	    "deep_idle_ms clamped to 10..100 ms");
+
+	/* 2. Default wifi_ps=0 stays CAM (PEACH_WMI_STA_PS_OFF) after WPA2 join */
+	sim_setup();
+	boot_args = "";
+	memset(&ep, 0, sizeof(ep));
+	peach_wifi_attach_early_en0();
+	CHECK(peach_wifi_start(&ep, false), "peach_wifi_start (wifi_ps=0) failed");
+	CHECK(g_st->wifi_ps == 0u && g_st->wifi_idle_ms == 25u,
+	    "default wifi_ps=%u wifi_idle_ms=%u", g_st->wifi_ps, g_st->wifi_idle_ms);
+	memset(&scan, 0, sizeof(scan));
+	CHECK(g_sta_ops->scan(&scan) == 0, "scan (wifi_ps=0) failed");
+	memset(&join, 0, sizeof(join));
+	memcpy(join.ssid, "PeachSecure5G", 13u);
+	join.ssid_length = 13u;
+	join.security = HAKIOS_STA_WPA2_PSK;
+	memcpy(join.passphrase, "peach-wpa2-secret-pass", 22u);
+	join.passphrase_length = 22u;
+	CHECK(g_sta_ops->join(&join) == 0, "WPA2 join (wifi_ps=0) failed");
+	CHECK(g_sim->sta_ps_mode_on_seen == 0u && g_sim->sta_ps_last_mode == PEACH_WMI_STA_PS_OFF,
+	    "wifi_ps=0 kept STA_PS_OFF (on_seen=%u last=%u)",
+	    g_sim->sta_ps_mode_on_seen, g_sim->sta_ps_last_mode);
+	CHECK(g_sta_ops->leave() == 0, "leave (wifi_ps=0) failed");
+	peach_wifi_stop();
+	sim_teardown();
+
+	/* 3. Opt-in wifi_ps=1 enables STA powersave with 200 ms inactivity timeout AFTER WPA2 auth */
+	sim_setup();
+	boot_args = "wifi_ps=1 wifi_idle_ms=40";
+	memset(&ep, 0, sizeof(ep));
+	CHECK(peach_wifi_start(&ep, false), "peach_wifi_start (wifi_ps=1) failed");
+	CHECK(g_st->wifi_ps == 1u && g_st->wifi_idle_ms == 40u,
+	    "parsed wifi_ps=%u wifi_idle_ms=%u", g_st->wifi_ps, g_st->wifi_idle_ms);
+	memset(&scan, 0, sizeof(scan));
+	CHECK(g_sta_ops->scan(&scan) == 0, "scan (wifi_ps=1) failed");
+	CHECK(g_sta_ops->join(&join) == 0, "WPA2 join (wifi_ps=1) failed");
+	CHECK(g_sim->sta_ps_mode_on_seen == 1u && g_sim->sta_ps_last_mode == PEACH_WMI_STA_PS_ON &&
+	    g_sim->sta_ps_inactivity_ms == PEACH_STA_PS_INACTIVITY_MS,
+	    "wifi_ps=1 enabled STA_PS_ON with inactivity=%u ms (on_seen=%u last=%u)",
+	    g_sim->sta_ps_inactivity_ms, g_sim->sta_ps_mode_on_seen, g_sim->sta_ps_last_mode);
+	CHECK(g_sta_ops->leave() == 0, "leave (wifi_ps=1) failed");
+	peach_wifi_stop();
+	sim_teardown();
+	boot_args = "";
+}
+
 /* ---- Scenario runner ------------------------------------------------------------------------------ */
 
 int
@@ -3706,6 +3808,7 @@ main(int argc, char **argv)
 		{ "sn4_idle_and_activity_scaling",      scenario_sn4_idle_and_activity_scaling },
 		{ "assoc_scan_tx_drain_and_grace",      scenario_assoc_scan_tx_drain_and_grace },
 		{ "5g_bleed_rank_and_auth_fallback",    scenario_5g_bleed_rank_and_auth_fallback },
+		{ "idle_sleep_backoff_and_wifi_ps",     scenario_idle_sleep_backoff_and_wifi_ps },
 	};
 	const size_t n = sizeof(scenarios) / sizeof(scenarios[0]);
 

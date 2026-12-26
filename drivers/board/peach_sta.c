@@ -31,6 +31,7 @@
 #include <sys/board/sta.h>
 #include <sys/systm.h>
 
+#include "board.h"
 #include "cache.h"
 #include "kernel.h"
 #include "peach.h"
@@ -53,6 +54,14 @@
 #define PEACH_STA_LISTEN_INTERVAL       10u
 #define PEACH_STA_DEFAULT_DWELL_MS      110u
 #define PEACH_STA_SN4_IDLE_US           500000ULL       /* >= 500 ms zero TX/RX -> drop SN4 to 50 MB/s idle floor */
+#define PEACH_STA_DEEP_IDLE_US          2000000ULL      /* >= 2 s zero TX/RX -> relax poll to wifi_idle_ms */
+#define PEACH_STA_ACTIVE_SLEEP_MS       2u              /* 500 Hz poll while joined + SN4 active */
+#define PEACH_STA_MID_IDLE_SLEEP_MS     10u             /* 100 Hz poll while 0.5..2 s idle */
+#define PEACH_STA_DEEP_IDLE_SLEEP_MS    25u             /* default 40 Hz deep-idle poll (tunable via wifi_idle_ms) */
+#define PEACH_STA_SCREEN_OFF_SLEEP_MS   50u             /* 20 Hz relaxed poll while display off + >= 2 s idle */
+#define PEACH_STA_DEEP_IDLE_MIN_MS      10u
+#define PEACH_STA_DEEP_IDLE_MAX_MS      100u
+#define PEACH_STA_PS_INACTIVITY_MS      200u            /* conservative BMPS inactivity window when wifi_ps=1 */
 #define PEACH_STA_POST_JOIN_GRACE_US    5000000ULL      /* 5 s post-join grace to keep DHCP/ARP on home channel */
 #define PEACH_STA_GRACE_CACHE_MAX_US    30000000ULL     /* Require cached BSSes <= 30 s old for post-join grace */
 #define PEACH_STA_ASSOC_ACTIVE_DWELL_MS 40u             /* Cap active off-channel dwell while associated */
@@ -321,6 +330,10 @@ struct peach_sta_ctx {
 	/* Dynamic PCIe0 SN4 BCM scaling (active during bring-up/scan/assoc/TX/RX, idle floor after >= 500 ms quiet) */
 	bool                     sn4_active;
 	uint64_t                 last_sn4_activity_us;
+
+	/* Power-efficiency boot-arg knobs (wifi_ps=0 default CAM; wifi_idle_ms=25 default deep-idle poll) */
+	uint32_t                 wifi_ps;
+	uint32_t                 wifi_idle_ms;
 };
 
 /* ---- Global state --------------------------------------------------------------------------------- */
@@ -2807,6 +2820,20 @@ try_candidate:
 	st->last_alive_us = peach_sta_now_us(st);
 	st->joined_us = st->last_alive_us;
 
+	/* Opt-in WMI STA powersave (wifi_ps=1, default 0): enable BMPS only AFTER WPA2 4-way & peer authorization. */
+	if (st->wifi_ps != 0u) {
+		if (!peach_wmi_sta_ps_param(&st->wmi, 0u, PEACH_WMI_STA_PS_PARAM_RX_WAKE_POLICY, PEACH_WMI_STA_PS_RX_WAKE_WAKE) ||
+		    !peach_wmi_sta_ps_param(&st->wmi, 0u, PEACH_WMI_STA_PS_PARAM_TX_WAKE_THRESH, PEACH_WMI_STA_PS_TX_WAKE_ALWAYS) ||
+		    !peach_wmi_sta_ps_param(&st->wmi, 0u, PEACH_WMI_STA_PS_PARAM_PSPOLL_COUNT, PEACH_WMI_STA_PS_PSPOLL_NO_MAX) ||
+		    !peach_wmi_sta_ps_param(&st->wmi, 0u, PEACH_WMI_STA_PS_PARAM_INACTIVITY_TIME, PEACH_STA_PS_INACTIVITY_MS) ||
+		    !peach_wmi_sta_ps_mode(&st->wmi, 0u, PEACH_WMI_STA_PS_ON)) {
+			hakios_pcie_say("peach: warning: wifi_ps=1 WMI STA PS enable failed (staying CAM)\n");
+		} else {
+			hakios_pcie_say("peach: wifi_ps=1 WMI STA powersave enabled (inactivity=%ums)\n",
+			    PEACH_STA_PS_INACTIVITY_MS);
+		}
+	}
+
 	lck_mtx_lock(&peach_sta_lock);
 	st->tx_open = true;
 	lck_mtx_unlock(&peach_sta_lock);
@@ -2910,6 +2937,33 @@ peach_sta_do_power(struct peach_sta_ctx *st, bool on)
 }
 
 /* ---- Single-Owner peach-wifi Kernel Thread -------------------------------------------------------- */
+
+/*
+ * 3-tier adaptive sleep schedule for peach_wifi_thread (instant thread_wakeup on TX packets & WMI cmds):
+ *   - 2 ms while joined + SN4 active (< 500 ms since TX/RX)
+ *   - 10 ms during short idle (0.5..2 s)
+ *   - wifi_idle_ms (default 25 ms, relaxed to at least 50 ms while display is off, clamped 10..100 ms)
+ *     during sustained idle (>= 2 s)
+ */
+static uint32_t
+peach_sta_sleep_interval_ms(bool joined, bool sn4_active, uint64_t idle_us, uint32_t deep_idle_ms,
+    bool screen_off)
+{
+	if (joined && sn4_active)
+		return PEACH_STA_ACTIVE_SLEEP_MS;
+	if (idle_us >= PEACH_STA_DEEP_IDLE_US) {
+		uint32_t target = deep_idle_ms;
+
+		if (screen_off && target < PEACH_STA_SCREEN_OFF_SLEEP_MS)
+			target = PEACH_STA_SCREEN_OFF_SLEEP_MS;
+		if (target < PEACH_STA_MID_IDLE_SLEEP_MS)
+			return PEACH_STA_MID_IDLE_SLEEP_MS;
+		if (target > PEACH_STA_DEEP_IDLE_MAX_MS)
+			return PEACH_STA_DEEP_IDLE_MAX_MS;
+		return target;
+	}
+	return PEACH_STA_MID_IDLE_SLEEP_MS;
+}
 
 static uint32_t
 peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
@@ -3079,11 +3133,16 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 			}
 		}
 
-		/* 6. Wait for TX / command wakeup (2 ms active while joined + SN4 active, 10 ms when idle) */
+		/* 6. Wait for TX / command wakeup (3-tier adaptive backoff: 2 ms -> 10 ms -> wifi_idle_ms) */
 		if (work == 0u) {
+			uint64_t now = peach_sta_now_us(st);
+			uint64_t idle_us = (now >= st->last_sn4_activity_us) ? (now - st->last_sn4_activity_us) : 0ULL;
+			uint32_t sleep_ms = peach_sta_sleep_interval_ms(st->joined, st->sn4_active, idle_us,
+			    st->wifi_idle_ms ? st->wifi_idle_ms : PEACH_STA_DEEP_IDLE_SLEEP_MS,
+			    hakios_backlight_is_off());
 			uint64_t deadline;
 
-			clock_interval_to_deadline((st->joined && st->sn4_active) ? 2u : 10u, NSEC_PER_MSEC, &deadline);
+			clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
 			lck_mtx_lock(&peach_sta_lock);
 			if (!st->stop_req && !st->mhi_dead && !st->cmd_pending &&
 			    (!st->tx_open || st->tx_in == st->tx_out) &&
@@ -3460,6 +3519,14 @@ peach_wifi_start(const struct hakios_pcie_ep *ep, bool scan_only)
 	}
 
 	st->scan_only = scan_only;
+	st->wifi_ps = 0u;
+	st->wifi_idle_ms = PEACH_STA_DEEP_IDLE_SLEEP_MS;
+	(void)PE_parse_boot_argn("wifi_ps", &st->wifi_ps, sizeof(st->wifi_ps));
+	(void)PE_parse_boot_argn("wifi_idle_ms", &st->wifi_idle_ms, sizeof(st->wifi_idle_ms));
+	if (st->wifi_idle_ms < PEACH_STA_DEEP_IDLE_MIN_MS)
+		st->wifi_idle_ms = PEACH_STA_DEEP_IDLE_MIN_MS;
+	if (st->wifi_idle_ms > PEACH_STA_DEEP_IDLE_MAX_MS)
+		st->wifi_idle_ms = PEACH_STA_DEEP_IDLE_MAX_MS;
 	if (!scan_only) {
 		memcpy(st->own_mac, g_en0_mac, 6u);
 	} else {

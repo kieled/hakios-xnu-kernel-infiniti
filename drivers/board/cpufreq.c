@@ -509,7 +509,9 @@ llcc_quiesce(void)
  */
 #define PARK_MS                 8               /* how often the big cores' load is looked at while active */
 #define PARK_IDLE_MS            32              /* relaxed cadence when calm at floor and DDR idle (~31 Hz vs 115 Hz) */
+#define PARK_DEEP_IDLE_MS       50              /* deep-calm cadence after sustained idle (20 Hz; instant wakeup on hints) */
 #define PARK_IDLE_CALM_LOOKS    16              /* consecutive calm 8 ms looks (~128 ms) before relaxing to PARK_IDLE_MS */
+#define PARK_DEEP_IDLE_CALM_LOOKS 32            /* consecutive calm looks before relaxing to PARK_DEEP_IDLE_MS */
 #define PARK_BUSY               85              /* % busy of the least busy big core: every big core is taken */
 #define PARK_CALM               60              /* % busy of the least busy big core under which the small ones go again */
 #define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
@@ -519,7 +521,20 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/mach
 static struct {
 	uint32_t looks, unparked, parks;        /* since the last line in the log */
 } park_stat;
+static struct {
+	uint32_t parks, unparked, parked_looks; /* adaptive idle Prime parking since last tl: k */
+} prime_stat;
 static bool park_wanted;
+/*
+ * Adaptive idle Prime-core parking (boot-arg park_prime_idle=1, default 0; requires park_small=0).
+ * When Prime cores are quiet (<15% max busy), aggregate load <120%, and neither touch nor frame hints
+ * are active for >= 32 consecutive ticks (~256 ms), votes HAKIOS_PRIME_PARK_IDLE through thermal.c's
+ * unified hakios_prime_park_vote() owner (keeping logical CPU 0 always recommended). Unparks
+ * immediately on touch input, total_busy >= 140%, or any Perf core >= 85%.
+ */
+static bool prime_idle_wanted;
+static uint32_t cpufreq_quiesced;
+static uint32_t prime_idle_parked;
 
 /*
  * The speed of each group of cores by its load (boot-arg cpu_gov=0: every group at its top row all along, as
@@ -586,9 +601,13 @@ static uint32_t gov_scmi_mask;
 #define DDR_TIER_MID            1u
 #define DDR_TIER_HIGH           2u
 #define DDR_IDLE_LOOKS          8u
-#define DDR_HIGH_TOTAL_BUSY     160u    /* >= 1.6 cores aggregate -> tier 2 (16383) */
-#define DDR_HIGH_SINGLE_BUSY    85u     /* >= 85% single core for >= 2 consecutive ticks -> tier 2 */
-#define DDR_MID_TOTAL_BUSY      80u     /* >= 0.8 cores aggregate -> tier 1 (8192) */
+#define DDR_HIGH_TOTAL_BUSY     180u    /* >= 1.8 cores aggregate -> tier 2 (16383) */
+#define DDR_HIGH_TOUCH_BUSY     120u    /* touch_moving && >= 1.2 cores aggregate -> tier 2 */
+#define DDR_HIGH_SINGLE_BUSY    90u     /* >= 90% single core for >= 3 consecutive ticks -> tier 2 */
+#define DDR_HIGH_SINGLE_TICKS   3u
+#define DDR_MID_TOTAL_BUSY      60u     /* >= 0.6 cores aggregate -> tier 1 (8192) */
+#define DDR_MID_TOUCH_BUSY      35u     /* touch_moving && >= 0.35 cores -> tier 1 */
+#define DDR_MID_FRAME_BUSY      45u     /* frame_moving && >= 0.45 cores -> tier 1 */
 static uint8_t ddr_tier = DDR_TIER_HIGH;
 static uint32_t ddr_idle_looks;
 static uint32_t ddr_active_streak;
@@ -781,6 +800,16 @@ hakios_cpufreq_frame_hint(uint32_t gap_ms)
 	}
 }
 
+/* Wake park_thread immediately on display dark/on transitions so idle Prime state resets cleanly on wake. */
+void hakios_cpufreq_backlight_changed(bool off);
+void
+hakios_cpufreq_backlight_changed(bool off __unused)
+{
+	if (os_atomic_load(&park_sleeping_idle, relaxed) != 0) {
+		thread_wakeup((event_t)&park_wake);
+	}
+}
+
 /* True if a touch hint arrived within window_ms (used by display swap gating). */
 bool hakios_cpufreq_touch_recent(uint32_t window_ms);
 bool
@@ -881,18 +910,18 @@ gov_look(const uint32_t *busy)
 				light = g->hint_row;
 			}
 			if (g->scmi && d > 0) {
-				/* Prime cluster: touch uses full hint_row at >=25% and 50% light floor at 10..24%; non-touch frame stays cool unless Prime busy >=40% */
+				/* Prime cluster (2.47x dynamic power): keep low during light UI; boost smoothly on genuine load */
 				if (touch_moving) {
-					if (most >= 25u) {
+					if (most >= 45u) {
 						if (want < g->hint_row) {
 							want = g->hint_row;
 						}
-					} else if (most >= 10u) {
+					} else if (most >= 20u) {
 						if (want < light) {
 							want = light;
 						}
 					}
-				} else if (most >= 40u) {
+				} else if (most >= 55u) {
 					if (want < light) {
 						want = light;
 					}
@@ -951,21 +980,25 @@ gov_look(const uint32_t *busy)
 	}
 	/*
 	 * Dynamic 3-tier DDR bandwidth scaling:
-	 *   tier 2 (16383): total_busy >= 160 || (touch_moving && total_busy >= 80) || (any_busy >= 85 for >= 2 ticks)
-	 *   tier 1 (8192):  touch_moving || frame_moving || total_busy >= 80
+	 *   tier 2 (16383): total_busy >= 180 || (touch_moving && total_busy >= 120) || (any_busy >= 90 for >= 3 ticks)
+	 *   tier 1 (8192):  total_busy >= 60 || (touch_moving && total_busy >= 35) || (frame_moving && total_busy >= 45)
 	 *   tier 0 (4096):  neither holds for DDR_IDLE_LOOKS (8 ticks = 64 ms) with leaky decay
 	 */
 	if (any_busy >= DDR_HIGH_SINGLE_BUSY) {
-		if (ddr_high_busy_streak < 2u) {
+		if (ddr_high_busy_streak < DDR_HIGH_SINGLE_TICKS) {
 			ddr_high_busy_streak++;
 		}
 	} else {
 		ddr_high_busy_streak = 0;
 	}
 	uint8_t want_tier = DDR_TIER_IDLE;
-	if (total_busy >= DDR_HIGH_TOTAL_BUSY || (touch_moving && total_busy >= DDR_MID_TOTAL_BUSY) || ddr_high_busy_streak >= 2u) {
+	if (total_busy >= DDR_HIGH_TOTAL_BUSY ||
+	    (touch_moving && total_busy >= DDR_HIGH_TOUCH_BUSY) ||
+	    ddr_high_busy_streak >= DDR_HIGH_SINGLE_TICKS) {
 		want_tier = DDR_TIER_HIGH;
-	} else if (touch_moving || frame_moving || total_busy >= DDR_MID_TOTAL_BUSY) {
+	} else if (total_busy >= DDR_MID_TOTAL_BUSY ||
+	    (touch_moving && total_busy >= DDR_MID_TOUCH_BUSY) ||
+	    (frame_moving && total_busy >= DDR_MID_FRAME_BUSY)) {
 		want_tier = DDR_TIER_MID;
 	}
 	if (want_tier > ddr_tier) {
@@ -1020,23 +1053,43 @@ gov_quiesce(void)
 	gov_scmi_mask = 0;
 }
 
+static uint32_t
+park_sleep_ms(uint32_t idle_calm)
+{
+	if (idle_calm >= PARK_DEEP_IDLE_CALM_LOOKS) {
+		return PARK_DEEP_IDLE_MS;
+	}
+	if (idle_calm >= PARK_IDLE_CALM_LOOKS) {
+		return PARK_IDLE_MS;
+	}
+	return PARK_MS;
+}
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
-	uint32_t big = 0, all = 0, calm = 0, idle_calm = 0;
+	uint32_t big = 0, small = 0, all = 0, calm = 0, idle_calm = 0;
+	struct prime_idle_state prime_idle = { 0 };
+	bool last_screen_off = false;
 	bool parked;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
-		all |= 1u << i;
+		uint32_t bit = 1u << i;
+
+		all |= bit;
 		if (topology->cpus[i].l2_access_penalty == 0) {
-			big |= 1u << i;
+			big |= bit;
+		} else {
+			small |= bit;
 		}
 	}
 	const bool parking = park_wanted && big != all && big != 0;
+	const uint32_t prime_park_mask = th_prime_park_mask(all, small);
+	const bool prime_parking = prime_idle_wanted && !parking && prime_park_mask != 0u;
 
-	if (!parking && !gov_on) {
+	if (!parking && !prime_parking && !gov_on) {
 		return;
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
@@ -1047,16 +1100,19 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		sched_perfcontrol_update_recommended_cores(big);
 		park_stat.parks++;
 		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=0: not)\n", all & ~big, big);
+	} else if (prime_parking) {
+		tell("cpufreq: adaptive idle prime parking on (park_prime_idle=1: park mask %#x, prime %#x)\n",
+		    prime_park_mask, all & ~prime_park_mask);
 	}
 	for (;;) {
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
-		uint32_t any_busy = 0;
+		uint32_t any_busy = 0, total_busy = 0, prime_max_busy = 0, perf_max_busy = 0;
 		bool at_floor = true;
 
 		if (idle_calm >= PARK_IDLE_CALM_LOOKS) {
 			os_atomic_store(&park_sleeping_idle, 1u, relaxed);
-			assert_wait_timeout((event_t)&park_wake, THREAD_UNINT, PARK_IDLE_MS, NSEC_PER_MSEC);
+			assert_wait_timeout((event_t)&park_wake, THREAD_UNINT, park_sleep_ms(idle_calm), NSEC_PER_MSEC);
 			thread_block(THREAD_CONTINUE_NULL);
 			os_atomic_store(&park_sleeping_idle, 0u, relaxed);
 		} else {
@@ -1072,9 +1128,13 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			total_busy += busy_of[i];
 			any_busy = MAX(any_busy, busy_of[i]);
-			if ((big >> i) & 1) {
+			if ((big >> i) & 1u) {
 				least = MIN(least, 100 * busy / (now - then));
+				prime_max_busy = MAX(prime_max_busy, busy_of[i]);
+			} else {
+				perf_max_busy = MAX(perf_max_busy, busy_of[i]);
 			}
 		}
 		then = now;
@@ -1094,11 +1154,38 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		{
 			const uint64_t touch_hint = os_atomic_load(&gov_hint_at, relaxed);
 			const uint64_t frame_hint = os_atomic_load(&gov_frame_hint_at, relaxed);
-			const bool moving = (touch_hint != 0 && now >= touch_hint && (now - touch_hint) < gov_hint_span) ||
-			    (frame_hint != 0 && now >= frame_hint && (now - frame_hint) < gov_frame_hint_span);
+			const bool touch_moving = touch_hint != 0 && now >= touch_hint && (now - touch_hint) < gov_hint_span;
+			const bool frame_moving = frame_hint != 0 && now >= frame_hint && (now - frame_hint) < gov_frame_hint_span;
+			const bool moving = touch_moving || frame_moving;
+			const bool screen_off = hakios_backlight_is_off();
+			const bool quiesced = os_atomic_load(&cpufreq_quiesced, acquire) != 0u;
 
-			if (!moving && any_busy < 10u && at_floor && ddr_tier == DDR_TIER_IDLE && (!parking || parked)) {
-				if (idle_calm < PARK_IDLE_CALM_LOOKS) {
+			if (!quiesced && !parking && screen_off != last_screen_off) {
+				last_screen_off = screen_off;
+				(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_SCREEN_OFF, screen_off);
+			}
+			if (prime_parking && !quiesced) {
+				bool want_idle_park = prime_idle_step(&prime_idle, prime_max_busy, perf_max_busy,
+				    total_busy, touch_moving, frame_moving, screen_off);
+				bool was_parked = os_atomic_load(&prime_idle_parked, acquire) != 0u;
+
+				if (want_idle_park != was_parked && os_atomic_load(&cpufreq_quiesced, acquire) == 0u) {
+					os_atomic_store(&prime_idle_parked, want_idle_park ? 1u : 0u, release);
+					(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, want_idle_park);
+					if (want_idle_park) {
+						prime_stat.parks++;
+					} else {
+						prime_stat.unparked++;
+					}
+				}
+				if (os_atomic_load(&prime_idle_parked, acquire) != 0u) {
+					prime_stat.parked_looks++;
+				}
+			}
+			if (!moving && any_busy < 10u && at_floor && ddr_tier == DDR_TIER_IDLE &&
+			    (!parking || parked) &&
+			    (!prime_parking || os_atomic_load(&prime_idle_parked, acquire) != 0u || screen_off)) {
+				if (idle_calm < PARK_DEEP_IDLE_CALM_LOOKS) {
 					idle_calm++;
 				}
 			} else {
@@ -1176,11 +1263,19 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				}
 			}
 			static const char * const ddr_tier_names[3] = { "lo", "mid", "hi" };
+			char prime_buf[64] = "";
+			uint32_t prime_reasons = !parking ? hakios_prime_park_reasons() : 0u;
+
+			if (prime_parking || prime_reasons != 0u) {
+				snprintf(prime_buf, sizeof(prime_buf), "; prime %s %u/%u idle %u r%#x",
+				    prime_reasons != 0u ? "parked" : "active",
+				    prime_stat.parks, prime_stat.unparked, prime_stat.parked_looks, prime_reasons);
+			}
 			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s; "
-			    "timer reads trapped: %llu/s; %s; ddr %s %u/%u idle %u\n",
+			    "timer reads trapped: %llu/s; %s; ddr %s %u/%u idle %u%s\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
 			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull, deep_buf,
-			    ddr_tier <= DDR_TIER_HIGH ? ddr_tier_names[ddr_tier] : "hi", ddr_to_active, ddr_to_idle, ddr_lo_looks);
+			    ddr_tier <= DDR_TIER_HIGH ? ddr_tier_names[ddr_tier] : "hi", ddr_to_active, ddr_to_idle, ddr_lo_looks, prime_buf);
 			tb_said = tb_now;
 			deep_said = deep_now;
 			cl_said = cl_now;
@@ -1189,6 +1284,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			ddr_to_idle = 0;
 			ddr_lo_looks = 0;
 			memset(&park_stat, 0, sizeof(park_stat));
+			memset(&prime_stat, 0, sizeof(prime_stat));
 			said = now;
 		}
 	}
@@ -1197,12 +1293,14 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 static void
 park_start(void)
 {
-	uint32_t on = 1;
+	uint32_t on = 1, prime_idle_on = 0;
 	thread_t thread;
 
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
+	PE_parse_boot_argn("park_prime_idle", &prime_idle_on, sizeof(prime_idle_on));
 	park_wanted = on != 0;
-	if (park_wanted || gov_on) {
+	prime_idle_wanted = !park_wanted && prime_idle_on != 0;
+	if (park_wanted || prime_idle_wanted || gov_on) {
 		if (kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		} else if (gov_on) {
@@ -1220,6 +1318,9 @@ park_start(void)
 void
 hakios_cpufreq_quiesce(void)
 {
+	os_atomic_store(&cpufreq_quiesced, 1u, seq_cst);
+	os_atomic_store(&prime_idle_parked, 0u, release);
+	(void)hakios_prime_park_vote(HAKIOS_PRIME_PARK_IDLE, false);
 	if (gov_on) {
 		gov_quiesce();
 	}
@@ -1232,6 +1333,8 @@ hakios_cpufreq_init(void)
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint32_t enabled = 0, cores[CPUFREQ_GROUPS] = { 0 }, before, here;
 
+	os_atomic_store(&cpufreq_quiesced, 0u, release);
+	os_atomic_store(&prime_idle_parked, 0u, release);
 	hakios_cpuload_start();
 	PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled));
 	if (CONFIG_QCOM_DDR_VOTE) {

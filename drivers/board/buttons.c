@@ -237,7 +237,7 @@ static uint8_t pon_kpdpwr = PON_GEN3_KPDPWR, pon_resin = PON_GEN3_RESIN;   /* (t
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
 #define POLL_MS                 16
-#define POLL_IDLE_MS            64
+#define POLL_IDLE_MS            100
 #define LET_GO_LOOKS            (1000 / POLL_MS)        /* a second of looks without a read: its held keys let go */
 
 static struct button {

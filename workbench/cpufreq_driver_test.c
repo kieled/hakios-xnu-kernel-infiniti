@@ -178,6 +178,60 @@ int64_t psci_smp_deep_idle_status(void) { return fake_deep_status; }
 uint64_t psci_smp_cluster_idle_total(void) { return fake_cluster_total; }
 int64_t psci_smp_cluster_idle_status(void) { return fake_cluster_status; }
 
+static volatile bool fake_backlight_off;
+bool hakios_backlight_is_off(void) { return fake_backlight_off; }
+
+static pthread_mutex_t fake_prime_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t fake_prime_reasons;
+static bool fake_prime_parked;
+static unsigned fake_prime_votes;
+#include "board/thermal_core.h"
+
+extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+
+bool
+hakios_prime_park_vote(uint32_t reason, bool want_park)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t small = 0, all = 0, park_mask = 0;
+	bool should_park, res;
+
+	pthread_mutex_lock(&fake_prime_lock);
+	fake_prime_votes++;
+	if (want_park) {
+		fake_prime_reasons |= reason;
+	} else {
+		fake_prime_reasons &= ~reason;
+	}
+	if (topology != NULL) {
+		for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+			uint32_t bit = 1u << i;
+			all |= bit;
+			small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
+		}
+		park_mask = th_prime_park_mask(all, small);
+	}
+	should_park = park_mask != 0u && fake_prime_reasons != 0u;
+	if (should_park != fake_prime_parked) {
+		sched_perfcontrol_update_recommended_cores(should_park ? park_mask : all);
+		fake_prime_parked = should_park;
+	}
+	res = fake_prime_parked;
+	pthread_mutex_unlock(&fake_prime_lock);
+	return res;
+}
+
+uint32_t
+hakios_prime_park_reasons(void)
+{
+	uint32_t r;
+
+	pthread_mutex_lock(&fake_prime_lock);
+	r = fake_prime_reasons;
+	pthread_mutex_unlock(&fake_prime_lock);
+	return r;
+}
+
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
@@ -622,6 +676,110 @@ nothing_to_park(void)
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 }
 
+/* Adaptive idle Prime parking under bootcpu=2 (Perf 0..3 = 0x0f, Prime 4..5 = 0x30):
+ * parks after 32 calm ticks, instant unpark on touch or Perf >= 85%, screen-off immediate park + wake reset */
+static void
+prime_idle_parking_bootcpu2(void)
+{
+	board = "phone-cmd";
+	fake_cores = 6;
+	fake_small_cores = 0x0fu;
+	fake_idle_kept = true;
+	fake_delay_divisor = 16;
+	for (unsigned i = 0; i < 8; i++) {
+		fake_busy_pct[i] = 0;
+	}
+	boot_args = "park_small=0 park_prime_idle=1 cpu_gov=0";
+	hakios_cpufreq_init();
+	/* After 32 calm ticks (~256 ms / 16), both Prime cores park -> mask 0x0f */
+	WAIT_FOR(recommended() == 0x0fu, 1500);
+	CHECK(recommended() == 0x0fu && (hakios_prime_park_reasons() & HAKIOS_PRIME_PARK_IDLE),
+	    "bootcpu=2 idle parks both Prime cores: rec=%#x reasons=%#x",
+	    recommended(), hakios_prime_park_reasons());
+	/* Touch hint immediately unparks Prime cores -> mask 0x3f */
+	hakios_cpufreq_hint();
+	WAIT_FOR(recommended() == 0x3fu, 1000);
+	CHECK(recommended() == 0x3fu && hakios_prime_park_reasons() == 0u,
+	    "touch immediately unparks Prime: rec=%#x reasons=%#x", recommended(), hakios_prime_park_reasons());
+	/* Expire touch hint -> re-parks after 32 calm ticks */
+	os_atomic_store(&gov_hint_at, 0, relaxed);
+	WAIT_FOR(recommended() == 0x0fu, 1500);
+	CHECK(recommended() == 0x0fu, "re-parks once calm again: rec=%#x", recommended());
+	/* Perf core >= 85% immediately unparks Prime */
+	fake_busy_pct[0] = 90;
+	WAIT_FOR(recommended() == 0x3fu, 1000);
+	CHECK(recommended() == 0x3fu, "Perf core >= 85%% unparks Prime: rec=%#x", recommended());
+	fake_busy_pct[0] = 0;
+	/* Screen-off immediately parks via SCREEN_OFF and clears IDLE; wake immediately unparks */
+	fake_backlight_off = true;
+	hakios_cpufreq_backlight_changed(true);
+	WAIT_FOR(recommended() == 0x0fu && (hakios_prime_park_reasons() & HAKIOS_PRIME_PARK_SCREEN_OFF), 1000);
+	CHECK(recommended() == 0x0fu && hakios_prime_park_reasons() == HAKIOS_PRIME_PARK_SCREEN_OFF,
+	    "screen-off parks via SCREEN_OFF alone (IDLE cleared): rec=%#x reasons=%#x",
+	    recommended(), hakios_prime_park_reasons());
+	fake_backlight_off = false;
+	hakios_cpufreq_backlight_changed(false);
+	WAIT_FOR(recommended() == 0x3fu, 1000);
+	CHECK(recommended() == 0x3fu && hakios_prime_park_reasons() == 0u,
+	    "screen wake immediately unparks Prime: rec=%#x reasons=%#x", recommended(), hakios_prime_park_reasons());
+}
+
+/* Adaptive idle Prime parking under bootcpu=6 (Prime 0..1, Perf 2..5 = 0x3c):
+ * NEVER omits logical boot CPU 0 (mask 0x3d keeps CPU 0 + Perf, parks secondary Prime CPU 1) */
+static void
+prime_idle_parking_bootcpu6_safe(void)
+{
+	board = "phone-cmd";
+	fake_cores = 6;
+	fake_small_cores = 0x3cu;
+	fake_idle_kept = true;
+	fake_delay_divisor = 16;
+	for (unsigned i = 0; i < 8; i++) {
+		fake_busy_pct[i] = 0;
+	}
+	boot_args = "park_small=0 park_prime_idle=1 cpu_gov=0";
+	hakios_cpufreq_init();
+	WAIT_FOR(recommended() == 0x3du, 1500);
+	CHECK(recommended() == 0x3du && (recommended() & 1u) != 0u,
+	    "bootcpu=6 parks only secondary Prime CPU 1, keeping CPU 0: rec=%#x", recommended());
+}
+
+/* hakios_cpufreq_quiesce() must clear prime_idle_parked, retract HAKIOS_PRIME_PARK_IDLE, restore all CPUs,
+ * and stop park_thread from re-voting idle parking afterward */
+static void
+prime_idle_parking_quiesce(void)
+{
+	board = "phone-cmd";
+	fake_cores = 6;
+	fake_small_cores = 0x0fu;
+	fake_idle_kept = true;
+	fake_delay_divisor = 16;
+	for (unsigned i = 0; i < 8; i++) {
+		fake_busy_pct[i] = 0;
+	}
+	boot_args = "park_small=0 park_prime_idle=1 cpu_gov=0";
+	hakios_cpufreq_init();
+	WAIT_FOR(recommended() == 0x0fu && (hakios_prime_park_reasons() & HAKIOS_PRIME_PARK_IDLE) != 0u, 1500);
+	CHECK(recommended() == 0x0fu && os_atomic_load(&prime_idle_parked, acquire) != 0u,
+	    "idle parked before quiesce: rec=%#x parked=%u", recommended(),
+	    os_atomic_load(&prime_idle_parked, acquire));
+
+	hakios_cpufreq_quiesce();
+	CHECK(os_atomic_load(&cpufreq_quiesced, acquire) != 0u &&
+	    os_atomic_load(&prime_idle_parked, acquire) == 0u,
+	    "quiesce set cpufreq_quiesced and cleared prime_idle_parked");
+	CHECK(recommended() == 0x3fu && hakios_prime_park_reasons() == 0u,
+	    "quiesce retracted HAKIOS_PRIME_PARK_IDLE and restored all CPUs: rec=%#x reasons=%#x",
+	    recommended(), hakios_prime_park_reasons());
+
+	/* Let park_thread spin many calm ticks after quiesce -> must NEVER re-park */
+	usleep(250000);
+	CHECK(recommended() == 0x3fu && hakios_prime_park_reasons() == 0u &&
+	    os_atomic_load(&prime_idle_parked, acquire) == 0u,
+	    "park_thread does not re-park after quiesce: rec=%#x reasons=%#x parked=%u",
+	    recommended(), hakios_prime_park_reasons(), os_atomic_load(&prime_idle_parked, acquire));
+}
+
 /* SCMI-only board (no EPSS): governor scales idle cluster down to min, boosts on load, and obeys thermal=2 cap */
 static void
 scmi_governor_scales_and_caps(void)
@@ -726,12 +884,19 @@ scmi_prime_hint_and_ddr_scaling(void)
 	CHECK(GOV_HINT_MS == 200 && GOV_FRAME_HINT_MS == 64,
 	    "hint spans: touch=%d frame=%d", GOV_HINT_MS, GOV_FRAME_HINT_MS);
 	CHECK(gov[1].hint_row <= 26, "Prime hint_row capped <= sustained L26 (got %u)", gov[1].hint_row);
-	CHECK(DDR_IDLE_LOOKS == 8u && DDR_HIGH_TOTAL_BUSY == 160u &&
-	    DDR_HIGH_SINGLE_BUSY == 85u && DDR_MID_TOTAL_BUSY == 80u,
-	    "DDR 3-tier tuning: looks=%u hi_tot=%u hi_one=%u mid_tot=%u",
-	    DDR_IDLE_LOOKS, DDR_HIGH_TOTAL_BUSY, DDR_HIGH_SINGLE_BUSY, DDR_MID_TOTAL_BUSY);
+	CHECK(DDR_IDLE_LOOKS == 8u && DDR_HIGH_TOTAL_BUSY == 180u &&
+	    DDR_HIGH_TOUCH_BUSY == 120u && DDR_HIGH_SINGLE_BUSY == 90u && DDR_HIGH_SINGLE_TICKS == 3u &&
+	    DDR_MID_TOTAL_BUSY == 60u && DDR_MID_TOUCH_BUSY == 35u && DDR_MID_FRAME_BUSY == 45u,
+	    "DDR 3-tier tuning: looks=%u hi_tot=%u hi_touch=%u hi_one=%u/%u mid=%u/%u/%u",
+	    DDR_IDLE_LOOKS, DDR_HIGH_TOTAL_BUSY, DDR_HIGH_TOUCH_BUSY, DDR_HIGH_SINGLE_BUSY,
+	    DDR_HIGH_SINGLE_TICKS, DDR_MID_TOTAL_BUSY, DDR_MID_TOUCH_BUSY, DDR_MID_FRAME_BUSY);
+	CHECK(park_sleep_ms(0u) == PARK_MS && park_sleep_ms(15u) == PARK_MS &&
+	    park_sleep_ms(16u) == PARK_IDLE_MS && park_sleep_ms(31u) == PARK_IDLE_MS &&
+	    park_sleep_ms(32u) == PARK_DEEP_IDLE_MS && park_sleep_ms(100u) == PARK_DEEP_IDLE_MS &&
+	    PARK_DEEP_IDLE_MS == 50,
+	    "3-tier governor poll backoff: 8 -> 32 -> 50 ms");
 
-	/* 1. Single-core 4 ms burst (50% busy, total=50 < 80) lets DDR drop to tier 0 (4096) after 8 ticks */
+	/* 1. Single-core 4 ms burst (50% busy, total=50 < 60) lets DDR drop to tier 0 (4096) after 8 ticks */
 	busy[0] = 50;
 	for (unsigned i = 0; i < DDR_IDLE_LOOKS - 1; i++) {
 		gov_look(busy);
@@ -743,16 +908,19 @@ scmi_prime_hint_and_ddr_scaling(void)
 	    "DDR drops to idle (tier 0) after 8 looks at single-core 50%% busy (tier=%u to_idle=%u lo=%u)",
 	    fake_ddr_tier, ddr_to_idle, ddr_lo_looks);
 
-	/* 2. Single-core 1-tick 95% burst does NOT lock DDR at tier 2 (16383): only raises to tier 1 (8192) */
+	/* 2. Single-core 1-tick & 2-tick 95% bursts stay at tier 1 (mid); 3rd consecutive >=90% tick raises DDR to tier 2 */
 	busy[0] = 95;
 	gov_look(busy);
 	CHECK(fake_ddr_tier == 1u && fake_ddr_mid_calls == 1 && fake_ddr_high_calls == 0,
 	    "1-tick single-core 95%% burst raises DDR only to tier 1 (mid), not 16383 (tier=%u hi=%u mid=%u)",
 	    fake_ddr_tier, fake_ddr_high_calls, fake_ddr_mid_calls);
-	/* 2nd consecutive tick >= 85% DOES raise DDR to tier 2 (16383) */
+	gov_look(busy);
+	CHECK(fake_ddr_tier == 1u && fake_ddr_high_calls == 0,
+	    "2-tick single-core 95%% burst stays at tier 1 (needs 3 ticks >=90%%), got tier=%u hi=%u",
+	    fake_ddr_tier, fake_ddr_high_calls);
 	gov_look(busy);
 	CHECK(fake_ddr_tier == 2u && fake_ddr_high_calls == 1,
-	    "2nd consecutive >=85%% tick raises DDR to tier 2 (tier=%u hi=%u)", fake_ddr_tier, fake_ddr_high_calls);
+	    "3rd consecutive >=90%% tick raises DDR to tier 2 (tier=%u hi=%u)", fake_ddr_tier, fake_ddr_high_calls);
 
 	/* 3. Leaky decay: periodic 1-tick tier-2 spike every 5 ticks does NOT pin DDR at tier 2 forever */
 	memset(busy, 0, sizeof(busy));
@@ -788,7 +956,7 @@ scmi_prime_hint_and_ddr_scaling(void)
 	    "slow frame hint (45 ms) ignored: g0=%u g1=%u ddr=%u",
 	    fake_scmi_level[0], fake_scmi_level[1], fake_ddr_tier);
 
-	/* 5. Non-touch frame_moving with idle/low load (< 15%): NO CPU floor on g0 or g1; DDR goes to tier 1 (mid), NOT tier 2 */
+	/* 5. Non-touch frame_moving with idle/low load (total=20 < 45): NO CPU floor on g0 or g1; DDR stays tier 0 */
 	busy[0] = 10;
 	busy[2] = 10;
 	hakios_cpufreq_frame_hint(16u);
@@ -796,28 +964,31 @@ scmi_prime_hint_and_ddr_scaling(void)
 	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0,
 	    "idle non-touch frame_moving (<15%%) leaves g0 and g1 at L0: g0=%u g1=%u",
 	    fake_scmi_level[0], fake_scmi_level[1]);
-	CHECK(fake_ddr_tier == 1u,
-	    "non-touch frame_moving raises DDR to tier 1 (8192), not tier 2: tier=%u", fake_ddr_tier);
+	CHECK(fake_ddr_tier == 0u,
+	    "light non-touch frame_moving (total=20 < 45) keeps DDR at tier 0: tier=%u", fake_ddr_tier);
 
-	/* 6. Non-touch frame_moving with 20%: g0 gets 50% light floor (L13 < hint_row 27), Prime g1 (<40%) stays cool at L0; g1 >=40% gets 50% light floor */
+	/* 6. Non-touch frame_moving: 20%/25% (total=45) -> g0 50% light floor (L13), g1 (<55%) stays L0, DDR hits tier 1;
+	 *    g1 >=55% gets 50% light floor (L16) */
 	busy[0] = 20;
-	busy[2] = 20;
+	busy[2] = 25;
 	hakios_cpufreq_frame_hint(16u);
 	gov_look(busy);
 	CHECK(fake_scmi_level[0] == 13 && fake_scmi_level[0] < gov[0].hint_row,
 	    "non-touch frame_moving 20%% caps g0 at 50%% (L13 < hint_row %u), got %u",
 	    gov[0].hint_row, fake_scmi_level[0]);
 	CHECK(fake_scmi_level[1] == 0,
-	    "non-touch frame_moving 20%% (<40%%) leaves Prime g1 cool at L0, got %u",
+	    "non-touch frame_moving 25%% (<55%%) leaves Prime g1 cool at L0, got %u",
 	    fake_scmi_level[1]);
+	CHECK(fake_ddr_tier == 1u,
+	    "non-touch frame_moving with total_busy=45 (>=45) raises DDR to tier 1 (8192): tier=%u", fake_ddr_tier);
 	busy[0] = 35;
-	busy[2] = 40;
+	busy[2] = 55;
 	hakios_cpufreq_frame_hint(16u);
 	gov_look(busy);
 	CHECK(fake_scmi_level[0] == gov[0].hint_row,
 	    "non-touch frame_moving >=35%% hits g0 hint_row %u, got %u", gov[0].hint_row, fake_scmi_level[0]);
 	CHECK(fake_scmi_level[1] == 16 && fake_scmi_level[1] < gov[1].hint_row,
-	    "non-touch frame_moving >=40%% gives Prime g1 50%% light floor (L16 < hint_row %u), got %u",
+	    "non-touch frame_moving >=55%% gives Prime g1 50%% light floor (L16 < hint_row %u), got %u",
 	    gov[1].hint_row, fake_scmi_level[1]);
 
 	/* Clear frame hint and settle back to L0 + DDR tier 0 */
@@ -829,46 +1000,53 @@ scmi_prime_hint_and_ddr_scaling(void)
 	CHECK(fake_scmi_level[0] == 0 && fake_scmi_level[1] == 0 && fake_ddr_tier == 0u,
 	    "settled to L0 and DDR tier 0 before touch tests");
 
-	/* 7. Light touch boost (hakios_cpufreq_hint, idle load): g0 <20% gets 50% light floor (L13), g1 stays L0, DDR hits tier 1 (8192), NOT tier 2 */
+	/* 7. Light touch boost (hakios_cpufreq_hint, idle load total=0 < 35): g0 gets 50% light floor (L13), g1 stays L0, DDR stays tier 0 */
 	hakios_cpufreq_hint();
 	CHECK(hakios_cpufreq_touch_recent(500u), "touch_recent reports true right after touch hint");
 	gov_look(busy);
 	CHECK(fake_scmi_level[0] == 13, "touch_moving with idle g0 (<20%%) uses 50%% floor (L13), got %u",
 	    fake_scmi_level[0]);
-	CHECK(fake_scmi_level[1] == 0, "Prime stays idle L0 when most < 10%%: %u", fake_scmi_level[1]);
-	CHECK(fake_ddr_tier == 1u, "light touch_moving alone stays at DDR_MID (tier 1), not tier 2: got %u", fake_ddr_tier);
+	CHECK(fake_scmi_level[1] == 0, "Prime stays idle L0 when most < 20%%: %u", fake_scmi_level[1]);
+	CHECK(fake_ddr_tier == 0u, "idle touch_moving (total_busy=0 < 35) stays at DDR tier 0: got %u", fake_ddr_tier);
 
-	/* 8. Touch boost with g0 >= 20% -> full hint_row (L27); g1 15% (10..24%) -> 50% light tier (L16); total=35 < 80 stays DDR tier 1 */
+	/* 8. Touch boost with g0=20%, g1=15% (total=35 >= 35): g0 hits hint_row, g1 (<20%) stays L0, DDR hits tier 1;
+	 *    g1=25% (20..44%) gets 50% light tier (L16), total=45 < 120 stays DDR tier 1 */
 	busy[0] = 20;
 	busy[2] = 15;
 	hakios_cpufreq_hint();
 	gov_look(busy);
 	CHECK(fake_scmi_level[0] == gov[0].hint_row,
 	    "touch_moving g0 >=20%% hits full hint_row %u, got %u", gov[0].hint_row, fake_scmi_level[0]);
+	CHECK(fake_scmi_level[1] == 0,
+	    "Prime stays cool at L0 during touch_moving when most=15%% (<20%%), got %u", fake_scmi_level[1]);
+	CHECK(fake_ddr_tier == 1u, "touch_moving with total_busy=35 (>=35, <120) hits DDR tier 1, got %u", fake_ddr_tier);
+	busy[2] = 25;
+	hakios_cpufreq_hint();
+	gov_look(busy);
 	CHECK(fake_scmi_level[1] == 16 && fake_scmi_level[1] < gov[1].hint_row,
-	    "Prime light tier (15%%) is 50%% (L16 < hint_row %u), got %u", gov[1].hint_row, fake_scmi_level[1]);
-	CHECK(fake_ddr_tier == 1u, "touch_moving with total_busy=35 (<80) stays DDR tier 1, got %u", fake_ddr_tier);
+	    "Prime light tier (25%%) is 50%% (L16 < hint_row %u), got %u", gov[1].hint_row, fake_scmi_level[1]);
+	CHECK(fake_ddr_tier == 1u, "touch_moving with total_busy=45 (<120) stays DDR tier 1, got %u", fake_ddr_tier);
 
-	/* 9. Prime >=25% during touch_moving: targets sustained-capped hint_row (<= L26); touch_moving && total_busy >= 80 hits DDR tier 2 */
-	busy[0] = 50;
-	busy[2] = 30;
+	/* 9. Prime >=45% during touch_moving: targets sustained-capped hint_row (<= L26); touch_moving && total_busy >= 120 hits DDR tier 2 */
+	busy[0] = 75;
+	busy[2] = 45;
 	hakios_cpufreq_hint();
 	gov_look(busy);
 	CHECK(fake_scmi_level[1] == gov[1].hint_row && fake_scmi_level[1] <= 26,
-	    "Prime at 30%% during touch hint capped at sustained hint_row %u (got %u)",
+	    "Prime at 45%% during touch hint capped at sustained hint_row %u (got %u)",
 	    gov[1].hint_row, fake_scmi_level[1]);
-	CHECK(fake_ddr_tier == 2u, "touch_moving && total_busy >= 80 raises DDR to tier 2 (16383), got %u", fake_ddr_tier);
+	CHECK(fake_ddr_tier == 2u, "touch_moving && total_busy >= 120 raises DDR to tier 2 (16383), got %u", fake_ddr_tier);
 
-	/* 10. Aggregate total_busy >= 160 immediately raises DDR to tier 2 even without touch */
+	/* 10. Aggregate total_busy >= 180 immediately raises DDR to tier 2 even without touch */
 	os_atomic_store(&gov_hint_at, 0, relaxed);
 	memset(busy, 0, sizeof(busy));
 	for (unsigned i = 0; i < DDR_IDLE_LOOKS; i++) {
 		gov_look(busy);
 	}
 	CHECK(fake_ddr_tier == 0u, "DDR settled to tier 0 before aggregate busy test");
-	busy[0] = 80; busy[1] = 80; /* total_busy = 160, any_busy = 80 (< 85) */
+	busy[0] = 60; busy[1] = 60; busy[2] = 60; /* total_busy = 180, any_busy = 60 (< 90) */
 	gov_look(busy);
-	CHECK(fake_ddr_tier == 2u, "aggregate total_busy >= 160 raises DDR immediately to tier 2, got %u",
+	CHECK(fake_ddr_tier == 2u, "aggregate total_busy >= 180 raises DDR immediately to tier 2, got %u",
 	    fake_ddr_tier);
 
 	/* 11. bootcpu=6 topology (gov[0] E-cluster 0x3c, gov[1] Prime 0x03): non-UI burst ramps smoothly on both clusters */
@@ -895,10 +1073,10 @@ scmi_prime_hint_and_ddr_scaling(void)
 	}
 	CHECK(fake_ddr_tier == 0u && ddr_tier == 0u, "DDR settled to tier 0 before retry test");
 
-	/* Fail raise 0 -> 2 once (touch_moving && total_busy >= 80), then confirm next tick retries and succeeds */
+	/* Fail raise 0 -> 2 once (touch_moving && total_busy >= 120), then confirm next tick retries and succeeds */
 	fake_ddr_fail_next = 1;
 	unsigned calls_before = fake_ddr_calls;
-	busy[0] = 50; busy[1] = 30;
+	busy[0] = 75; busy[1] = 45;
 	hakios_cpufreq_hint();
 	gov_look(busy);
 	CHECK(fake_ddr_calls == calls_before + 1u && fake_ddr_tier == 0u && ddr_tier == 0u,
@@ -937,6 +1115,9 @@ main(int argc, char **argv)
 		{ "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },
+		{ "prime_idle_parking_bootcpu2", prime_idle_parking_bootcpu2 },
+		{ "prime_idle_parking_bootcpu6_safe", prime_idle_parking_bootcpu6_safe },
+		{ "prime_idle_parking_quiesce", prime_idle_parking_quiesce },
 	};
 
 	if (argc < 2) {

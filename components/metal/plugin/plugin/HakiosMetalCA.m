@@ -2271,9 +2271,10 @@ hm_m2v_missing(const char *class, const char *selector)
  * device every tile and preview stayed empty (boot-r9-wp27-c.log: each of them "not shown the device"); AegirPoster
  * (Astronomy) aborted 40 times in -[NUNICalliopeResourceManager _generatePipelineCshName:] (no pipeline without a
  * device). The lock screen's own wallpaper is CollectionsPoster's too: if it goes wrong, this list is where to look.
- * (2026-11-28 ~18:35) MercuryPosterExtension taken OUT: with the device its command buffers each hit metal2vulkan's 3 s GPU
- * wait limit, back to back, two instances (boot-r9-wp27-h.log), backboardd 14-20 s of CPU per 30 s, phone at 73-76 C;
- * without the device (runs 1-2) it never aborted.
+ * (2026-11-28 ~18:35) MercuryPosterExtension kept OUT of default HM_POSTERS for upstream safety on older A660/non-SM8850
+ * boards (where it hit metal2vulkan's 3 s GPU wait limit on early bringup); boards with Adreno 840v2 (SM8850 / OnePlus 15,
+ * 2-ring preemption + 100% GMEM + IFPC) opt in via boot-arg metal_procs=MercuryPosterExtension (metal_not=MercuryPosterExtension
+ * overrides).
  * (2026-12-25) CollectionsPoster taken OUT of default HM_POSTERS: on iOS 27 its texture asks for ASTC format 204
  * (MTLPixelFormatASTC_4x4_sRGB), which metal2vulkan refuses every frame (c0/0 d0 p0 x1 R0 D0) while spinning 1.7-3.1 s
  * CPU/10 s and churning 47+ 1242x2688 IOSurfaces; lock screen wallpaper renders cleanly via libhakios-wallpaper.dylib +
@@ -2305,10 +2306,10 @@ hm_m2v_missing(const char *class, const char *selector)
  * NotRepresentable) and the frontend gives the caller nil. PosterBoard met that drawing the Wallpaper pane's poster
  * picture (boot-r9-wp27-a.log: an 880x1912 BGRA no-copy buffer, 6733824 bytes, refused). Never the window server: there
  * every live import is named in every submission and pushed out of the cache, which froze the 16.5 phone (tu_host=1, all
- * processes, stays the test of that). CollectionsPoster is listed for a run that shows it the device (metal_procs=); a
- * process not shown the device never gets here. Boot-arg tu_host=0: none.
+ * processes, stays the test of that). CollectionsPoster and MercuryPosterExtension are listed for runs that show them
+ * the device (metal_procs=); a process not shown the device never gets here. Boot-arg tu_host=0: none.
  */
-#define HM_HOST_IMPORT  "PosterBoard,CollectionsPoster," HM_POSTERS
+#define HM_HOST_IMPORT  "PosterBoard,CollectionsPoster,MercuryPosterExtension," HM_POSTERS
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -3631,10 +3632,41 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 			}
 			/* what it did, every 5 s: commits, passes, draws, refusals; the textures and the surfaces imported */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				const char *prog = getprogname();
+				const bool is_ws = hm_window_server();
+				const bool is_webkit_gpu = prog != NULL && strstr(prog, "WebKit.GPU") != NULL;
+				int tele_secs = 0;
+				bool tele_explicit_off = false;
+				bool tele_all = false;
+				{
+					char args[1024] = "";
+					size_t size = sizeof(args) - 1;
+					const char *at;
+
+					if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+						if ((at = strstr(args, "m2v_tele=")) != NULL) {
+							tele_secs = atoi(at + 9);
+							if (tele_secs <= 0) {
+								tele_explicit_off = true;
+								tele_secs = 0;
+							}
+						}
+						tele_all = strstr(args, "m2v_tele_all=1") != NULL;
+					}
+				}
+				/*
+				 * m2v_tele=S only increases polling cadence for backboardd, WebKit.GPU (needed by GPU GMEM benches),
+				 * or explicit m2v_tele_all=1; all other Metal clients stay at 30 s change-only polling so m2v_tele
+				 * never wakes SpringBoard/Widgets/PosterBoard/Preferences every 5 s.
+				 */
+				const bool tele_enabled = tele_secs > 0 && (is_ws || is_webkit_gpu || tele_all);
+				const int every = tele_enabled ? (tele_secs / 5 > 0 ? tele_secs / 5 : 1) : 0;
+				const bool others = !is_ws && !tele_enabled;
+				int tele_tick = 0, tu_tick = 0;
+
 				for (;;) {
 					char status[600] = "", formats[300] = "";
 					static char said[600];
-					const bool others = !hm_window_server() && !hm_boot_arg_set("m2v_tele=");
 					/* (another process is many of them: a wake-up every half minute, and a line only when it did
 					 * something since; cameracaptured wrote the same one every 5 s all day) */
 					sleep(others ? 30 : 5);
@@ -3653,26 +3685,7 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 					 * cache pushes), V and T (pipeline makings), L (texture shadow copies), N (no-copy buffers)
 					 */
 					{
-						static int every = -1, tick, tu_tick;
-						static bool tele_explicit_off;
-
-						if (every < 0) {
-							char args[1024] = "";
-							size_t size = sizeof(args) - 1;
-							const char *at;
-
-							every = 0;
-							if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
-							    (at = strstr(args, "m2v_tele=")) != NULL) {
-								int secs = atoi(at + 9);
-								if (secs > 0) {
-									every = secs / 5 > 0 ? secs / 5 : 1;
-								} else {
-									tele_explicit_off = true;
-								}
-							}
-						}
-						if (every > 0 && ++tick % every == 0) {
+						if (every > 0 && ++tele_tick % every == 0) {
 							if (native_bridge_metal_telemetry != NULL) {
 								static char rows[8192];
 								static const char *const wanted[] = {"MEM ", "PS ", "RM ", "H ", "G ", "J ", "V ", "T ", "L ", "N ", "SH ", "ST ", "SC ", "SCb"};
@@ -3685,14 +3698,14 @@ hm_log_tu_render_stats(const char *prefix, int seconds, bool only_changed)
 									}
 									for (size_t w = 0; w < sizeof(wanted) / sizeof(wanted[0]); w++) {
 										if (strncmp(row, wanted[w], strlen(wanted[w])) == 0) {
-											hm_print("m2v-tele %d: %s\n", tick * 5, row);
+											hm_print("m2v-tele %d: %s\n", tele_tick * 5, row);
 											break;
 										}
 									}
 								}
 							}
-							hm_log_tu_render_stats("m2v-tele", tick * 5, false);
-						} else if (every == 0 && !tele_explicit_off && hm_window_server() && ++tu_tick % 3 == 0) {
+							hm_log_tu_render_stats("m2v-tele", tele_tick * 5, false);
+						} else if (every == 0 && !tele_explicit_off && is_ws && ++tu_tick % 3 == 0) {
 							hm_log_tu_render_stats("m2v-tu", tu_tick * 5, true);
 						}
 					}

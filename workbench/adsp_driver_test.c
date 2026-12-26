@@ -1046,6 +1046,48 @@ gpr_reopen_during_send_and_stale_event(void)
 	hakios_adsp_gpr_events(NULL);
 }
 
+/*
+ * link_thread 2-tier idle poll backoff (3 rounds fast 1 ms -> 8 ms -> 25 ms deep idle)
+ * and instant link_nudge() wakeup via link_nudge_seq.
+ */
+static void
+link_thread_idle_backoff(void)
+{
+	uint32_t seq_before;
+	thread_t lthread;
+
+	CHECK(LINK_FAST_IDLE_ROUNDS == 3u && LINK_DEEP_IDLE_ROUNDS == 12u &&
+	    LINK_IDLE_POLL_MS == 8u && LINK_DEEP_IDLE_POLL_MS == 25u,
+	    "link backoff constants: fast=%u deep=%u mid_ms=%u deep_ms=%u",
+	    LINK_FAST_IDLE_ROUNDS, LINK_DEEP_IDLE_ROUNDS, LINK_IDLE_POLL_MS, LINK_DEEP_IDLE_POLL_MS);
+
+	/* Pure schedule checks */
+	CHECK(link_poll_ms(0u, 0u, true) == 0u && link_poll_ms(2u, 0u, true) == 0u,
+	    "fast spin for rounds 0..2");
+	CHECK(link_poll_ms(3u, 0u, true) == 8u && link_poll_ms(11u, 0u, true) == 8u,
+	    "8 ms poll for rounds 3..11");
+	CHECK(link_poll_ms(12u, 0u, true) == 25u && link_poll_ms(50u, 0u, true) == 25u,
+	    "25 ms deep-idle poll for rounds >= 12");
+	CHECK(link_poll_ms(20u, 1u, true) == 0u, "sync waiters force fast 1 ms spin");
+	CHECK(link_poll_ms(20u, 0u, false) == 0u, "link bring-up (!up) stays fast");
+
+	/* Live link_thread starts, backs off into deep idle, wakes on link_nudge(), and stops cleanly */
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &lthread) == KERN_SUCCESS, "link thread");
+	thread_deallocate(lthread);
+	usleep(80000);
+	seq_before = __atomic_load_n(&link_nudge_seq, __ATOMIC_ACQUIRE);
+	link_nudge();
+	CHECK(__atomic_load_n(&link_nudge_seq, __ATOMIC_ACQUIRE) == seq_before + 1u,
+	    "link_nudge incremented link_nudge_seq");
+	link_stop();
+	CHECK(!link_runs, "link thread stopped cleanly after backoff and nudge");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1060,6 +1102,7 @@ static const struct {
 	{ "gpr_close_reopen_invalidates", gpr_close_reopen_invalidates },
 	{ "glink_intents_capacity_and_dup", glink_intents_capacity_and_dup },
 	{ "gpr_reopen_during_send_and_stale_event", gpr_reopen_during_send_and_stale_event },
+	{ "link_thread_idle_backoff", link_thread_idle_backoff },
 };
 
 int

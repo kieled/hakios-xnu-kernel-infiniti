@@ -1054,6 +1054,42 @@ auto_sleeps_and_dedups_writes(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* Lock-free hakios_backlight_is_off(): false before init, false when lit/dimmed, true once apply_dark()
+ * succeeds at power=0, immediately false on power=1 wake and on quiesce(). */
+static void
+backlight_is_off_accessor(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+
+	CHECK(!hakios_backlight_is_off(), "false before backlight init");
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "panel lit: raw=%u", get("raw"));
+	CHECK(!hakios_backlight_is_off(), "false when display power=1");
+	set("power", 2);
+	EVENTUALLY(get("shown") == 150, 2000, "dimmed to 150: shown=%u", get("shown"));
+	CHECK(!hakios_backlight_is_off(), "false when display power=2 (dimmed)");
+	/* If display GDSC is off so apply_dark() fails, hakios_backlight_is_off() stays false until sent */
+	c.gdsc = 0;
+	set("power", 0);
+	usleep(150000);
+	CHECK(!hakios_backlight_is_off(), "still false while apply_dark() could not reach panel");
+	c.gdsc = 0x80000000;
+	EVENTUALLY(hakios_backlight_is_off() && get("raw") == 0, 2000,
+	    "true once apply_dark() succeeds: off=%u raw=%u", hakios_backlight_is_off(), get("raw"));
+	/* Wake via power=1 clears hakios_backlight_is_off() synchronously */
+	set("power", 1);
+	CHECK(!hakios_backlight_is_off(), "immediately false on power=1 wake");
+	EVENTUALLY(get("raw") == lit, 2000, "panel restored: raw=%u", get("raw"));
+	/* Quiesce also clears hakios_backlight_is_off() */
+	set("power", 0);
+	EVENTUALLY(hakios_backlight_is_off(), 2000, "dark again before quiesce");
+	hakios_backlight_quiesce();
+	CHECK(!hakios_backlight_is_off(), "false after hakios_backlight_quiesce()");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1073,6 +1109,7 @@ main(int argc, char **argv)
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
 		{ "colour_ctl_flush_and_quiesce_clocks", colour_ctl_flush_and_quiesce_clocks },
 		{ "auto_sleeps_and_dedups_writes", auto_sleeps_and_dedups_writes },
+		{ "backlight_is_off_accessor", backlight_is_off_accessor },
 	};
 
 	if (argc < 2) {
