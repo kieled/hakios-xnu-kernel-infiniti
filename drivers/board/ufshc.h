@@ -49,6 +49,9 @@ int ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks);
 int ufshc_sync(uint8_t lun);
 int ufshc_flush(uint8_t lun);
 int ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks);
+int ufshc_dryrun_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks);
+bool ufshc_write_selftest(void);
+void ufshc_write_stats(uint64_t *writes, uint64_t *bytes, uint64_t *refused);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
 

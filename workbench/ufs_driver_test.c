@@ -239,26 +239,36 @@ int ufshc_switch_out(const char *why __unused) { switched_out++; return 0; }
 bool ufshc_list_in(void) { return list_in; }
 #define DARWIN_ON_ITS_UNIT 0x100000ull         /* (where darwin begins on its unit, as a GPT would say) */
 static unsigned ro_latched_calls, native_writes, native_syncs, windows_set_calls, writes_enable_calls;
+static uint64_t native_write_bytes, stub_write_refused;
 static bool stub_ro_latched, stub_writes_enabled, stub_native_write_ok, stub_readback_corrupt;
 static struct ufshc_window stub_win[16];
 static uint32_t stub_win_n;
-static uint8_t stub_written_buf[4096];
-static uint64_t stub_written_lba;
-static bool stub_has_written;
+#define STUB_WRITTEN_MAX 16
+static uint8_t stub_written_buf[STUB_WRITTEN_MAX][4096];
+static uint64_t stub_written_lba[STUB_WRITTEN_MAX];
+static uint32_t stub_written_n;
+static int (*stub_native_read_fn)(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 
 int
-ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
+ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	native_reads++;
 	if (native_error != 0) {
 		return native_error;
 	}
-	if (stub_has_written && len == 4096 && offset == stub_written_lba * 4096) {
-		memcpy(dst, stub_written_buf, 4096);
-		if (stub_readback_corrupt) {
-			dst[0] ^= 0xff;
+	if (len == 4096) {
+		for (uint32_t i = stub_written_n; i-- > 0;) {
+			if (offset == stub_written_lba[i] * 4096) {
+				memcpy(dst, stub_written_buf[i], 4096);
+				if (stub_readback_corrupt) {
+					dst[0] ^= 0xff;
+				}
+				return 0;
+			}
 		}
-		return 0;
+	}
+	if (stub_native_read_fn != NULL) {
+		return stub_native_read_fn(lun, offset, dst, len);
 	}
 	for (uint64_t i = 0; i < len; i++) {
 		dst[i] = made_up(2, offset - DARWIN_ON_ITS_UNIT + i);  /* (darwin's, part 2) */
@@ -278,8 +288,22 @@ ufshc_windows_check(struct ufshc_window *w, uint32_t n)
 		return "bad window count";
 	}
 	for (uint32_t i = 0; i < n; i++) {
-		if (w[i].lun >= 8 || w[i].blocks == 0) {
+		for (uint32_t j = i + 1; j < n; j++) {
+			if (w[j].lun < w[i].lun || (w[j].lun == w[i].lun && w[j].first < w[i].first)) {
+				struct ufshc_window tmp = w[i];
+
+				w[i] = w[j];
+				w[j] = tmp;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].lun >= 8 || w[i].blocks == 0 || w[i].first > 0xffffffffULL ||
+		    w[i].blocks > 0x100000000ULL - w[i].first) {
 			return "bad window";
+		}
+		if (i > 0 && w[i - 1].lun == w[i].lun && w[i - 1].first + w[i - 1].blocks > w[i].first) {
+			return "overlapping windows";
 		}
 	}
 	return NULL;
@@ -306,10 +330,24 @@ ufshc_writes_enable(bool on)
 }
 bool ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64_t end __unused) { return false; }
 bool ufshc_can_write(void) { return !stub_ro_latched && stub_writes_enabled && stub_win_n > 0; }
-int
-ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+bool ufshc_write_selftest(void) { return true; }
+void
+ufshc_write_stats(uint64_t *writes, uint64_t *bytes, uint64_t *refused)
 {
-	if (stub_ro_latched || w == NULL || n == 0 || blocks == 0) {
+	if (writes != NULL) {
+		*writes = native_writes;
+	}
+	if (bytes != NULL) {
+		*bytes = native_write_bytes;
+	}
+	if (refused != NULL) {
+		*refused = stub_write_refused;
+	}
+}
+int
+ufshc_dryrun_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	if (w == NULL || n == 0 || blocks == 0) {
 		return EPERM;
 	}
 	for (uint32_t i = 0; i < n; i++) {
@@ -321,22 +359,34 @@ ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_
 	return EPERM;
 }
 int
-ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
 {
 	if (stub_ro_latched) {
 		return EPERM;
 	}
+	return ufshc_dryrun_check(w, n, lun, lba, blocks);
+}
+int
+ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+{
+	if (stub_ro_latched) {
+		stub_write_refused++;
+		return EPERM;
+	}
 	if (!stub_native_write_ok || !stub_writes_enabled) {
+		stub_write_refused++;
 		return EROFS;
 	}
 	if (ufshc_write_check(stub_win, stub_win_n, lun, lba, blocks) != 0) {
+		stub_write_refused++;
 		return EPERM;
 	}
 	native_writes++;
-	if (blocks == 1 && src != NULL) {
-		memcpy(stub_written_buf, src, 4096);
-		stub_written_lba = lba;
-		stub_has_written = true;
+	native_write_bytes += blocks * 4096;
+	if (blocks == 1 && src != NULL && stub_written_n < STUB_WRITTEN_MAX) {
+		memcpy(stub_written_buf[stub_written_n], src, 4096);
+		stub_written_lba[stub_written_n] = lba;
+		stub_written_n++;
 	}
 	return 0;
 }
@@ -1462,6 +1512,335 @@ var_saver_shielded_and_shutdown(void)
 	CHECK(hakios_var_saver_shielded(4242) == 0, "shield released once VAR_SAVE_DONE");
 }
 
+/* ---- Native LUN 0 GPT fallback, magic guard, 64 MiB upper-half split, and M7.2A/M7.2B tests ---- */
+
+static void
+put_le32(uint8_t *p, uint32_t v)
+{
+	memcpy(p, &v, 4);
+}
+
+static void
+put_le64(uint8_t *p, uint64_t v)
+{
+	memcpy(p, &v, 8);
+}
+
+static void
+gpt_put_entry(uint8_t *arr, uint32_t idx, uint32_t esz, const char *name, uint64_t first_lba, uint64_t last_lba)
+{
+	uint8_t *e = arr + (uint64_t)idx * esz;
+
+	memset(e, 0, esz);
+	e[0] = 0x11;                    /* non-zero PartitionTypeGUID */
+	e[16] = (uint8_t)(idx + 1);     /* UniquePartitionGUID */
+	put_le64(e + 32, first_lba);
+	put_le64(e + 40, last_lba);
+	for (uint32_t i = 0; name[i] != '\0' && i < 36; i++) {
+		e[56 + 2 * i] = (uint8_t)name[i];
+		e[56 + 2 * i + 1] = 0;
+	}
+}
+
+static void
+gpt_build_header(uint8_t *hdr, uint32_t hsz, uint64_t part_lba, uint32_t num_entries, uint32_t entry_size)
+{
+	uint32_t crc;
+
+	memset(hdr, 0, 4096);
+	memcpy(hdr, "EFI PART", 8);
+	put_le32(hdr + 8, 0x00010000u);
+	put_le32(hdr + 12, hsz);
+	put_le64(hdr + 24, 1);          /* MyLBA */
+	put_le64(hdr + 72, part_lba);
+	put_le32(hdr + 80, num_entries);
+	put_le32(hdr + 84, entry_size);
+	crc = crc32(0, hdr, hsz <= 4096 ? hsz : 92);
+	put_le32(hdr + 16, crc);
+}
+
+static uint8_t sim_gpt_hdr[4096];
+static uint8_t sim_gpt_arr[4096 * 4];
+static uint8_t sim_lp_block[16384];
+static uint64_t sim_lp_lun_lba;
+static uint64_t sim_ext0_lba;
+static bool sim_good_magic = true;
+
+static int
+sim_lun0_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	if (lun != 0 || offset % 4096 != 0 || len % 4096 != 0) {
+		return EIO;
+	}
+	memset(dst, 0, (size_t)len);
+	for (uint64_t at = 0; at < len; at += 4096) {
+		uint64_t lba = (offset + at) / 4096;
+
+		if (lba == 1) {
+			memcpy(dst + at, sim_gpt_hdr, 4096);
+		} else if (lba >= 2 && lba < 6) {
+			memcpy(dst + at, sim_gpt_arr + (lba - 2) * 4096, 4096);
+		} else if (sim_lp_lun_lba != 0 && lba >= sim_lp_lun_lba && lba < sim_lp_lun_lba + 4) {
+			memcpy(dst + at, sim_lp_block + (lba - sim_lp_lun_lba) * 4096, 4096);
+		} else if (sim_ext0_lba != 0 && lba == sim_ext0_lba) {
+			if (sim_good_magic) {
+				memcpy(dst + at, UFS_SCRATCH_MAGIC, UFS_SCRATCH_MAGIC_LEN);
+			} else {
+				memcpy(dst + at, "NOT-SCRATCH-DATA", 16);
+			}
+		} else {
+			/* Deterministic non-zero plaintext pattern for other userdata LBAs */
+			memcpy(dst + at, "PLAIN-USERDATA!!", 16);
+			put_le64(dst + at + 16, lba);
+		}
+	}
+	return 0;
+}
+
+/* ufs_gpt_find_lun0() parses valid GPT with real CRC32 and rejects bad signature / CRC / overflow / overlap */
+static void
+gpt_find_lun0_valid_and_rejects(void)
+{
+	uint64_t mlba = 0, mblks = 0, dlba = 0, dblks = 0;
+
+	native_error = 0;
+	stub_native_read_fn = sim_lun0_read;
+	sim_lp_lun_lba = 0;
+	sim_ext0_lba = 0;
+
+	/* Valid GPT with decoy names ("metadata_a", "userdata_gsi") plus exact "metadata" and "userdata" */
+	memset(sim_gpt_arr, 0, sizeof(sim_gpt_arr));
+	gpt_put_entry(sim_gpt_arr, 0, 128, "boot_a", 100, 199);
+	gpt_put_entry(sim_gpt_arr, 1, 128, "metadata_a", 200, 299);
+	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 1000, 17383);
+	gpt_put_entry(sim_gpt_arr, 3, 128, "userdata_gsi", 20000, 30000);
+	gpt_put_entry(sim_gpt_arr, 4, 128, "userdata", 5001964, 61848570);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+
+	CHECK(ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "valid GPT accepted: %s", log_text);
+	CHECK(mlba == 1000 && mblks == 16384 && dlba == 5001964 && dblks == 56846607,
+	    "exact LBAs: meta=%llu+%llu data=%llu+%llu",
+	    (unsigned long long)mlba, (unsigned long long)mblks,
+	    (unsigned long long)dlba, (unsigned long long)dblks);
+
+	/* Bad signature */
+	sim_gpt_hdr[0] = 'X';
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "bad signature rejected");
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+
+	/* Bad header CRC32 */
+	sim_gpt_hdr[16] ^= 0x01;
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "bad CRC32 rejected");
+
+	/* Bad header_size (< 92) */
+	gpt_build_header(sim_gpt_hdr, 64, 2, 16, 128);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "header_size < 92 rejected");
+
+	/* Too many entries (> 256) */
+	gpt_build_header(sim_gpt_hdr, 92, 2, 257, 128);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "num_entries > 256 rejected");
+
+	/* Entry size too small (< 128) */
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 64);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "entry_size < 128 rejected");
+
+	/* Restore valid header, mutate partition ranges: start==0, end<start, 64-bit overflow, overlap */
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 0, 100);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "first_lba==0 rejected");
+
+	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 1000, 999);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "last_lba < first_lba rejected");
+
+	gpt_put_entry(sim_gpt_arr, 2, 128, "metadata", 1000, 17383);
+	gpt_put_entry(sim_gpt_arr, 4, 128, "userdata", 5001964, (UINT64_MAX / 4096) + 10);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "64-bit byte overflow rejected");
+
+	gpt_put_entry(sim_gpt_arr, 4, 128, "userdata", 15000, 30000);
+	CHECK(!ufs_gpt_find_lun0(&mlba, &mblks, &dlba, &dblks), "overlapping metadata/userdata rejected");
+
+	stub_native_read_fn = NULL;
+}
+
+/* Magic guard rejects wrong size or missing/mismatched "HAKIOS-M72A-SCR0" magic */
+static void
+scratch_magic_and_size_guard(void)
+{
+	uint8_t blk[4096];
+	const char *why = NULL;
+
+	memset(blk, 0, sizeof(blk));
+	memcpy(blk, UFS_SCRATCH_MAGIC, UFS_SCRATCH_MAGIC_LEN);
+	CHECK(ufs_scratch_guard_check(UFS_SCRATCH_TOTAL_BYTES, blk, &why), "exact 128 MiB + magic accepted");
+
+	CHECK(!ufs_scratch_guard_check(UFS_SCRATCH_TOTAL_BYTES - 4096, blk, &why), "128 MiB - 4 KiB rejected");
+	CHECK(!ufs_scratch_guard_check(UFS_SCRATCH_TOTAL_BYTES + 4096, blk, &why), "128 MiB + 4 KiB rejected");
+	CHECK(!ufs_scratch_guard_check(UFS_SCRATCH_SPLIT_BYTES, blk, &why), "64 MiB rejected");
+	CHECK(!ufs_scratch_guard_check(0, blk, &why), "0 bytes rejected");
+
+	blk[15] = '1';
+	CHECK(!ufs_scratch_guard_check(UFS_SCRATCH_TOTAL_BYTES, blk, &why), "mismatched last magic byte rejected");
+	memset(blk, 0, sizeof(blk));
+	CHECK(!ufs_scratch_guard_check(UFS_SCRATCH_TOTAL_BYTES, blk, &why), "zeroed block rejected");
+	CHECK(!ufs_scratch_guard_check(UFS_SCRATCH_TOTAL_BYTES, NULL, &why), "NULL block rejected");
+}
+
+/* Split at 64 MiB excludes lower half completely from ufshc_window (including lower half of a straddling extent) */
+static void
+dsu_split_64mib_excludes_lower_half(void)
+{
+	struct ufs_dsu_extent exts[4] = {
+		{ 0ULL,           6000000ULL * 4096, 48ULL << 20 },   /* [0, 48 MiB): wholly lower */
+		{ 48ULL << 20,    7000000ULL * 4096, 32ULL << 20 },   /* [48, 80 MiB): straddles 64 MiB! */
+		{ 80ULL << 20,    6500000ULL * 4096, 32ULL << 20 },   /* [80, 112 MiB): upper (lower disk LBA) */
+		{ 112ULL << 20,   8000000ULL * 4096, 16ULL << 20 },   /* [112, 128 MiB): upper */
+	};
+	struct ufshc_window *w = NULL;
+	uint32_t n = 0, cap = 0;
+	const char *why = NULL;
+	uint64_t total_blks = 0;
+
+	ufs_dsu_ext = exts;
+	ufs_dsu_n = 4;
+	ufs_dsu_bytes = UFS_SCRATCH_TOTAL_BYTES;
+	ufs_dsu_lun = 0;
+	ufs_dsu_native = true;
+	ufs_dsu_unaligned = 0;
+
+	CHECK(ufs_dsu_build_upper_windows(UFS_SCRATCH_SPLIT_BYTES, 5001964ULL, 56846607ULL, &w, &n, &cap, &why),
+	    "upper-half windows built: %s", why ? why : "ok");
+	CHECK(n == 3, "3 upper windows (ext[0] wholly excluded): got %u", n);
+	for (uint32_t i = 0; i < n; i++) {
+		total_blks += w[i].blocks;
+	}
+	CHECK(total_blks == 16384, "total upper blocks == 64 MiB (16384): got %llu", (unsigned long long)total_blks);
+	/* Sorted by disk LBA: 6500000 (+8192), 7004096 (+4096), 8000000 (+4096) */
+	CHECK(w[0].lun == 0 && w[0].first == 6500000 && w[0].blocks == 8192, "w[0] sorted disk LBA 6500000");
+	CHECK(w[1].lun == 0 && w[1].first == 7004096 && w[1].blocks == 4096, "w[1] upper half of straddling ext[1]");
+	CHECK(w[2].lun == 0 && w[2].first == 8000000 && w[2].blocks == 4096, "w[2] disk LBA 8000000");
+
+	/* Lower half completely excluded */
+	CHECK(ufshc_dryrun_check(w, n, 0, 6000000, 1) == EPERM, "ext[0] start refused");
+	CHECK(ufshc_dryrun_check(w, n, 0, 6012287, 1) == EPERM, "ext[0] end refused");
+	CHECK(ufshc_dryrun_check(w, n, 0, 7000000, 1) == EPERM, "straddling ext[1] lower start refused");
+	CHECK(ufshc_dryrun_check(w, n, 0, 7004095, 1) == EPERM, "1 block before 64 MiB split refused");
+	CHECK(ufshc_dryrun_check(w, n, 0, 6508192, 1) == EPERM, "inter-extent gap refused");
+	/* Upper half accepted */
+	CHECK(ufshc_dryrun_check(w, n, 0, 7004096, 1) == 0, "exact 64 MiB split accepted");
+	CHECK(ufshc_dryrun_check(w, n, 0, 6500000, 8192) == 0, "whole w[0] accepted");
+	CHECK(ufshc_dryrun_check(w, n, 0, 8004095, 1) == 0, "last block of 128 MiB accepted");
+
+	kfree_data(w, cap * sizeof(*w));
+	ufs_dsu_ext = NULL;
+	ufs_dsu_n = 0;
+}
+
+static void
+sim_build_dsu_lp(uint64_t userdata_lba)
+{
+	/* 4 extents summing to 128 MiB (262144 x 512B sectors), inside userdata */
+	static const struct { uint64_t lba_off, blks; } ex[4] = {
+		{ 100000, 12288 },      /* [0, 48 MiB) */
+		{ 200000, 8192 },       /* [48, 80 MiB): straddles 64 MiB! */
+		{ 250000, 8192 },       /* [80, 112 MiB) */
+		{ 300000, 4096 },       /* [112, 128 MiB) */
+	};
+	uint8_t *p = sim_lp_block;
+	uint8_t *h = p + 4096;
+	uint8_t *t = h + 128;
+
+	memset(sim_lp_block, 0, sizeof(sim_lp_block));
+	put_le32(p, UFS_LP_GEOMETRY);
+	put_le32(h, UFS_LP_HEADER);
+	put_le32(h + 8, 128);
+	put_le32(h + 44, 52 + 4 * 24);
+	put_le32(h + 80, 0);            /* partitions offset */
+	put_le32(h + 84, 1);            /* num partitions */
+	put_le32(h + 88, 52);           /* partition entry size */
+	put_le32(h + 92, 52);           /* extents offset */
+	put_le32(h + 96, 4);            /* num extents */
+	put_le32(h + 100, 24);          /* extent entry size */
+	memcpy(t, "system_gsi", sizeof("system_gsi"));
+	put_le32(t + 40, 0);
+	put_le32(t + 44, 4);
+	for (uint32_t i = 0; i < 4; i++) {
+		uint8_t *e = t + 52 + i * 24;
+
+		put_le64(e, ex[i].blks * 8);
+		put_le32(e + 8, 0);
+		put_le64(e + 12, ex[i].lba_off * 8);
+		put_le32(e + 20, 0);
+	}
+	sim_ext0_lba = userdata_lba + ex[0].lba_off;
+}
+
+/* End-to-end M7.2A dry-run and M7.2B magic-guarded scratch test via native LUN 0 GPT fallback on !UFS_OWN board */
+static void
+native_gpt_dsu_dryrun_and_scratch_e2e(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned c = which ? (unsigned)atoi(which) : 0;
+
+	/* Small 512 KiB metadata partition (128 blocks) + 200 GiB userdata on LUN 0 */
+	memset(sim_gpt_arr, 0, sizeof(sim_gpt_arr));
+	gpt_put_entry(sim_gpt_arr, 0, 128, "metadata", 1000, 1127);
+	gpt_put_entry(sim_gpt_arr, 1, 128, "userdata", 5001964, 61848570);
+	gpt_build_header(sim_gpt_hdr, 92, 2, 16, 128);
+	sim_lp_lun_lba = 1000 + 70;     /* crosses 64-block (256 KiB) chunk boundary! */
+	sim_build_dsu_lp(5001964);
+	sim_good_magic = (c != 2);
+
+	if (c == 0) {
+		loader("ufs_nw=1");
+	} else if (c == 1 || c == 2) {
+		loader("ufs_nwr=1 ufs_ro=0 ufs_scratch_test=1");
+	} else {
+		loader("ufs_nwr=1 ufs_scratch_test=1");
+	}
+	board = "phone-cmd";            /* !UFS_OWN (same as infiniti!) */
+	native_error = 0;
+	stub_native_read_fn = sim_lun0_read;
+	stub_native_write_ok = true;
+	hakios_ufs_init();
+	/* Simulate native mapping active on LUN 0 and re-invoke ufs_nw_setup() */
+	if (c == 1 || c == 2) {
+		/* Undo the belt-and-suspenders RO latch from init (since ufshc_probe stub returns false) to test live run */
+		stub_ro_latched = false;
+	}
+	ufs_native_on = true;
+	ufs_nw_setup();
+
+	if (c == 0) {
+		/* M7.2A dry-run: zero writes, RO stayed latched, PASS logged */
+		CHECK(ufs_ro_latched && stub_ro_latched, "M7.2A: RO latch stayed active");
+		CHECK(native_writes == 0 && native_write_bytes == 0 && windows_set_calls <= 1, "M7.2A: zero writes");
+		CHECK(logged("ufs: gpt: LUN 0 GPT valid"), "M7.2A: logged GPT discovery: %s", log_text);
+		CHECK(logged("ufs: dsu dryrun: PASS"), "M7.2A: dry-run PASS: %s", log_text);
+	} else if (c == 1) {
+		/* M7.2B full scratch test: sealed upper 64 MiB, negative guards refused, 4 writes+syncs+readbacks, then RO latched */
+		CHECK(windows_set_calls == 1, "M7.2B: windows sealed once: %u", windows_set_calls);
+		CHECK(stub_write_refused >= 7, "M7.2B: all 7 negative guards refused: %llu", (unsigned long long)stub_write_refused);
+		CHECK(native_writes == 4 && native_syncs == 4 && native_write_bytes == 4 * 4096,
+		    "M7.2B: 4 writes + 4 syncs: w=%u s=%u b=%llu", native_writes, native_syncs, (unsigned long long)native_write_bytes);
+		CHECK(ufs_ro_latched && stub_ro_latched && !ufshc_can_write(), "M7.2B: RO latched immediately after test");
+		CHECK(logged("ufs: scratch test: negative guards PASS (7/7"), "M7.2B: neg guards PASS: %s", log_text);
+		CHECK(logged("ufs: scratch test: PASS"), "M7.2B: overall PASS: %s", log_text);
+	} else if (c == 2) {
+		/* M7.2B wrong offset-0 magic: fails closed with 0 writes and RO latched */
+		CHECK(windows_set_calls == 0 && native_writes == 0 && native_syncs == 0,
+		    "M7.2B bad magic: 0 seals and 0 writes");
+		CHECK(ufs_ro_latched && stub_ro_latched, "M7.2B bad magic: RO latched");
+		CHECK(logged("does not match HAKIOS-M72A-SCR0 magic"), "M7.2B bad magic logged: %s", log_text);
+	} else {
+		/* M7.2B missing explicit ufs_ro=0: fails closed with 0 writes and RO latched */
+		CHECK(windows_set_calls == 0 && native_writes == 0 && native_syncs == 0,
+		    "M7.2B missing ufs_ro=0: 0 seals and 0 writes");
+		CHECK(ufs_ro_latched && stub_ro_latched, "M7.2B missing ufs_ro=0: RO latched");
+		CHECK(logged("explicit ufs_ro=0 required"), "M7.2B missing ufs_ro=0 logged: %s", log_text);
+	}
+	stub_native_read_fn = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1487,6 +1866,10 @@ main(int argc, char **argv)
 		{ "ufs_nwr_blocked_by_ufs_ro", ufs_nwr_blocked_by_ufs_ro, 1 },
 		{ "ufs_nwr_native_write_and_readback_mismatch", ufs_nwr_native_write_and_readback_mismatch, 1 },
 		{ "var_saver_shielded_and_shutdown", var_saver_shielded_and_shutdown, 1 },
+		{ "gpt_find_lun0_valid_and_rejects", gpt_find_lun0_valid_and_rejects, 1 },
+		{ "scratch_magic_and_size_guard", scratch_magic_and_size_guard, 1 },
+		{ "dsu_split_64mib_excludes_lower_half", dsu_split_64mib_excludes_lower_half, 1 },
+		{ "native_gpt_dsu_dryrun_and_scratch_e2e", native_gpt_dsu_dryrun_and_scratch_e2e, 4 },
 	};
 
 	if (argc < 2) {

@@ -625,17 +625,17 @@ hc_make_sync(struct hc_cmd *c, uint8_t lun, uint8_t tag)
 }
 
 /*
- * Whether a write of blocks [lba, lba + blocks) of unit lun would be sent against the sorted windows w (n of them):
- * 0, or EPERM. Pure: what ufshc_write() would make, a slot's buffer at a time, put through the write whitelist;
- * nothing touches the controller. board/ufs.c's dry run (ufs_nw=1) asks this for every planned piece.
+ * Pure in-memory multi-extent write-whitelist dry-run check against candidate sorted windows w (n of them).
+ * Identical to ufshc_write_check() except it works even when hc_ro_latched is set (for zero-write M7.2A
+ * validation while hardware remains irreversibly read-only). Touches zero registers and seals zero windows.
  */
 int
-ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+ufshc_dryrun_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
 {
 	uint64_t per = hc_slot_buffer / BLOCK;
 	uint32_t mask = hc_lun_mask;
 
-	if (__atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE) || w == NULL || n == 0 || blocks == 0 || lun >= 8 ||
+	if (w == NULL || n == 0 || blocks == 0 || lun >= 8 ||
 	    (mask & (1u << lun)) == 0 || !hc_window_has(w, n, lun, lba, blocks)) {
 		return EPERM;
 	}
@@ -656,6 +656,20 @@ ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_
 		hc_make_sync(&c, lun, 1);
 		return hc_write_refusal(c.upiu, c.dw0, w, n) == NULL ? 0 : EPERM;
 	}
+}
+
+/*
+ * Whether a write of blocks [lba, lba + blocks) of unit lun would be sent against the sorted windows w (n of them):
+ * 0, or EPERM. Pure: what ufshc_write() would make, a slot's buffer at a time, put through the write whitelist;
+ * nothing touches the controller. board/ufs.c's dry run (ufs_nw=1) asks this for every planned piece.
+ */
+int
+ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	if (__atomic_load_n(&hc_ro_latched, __ATOMIC_ACQUIRE)) {
+		return EPERM;
+	}
+	return ufshc_dryrun_check(w, n, lun, lba, blocks);
 }
 
 static void
@@ -1278,6 +1292,26 @@ hc_write_selftest(void)
 	hc_say("ufs: native: the write list tried on %u commands made up and never sent, against a multi-extent table: %s\n",
 	    (unsigned)(sizeof(cases) / sizeof(cases[0])) + 6, right ? "as it should" : "WRONG");
 	return right;
+}
+
+bool
+ufshc_write_selftest(void)
+{
+	return hc_write_selftest();
+}
+
+void
+ufshc_write_stats(uint64_t *writes, uint64_t *bytes, uint64_t *refused)
+{
+	if (writes != NULL) {
+		*writes = __atomic_load_n(&hc_writes, __ATOMIC_RELAXED);
+	}
+	if (bytes != NULL) {
+		*bytes = __atomic_load_n(&hc_write_bytes, __ATOMIC_RELAXED);
+	}
+	if (refused != NULL) {
+		*refused = __atomic_load_n(&hc_write_refused, __ATOMIC_RELAXED);
+	}
 }
 
 /*
