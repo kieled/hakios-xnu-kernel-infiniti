@@ -79,14 +79,31 @@ static volatile int32_t vbat_batt_tenths = VBAT_TENTHS_UNKNOWN;
 static volatile int32_t vbat_skin_tenths = VBAT_TENTHS_UNKNOWN;
 static uint16_t adc_channel;
 static vm_offset_t adc_write;
-static struct hakios_spmi usbin_arb;            /* SPMI bus 1, for USBIN_INT_RT_STS: strictly read-only */
+static struct hakios_spmi usbin_arb;            /* SPMI bus 1, for USBIN_INT_RT_STS & RO BCL: strictly read-only */
 static int usbin_channel = -1;                  /* its channel there; -1: none, cable state unknown */
+static uint32_t bcl_power = 0;                  /* boot-arg bcl_power=0/1: opt-in RO SPMI bcl@4700 watt-meter (default 0) */
+static uint32_t bcl_qg_adc = 0;                 /* boot-arg bcl_qg_adc=0/1: 0 = default scale, 1 = 5A QG half scale */
+static int bcl_channel = -1;                    /* bus-1 SPMI channel for pmih010x@7 bcl@4700 (PPID 0x747), strictly RO */
+static uint8_t bcl_dig_major = 0;               /* QPNP DIG_MAJOR_REV: >= 5 selects PMIC7 16-bit LE ADC reads */
+static volatile int32_t bcl_vbat_mv = -1;
+static volatile int32_t bcl_ibat_ma = 0;
+static volatile int32_t bcl_power_mw = 0;
+static volatile uint64_t bcl_power_accum = 0;
+static volatile uint32_t bcl_detected_cells = 1;
 
 SYSCTL_NODE(_hw, OID_AUTO, vbat, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "PMK8850 battery and skin thermistor telemetry");
 SYSCTL_INT(_hw_vbat, OID_AUTO, batt_tenths, CTLFLAG_RD | CTLFLAG_LOCKED,
     __DEVOLATILE(int32_t *, &vbat_batt_tenths), 0, "battery thermistor temperature in tenths of a degree C (-2730 unknown)");
 SYSCTL_INT(_hw_vbat, OID_AUTO, skin_tenths, CTLFLAG_RD | CTLFLAG_LOCKED,
     __DEVOLATILE(int32_t *, &vbat_skin_tenths), 0, "skin thermistor temperature in tenths of a degree C (-2730 unknown)");
+
+SYSCTL_NODE(_hw, OID_AUTO, bcl, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Read-only SPMI PMIC7 BCL live power telemetry (bcl_power=1)");
+SYSCTL_INT(_hw_bcl, OID_AUTO, vbat_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int32_t *, &bcl_vbat_mv), 0, "BCL live battery voltage in mV (-1 unavailable)");
+SYSCTL_INT(_hw_bcl, OID_AUTO, ibat_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int32_t *, &bcl_ibat_ma), 0, "BCL live battery current in mA (positive = discharge)");
+SYSCTL_INT(_hw_bcl, OID_AUTO, power_mw, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int32_t *, &bcl_power_mw), 0, "BCL live battery power in mW (positive = discharge)");
 
 static const char *
 adc_read(uint8_t reg, uint8_t *bytes, uint32_t count)
@@ -252,6 +269,92 @@ vbat_read_thermistors(unsigned tick)
 	return batt_c100;
 }
 
+/*
+ * Read-only 1 Hz BCL watt-meter sample from pmih010x@7 bcl@4700 via SPMI bus-1 observer.
+ * Zero writes ever; updates hw.bcl.{vbat_mv,ibat_ma,power_mw} and rolling average for thermal.c.
+ */
+static void
+vbat_bcl_sample(unsigned sample_num)
+{
+	const char *p1 = NULL, *p2 = NULL;
+	uint8_t vbuf[2] = { 0, 0 }, ibuf[2] = { 0, 0 };
+	bool pmic7 = vbat_bcl_is_pmic7(bcl_dig_major) != 0;
+	uint32_t nbytes = pmic7 ? 2u : 1u;
+
+	if (bcl_channel < 0) {
+		return;
+	}
+	for (int tries = 0; tries < 3; tries++) {
+		hakios_spmi_lock();
+		p1 = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, (uint32_t)bcl_channel),
+		    VBAT_BCL_REG_VBAT_ADC, vbuf, nbytes);
+		if (p1 == NULL) {
+			p2 = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, (uint32_t)bcl_channel),
+			    VBAT_BCL_REG_IBAT_ADC, ibuf, nbytes);
+		}
+		hakios_spmi_unlock();
+		if ((p1 == NULL || strcmp(p1, SPMI_SAYS_DROPPED) != 0) &&
+		    (p2 == NULL || strcmp(p2, SPMI_SAYS_DROPPED) != 0)) {
+			break;
+		}
+	}
+	if (p1 != NULL || p2 != NULL) {
+		if (sample_num < 3u) {
+			say("vbat: bcl: sample %u spmi read err: %s\n", sample_num, p1 != NULL ? p1 : p2);
+		}
+		return;
+	}
+	unsigned cells = vbat_cells != 0u ? vbat_cells : __atomic_load_n(&bcl_detected_cells, __ATOMIC_RELAXED);
+	uint16_t raw_v = pmic7 ? (uint16_t)(vbuf[0] | ((uint16_t)vbuf[1] << 8)) : (uint16_t)vbuf[0];
+	uint16_t raw_i = pmic7 ? (uint16_t)(ibuf[0] | ((uint16_t)ibuf[1] << 8)) : (uint16_t)ibuf[0];
+	int32_t mv = pmic7 ? vbat_bcl_vbat_mv_pmic7(raw_v, cells) : vbat_bcl_vbat_mv((uint8_t)raw_v, cells);
+	int32_t ma = pmic7 ? vbat_bcl_ibat_ma_pmic7(raw_i, bcl_qg_adc != 0u) :
+	    vbat_bcl_ibat_ma((uint8_t)raw_i, bcl_qg_adc != 0u);
+
+	if (mv < 0) {
+		if (sample_num < 3u) {
+			say("vbat: bcl: sample %u raw v=%#x i=%#x (rev=%u cells=%u; mv OOB -> skipped)\n",
+			    sample_num, raw_v, raw_i, bcl_dig_major, cells);
+		}
+		return;
+	}
+	int32_t mw = vbat_bcl_power_mw(mv, ma);
+
+	__atomic_store_n(&bcl_vbat_mv, mv, __ATOMIC_RELEASE);
+	__atomic_store_n(&bcl_ibat_ma, ma, __ATOMIC_RELEASE);
+	__atomic_store_n(&bcl_power_mw, mw, __ATOMIC_RELEASE);
+	{
+		uint64_t cur = __atomic_load_n(&bcl_power_accum, __ATOMIC_RELAXED);
+		uint64_t next;
+
+		do {
+			next = vbat_bcl_accum_add(cur, mw);
+			if (next == cur) {
+				break;
+			}
+		} while (!__atomic_compare_exchange_n(&bcl_power_accum, &cur, next, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+	}
+	if (sample_num < 3u || (sample_num % 60u) == 0u) {
+		say("vbat: bcl: %d mV, %d mA -> %d mW (raw v=%#x i=%#x rev=%u cells=%u qg=%u)\n",
+		    mv, ma, mw, raw_v, raw_i, bcl_dig_major, cells, bcl_qg_adc);
+	}
+}
+
+/* Consume rolling average BCL power (mW) for thermal.c's 10 s log; returns false when disabled/no samples. */
+bool hakios_bcl_avg_power_mw(int32_t *out_mw);
+bool
+hakios_bcl_avg_power_mw(int32_t *out_mw)
+{
+	uint64_t packed;
+
+	if (bcl_channel < 0 || out_mw == NULL) {
+		return false;
+	}
+	packed = __atomic_exchange_n(&bcl_power_accum, 0ULL, __ATOMIC_ACQ_REL);
+	return vbat_bcl_accum_avg(packed, out_mw) != 0;
+}
+
 /* Is the USB cable in? 1 in, 0 out, -1 not known (no USB input found or read failed). Strictly read-only. */
 static int
 vbat_cable(void)
@@ -328,6 +431,7 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 		}
 		return;
 	}
+	__atomic_store_n(&bcl_detected_cells, detected_cells, __ATOMIC_RELAXED);
 	now = vbat_charging_now(cable, iin, iin_charging);
 	charging = vbat_charge_look(&v->charge, now, cable);
 	changed = cable != v->cable || charging != was;
@@ -372,11 +476,16 @@ vbat_thread(__unused void *parameter, __unused wait_result_t result)
 		say("vbat: PMK8850 voltage ADC: type %#x, subtype %#x; handshake %#x, status %#x\n", is[0], is[1],
 		    adc_byte(ADC_HS), adc_byte(ADC_STATUS1));
 	}
+	unsigned bcl_ticks = 0;
+
 	for (unsigned tick = 0;; tick++) {
 		vbat_look(&v, tick);
-		/* Between rounds, poll USB-in every CABLE_LOOK_MS; trigger an immediate round + settle rounds on change */
+		/* Between rounds, poll USB-in (and optional RO BCL watt-meter) every CABLE_LOOK_MS (1 s). */
 		for (unsigned waited = 0; waited < VBAT_SECONDS * 1000; waited += CABLE_LOOK_MS) {
 			delay_for_interval(CABLE_LOOK_MS, NSEC_PER_MSEC);
+			if (bcl_channel >= 0) {
+				vbat_bcl_sample(bcl_ticks++);
+			}
 			if (usbin_channel >= 0 && (plug_watch_look(&v.watch, vbat_cable(), vbat_now_ms()) ||
 			    plug_watch_due(&v.watch, vbat_now_ms()))) {
 				break;
@@ -414,6 +523,47 @@ vbat_find_usbin(void)
 	say("vbat: no channel for the charger's USB input on SPMI bus 1: cable state unknown (taken for in)\n");
 }
 
+/* Locate pmih010x@7 bcl@4700 (PPID 0x747) on SPMI bus 1 strictly read-only when bcl_power=1. */
+static void
+vbat_find_bcl(void)
+{
+	if (bcl_power == 0u) {
+		return;
+	}
+	if (usbin_arb.channels == 0 && !hakios_spmi_map_bus(&usbin_arb, 1)) {
+		say("vbat: bcl: SPMI bus 1 not mapped; watt-meter disabled\n");
+		return;
+	}
+	for (uint32_t n = 0; n < usbin_arb.channels; n++) {
+		if (SPMI_ID_OF(hakios_spmi_channel_map(&usbin_arb, n)) == VBAT_BCL_ID) {
+			uint8_t is[2] = { 0, 0 }, dig_major = 0, mon = 0;
+			const char *p1, *p2 = NULL, *p3 = NULL;
+
+			hakios_spmi_lock();
+			p1 = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, n), VBAT_BCL_REG_TYPE, is, 2);
+			if (p1 == NULL) {
+				p2 = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, n), VBAT_BCL_REG_MONITOR_EN, &mon, 1);
+			}
+			if (p1 == NULL && p2 == NULL) {
+				p3 = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, n), VBAT_BCL_REG_DIG_MAJOR, &dig_major, 1);
+			}
+			hakios_spmi_unlock();
+			if (p1 == NULL && p2 == NULL && p3 == NULL && vbat_bcl_id_ok(is[0], is[1], mon)) {
+				bcl_channel = (int)n;
+				bcl_dig_major = dig_major;
+				say("vbat: bcl: channel %u of SPMI bus 1 (ppid 0x747 type=%#x subtype=%#x rev=%u mon=%#x %s) active (read-only)\n",
+				    n, is[0], is[1], dig_major, mon, vbat_bcl_is_pmic7(dig_major) ? "pmic7-16b" : "pmic5-8b");
+				return;
+			}
+			say("vbat: bcl: channel %u of SPMI bus 1 rejected (type=%#x subtype=%#x rev=%u mon=%#x err=%s): disabled\n",
+			    n, is[0], is[1], dig_major, mon,
+			    p1 != NULL ? p1 : (p2 != NULL ? p2 : (p3 != NULL ? p3 : "id/monitor check failed")));
+			return;
+		}
+	}
+	say("vbat: bcl: no channel for ppid 0x747 on SPMI bus 1; watt-meter disabled\n");
+}
+
 void
 hakios_vbat_init(void)
 {
@@ -448,6 +598,10 @@ hakios_vbat_init(void)
 		vbat_prescale = asked_prescale;
 	}
 	(void)PE_parse_boot_argn("vbat_therm", &vbat_therm, sizeof(vbat_therm));
+	/* boot-arg bcl_power=0/1: opt-in read-only SPMI pmih010x@7 bcl@4700 watt-meter (default 0) */
+	(void)PE_parse_boot_argn("bcl_power", &bcl_power, sizeof(bcl_power));
+	/* boot-arg bcl_qg_adc=0/1: 0 = 10A FG IBAT scale (default), 1 = 5A QG IBAT scale */
+	(void)PE_parse_boot_argn("bcl_qg_adc", &bcl_qg_adc, sizeof(bcl_qg_adc));
 	{
 		uint32_t asked_fs = 0;
 
@@ -485,6 +639,7 @@ hakios_vbat_init(void)
 		return;
 	}
 	vbat_find_usbin();
+	vbat_find_bcl();
 	if (kernel_thread_start(vbat_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

@@ -560,16 +560,18 @@ hakios_lowdma_alloc(uint64_t bytes, uint64_t align)
 		uint32_t mb = 0;
 
 		gLowDmaChecked = true;
-		if (PE_parse_boot_argn("lowdma", &base, sizeof(base)) && base != 0 && base < 0x100000000ULL) {
+		if (PE_parse_boot_argn("lowdma", &base, sizeof(base)) && base < 0x100000000ULL) {
 			if (!PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) || mb == 0) {
 				mb = 64;
 			}
 			if (mb <= 4096) {
 				uint64_t size = (uint64_t) mb << 20;
-				if (base + size >= base && base + size <= 0x100000000ULL) {
-					gLowDmaBase = gLowDmaNext = base;
+				if (base + size > base && base + size <= 0x100000000ULL) {
+					gLowDmaBase = base;
+					/* Keep address 0 out of returned allocations (0 signals unavailable to callers). */
+					gLowDmaNext = (base == 0 && size > PAGE_SIZE) ? PAGE_SIZE : base;
 					gLowDmaEnd = base + size;
-					if (hakios_normal_nc_lo == 0) {
+					if (hakios_normal_nc_hi == 0) {
 						hakios_normal_nc_lo = gLowDmaBase;
 						hakios_normal_nc_hi = gLowDmaEnd;
 					}
@@ -579,7 +581,7 @@ hakios_lowdma_alloc(uint64_t bytes, uint64_t align)
 			}
 		}
 	}
-	if (gLowDmaBase == 0) {
+	if (gLowDmaEnd <= gLowDmaBase) {
 		lck_mtx_unlock(&gLowDmaLock);
 		return 0;
 	}

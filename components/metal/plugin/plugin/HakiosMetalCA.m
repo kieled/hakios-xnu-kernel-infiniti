@@ -2660,28 +2660,45 @@ hmd_next(id self, SEL cmd)
 	return drawable;
 }
 
-/* a present: counted, and whether its surface reads all zero right now (5 pixels of a 4-byte format) */
+/* a present: counted, and one-shot check whether its surface reads non-zero (5 pixels of a 4-byte format) */
 static void
 hmd_presenting(id self)
 {
-	IOSurfaceRef surface = hmd_surface_of(self);
 	static _Atomic int said_content;
 	uint64_t n = atomic_fetch_add(&hmd_presented, 1);
 
+	/* One-shot per process: once first non-empty frame is observed, avoid per-frame IOSurfaceLock + CPU readback */
+	if (atomic_load_explicit(&said_content, memory_order_relaxed) != 0) return;
+
+	IOSurfaceRef surface = hmd_surface_of(self);
 	if (surface == NULL || IOSurfaceGetBytesPerElement(surface) != 4) return;
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
 	{
 		const uint8_t *b = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
-		const size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface), row = IOSurfaceGetBytesPerRow(surface);
-		const size_t at[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};
+		const size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface);
+		const size_t row = IOSurfaceGetBytesPerRow(surface), alloc_sz = IOSurfaceGetAllocSize(surface);
+		bool valid = false;
+
+		if (b != NULL && w > 0 && h > 0 && w <= SIZE_MAX / 4) {
+			const size_t row_bytes = w * 4;
+
+			if (row >= row_bytes && (h - 1) <= (SIZE_MAX - row_bytes) / row) {
+				const size_t needed = (h - 1) * row + row_bytes;
+				valid = alloc_sz >= needed;
+			}
+		}
 		uint32_t any = 0, px = 0;
 
-		for (int k = 0; k < 5 && b != NULL; k++) {
-			memcpy(&px, b + at[k][1] * row + at[k][0] * 4, 4);
-			any |= px;
+		if (valid) {
+			const size_t at[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};
+
+			for (int k = 0; k < 5; k++) {
+				memcpy(&px, b + at[k][1] * row + at[k][0] * 4, 4);
+				any |= px;
+			}
 		}
 		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-		if (b == NULL) return;
+		if (!valid) return;
 		if (any == 0) {
 			atomic_fetch_add(&hmd_empty, 1);
 		} else if (atomic_exchange(&said_content, 1) == 0) {
@@ -2875,15 +2892,24 @@ hmd_install(void)
 		hm_print("drawables: Unknown store actions %s (m2v_unknown_store=0: not); late setters %s\n",
 		    hmd_store_fix && hmd_orig_rce ? "made stores" : "left as they are", late_state);
 	}
+	bool hmd_tele_on = false;
 	{
+		char args[1024] = "", value[16] = "";
+
+		(void)hm_read_bootargs(args, sizeof(args));
+		if (hm_boot_arg_extract_value(args, "m2v_tele=", value, sizeof(value)) && atoi(value) > 0) {
+			hmd_tele_on = true;
+		}
+	}
+	if (hmd_tele_on) {
 		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 
 		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
 		dispatch_source_set_event_handler(timer, ^{ hmd_tick(); });
 		dispatch_resume(timer);
 	}
-	hm_print("drawables: counted (layouts of %s: %s; unstick %s)\n", build[0] ? build : "?", hmd_known_build ? "known" : "not known",
-	    hmd_unstick_on ? "on" : "off");
+	hm_print("drawables: counted (layouts of %s: %s; unstick %s; ticker %s)\n", build[0] ? build : "?",
+	    hmd_known_build ? "known" : "not known", hmd_unstick_on ? "on" : "off", hmd_tele_on ? "on (m2v_tele)" : "off");
 }
 
 /* Per-user cache directory checks and /hakios/share/m2v-seed seeding live in hm_m2v_cache.h/.c. */

@@ -398,4 +398,197 @@ vbat_ntc_hundredths(int code, uint32_t full_scale)
 	return c100;
 }
 
+/*
+ * Read-only Qualcomm PMIC5/PMIC7 BCL-v5 live watt-meter (pmih010x@7 bcl@4700 on SPMI bus 1, PPID 0x747;
+ * boot-arg bcl_power=1, default 0). Matches ColorOS bcl_pmic5.ko register offsets and scaling constants
+ * for both PMIC5 (DIG_MAJOR_REV <= 4, 8-bit ADC) and PMIC7 (DIG_MAJOR_REV >= 5, 16-bit LE ADC); strictly
+ * read-only via SPMI observer with zero writes to the PMIC.
+ */
+#define VBAT_BCL_ID                     0x747u  /* SPMI bus 1, slave 7, peripheral 0x47 (bcl@4700) */
+#define VBAT_BCL_REG_DIG_MAJOR          0x01u   /* QPNP DIG_MAJOR_REV (>= 5 -> PMIC7 16-bit ADC) */
+#define VBAT_BCL_REG_TYPE               0x04u   /* QPNP PERPH_TYPE */
+#define VBAT_BCL_REG_SUBTYPE            0x05u   /* QPNP PERPH_SUBTYPE */
+#define VBAT_BCL_REG_MONITOR_EN         0x46u   /* BCL_MONITOR_EN (bit 7 = monitoring active) */
+#define VBAT_BCL_REG_VBAT_ADC           0x76u   /* BCL_VBAT_READ (8-bit PMIC5; 16-bit LE PMIC7) */
+#define VBAT_BCL_REG_IBAT_ADC           0x86u   /* BCL_IBAT_READ (8-bit signed PMIC5; 16-bit LE signed PMIC7) */
+#define VBAT_BCL_PERPH_TYPE_PMIC7       0x09u   /* QPNP PMIC7 BCL peripheral type (pmih010x@7 / pmh0101@1) */
+#define VBAT_BCL_PERPH_TYPE_COMP        0x16u   /* QPNP PMIC5 BCL_COMP peripheral type */
+#define VBAT_BCL_MONITOR_EN_BIT         0x80u
+#define VBAT_BCL_PMIC7_DIG_MAJOR_MIN    5u
+#define VBAT_BCL_VBAT_SCALING_UV        49827u  /* PMIC5 8-bit: 49.827 mV / LSB */
+#define VBAT_BCL_IBAT_SCALING_UA        78127u  /* PMIC5 8-bit: 78.127 mA / LSB (10 A FG; /2 for 5 A QG) */
+#define VBAT_BCL_PMIC7_VBAT_SCALING_NV  194637u /* PMIC7 16-bit: 194.637 uV / LSB (bcl_read_vbat_tz) */
+#define VBAT_BCL_PMIC7_IBAT_SCALING_NA  156255u /* PMIC7 16-bit: 156.255 uA / LSB (pmih010x_data +0x20) */
+
+/* Fail-closed BCL peripheral validation: type must be PMIC7 (0x09) or PMIC5 (0x16), valid subtype, monitor enabled. */
+static inline int
+vbat_bcl_id_ok(uint8_t type, uint8_t subtype, uint8_t mon_en)
+{
+	return (type == VBAT_BCL_PERPH_TYPE_PMIC7 || type == VBAT_BCL_PERPH_TYPE_COMP) &&
+	       subtype != 0x00u && subtype != 0xffu &&
+	       (mon_en & VBAT_BCL_MONITOR_EN_BIT) != 0u;
+}
+
+static inline int
+vbat_bcl_is_pmic7(uint8_t dig_major)
+{
+	return dig_major >= VBAT_BCL_PMIC7_DIG_MAJOR_MIN;
+}
+
+static inline int32_t
+vbat_bcl_normalize_vbat_mv(int32_t mv, unsigned cells)
+{
+	if (cells == 2u && mv > 2500 && mv < 4700) {
+		mv *= 2;
+	}
+	if (mv < 2500 || mv > 9400) {
+		return -1;
+	}
+	return mv;
+}
+
+/*
+ * Convert 8-bit PMIC5 BCL_VBAT_READ raw code into pack millivolts, or -1 if out of bounds.
+ * When cells == 2 and the raw voltage sits in 1S per-cell range (2500..4700 mV), scales to 2S pack mV
+ * so P = V_pack * I_bat reflects true pack power; if already in 2S range (5000..9400 mV), keeps as-is.
+ */
+static inline int32_t
+vbat_bcl_vbat_mv(uint8_t raw, unsigned cells)
+{
+	int32_t mv;
+
+	if (raw == 0x00u || raw == 0x7fu || raw == 0xffu) {
+		return -1;
+	}
+	mv = (int32_t)(((uint64_t)raw * VBAT_BCL_VBAT_SCALING_UV + 500u) / 1000u);
+	return vbat_bcl_normalize_vbat_mv(mv, cells);
+}
+
+/* Convert 16-bit LE PMIC7 BCL_VBAT_READ raw code into millivolts (194.637 uV/LSB), or -1 if invalid/OOB. */
+static inline int32_t
+vbat_bcl_vbat_mv_pmic7(uint16_t raw, unsigned cells)
+{
+	int32_t mv;
+
+	if (raw == 0x0000u || raw == 0x7fffu || raw == 0xffffu) {
+		return -1;
+	}
+	mv = (int32_t)(((uint64_t)raw * VBAT_BCL_PMIC7_VBAT_SCALING_NV + 500000ULL) / 1000000ULL);
+	return vbat_bcl_normalize_vbat_mv(mv, cells);
+}
+
+/* Convert 8-bit signed PMIC5 BCL_IBAT_READ raw code into milliamps (positive = discharging, negative = charging). */
+static inline int32_t
+vbat_bcl_ibat_ma(uint8_t raw, int use_qg_adc)
+{
+	int32_t s = (int8_t)raw;
+	int64_t scale_ua = use_qg_adc ? (int64_t)(VBAT_BCL_IBAT_SCALING_UA / 2u) : (int64_t)VBAT_BCL_IBAT_SCALING_UA;
+	int64_t ua = (int64_t)s * scale_ua;
+
+	return (int32_t)((ua >= 0 ? (ua + 500) : (ua - 500)) / 1000);
+}
+
+/* Convert 16-bit signed LE PMIC7 BCL_IBAT_READ raw code into milliamps (156.255 uA/LSB; /2 if use_qg_adc). */
+static inline int32_t
+vbat_bcl_ibat_ma_pmic7(uint16_t raw, int use_qg_adc)
+{
+	int32_t s = (int16_t)raw;
+	int64_t scale_na = use_qg_adc ? (int64_t)(VBAT_BCL_PMIC7_IBAT_SCALING_NA / 2u) :
+	    (int64_t)VBAT_BCL_PMIC7_IBAT_SCALING_NA;
+	int64_t na = (int64_t)s * scale_na;
+
+	return (int32_t)((na >= 0 ? (na + 500000LL) : (na - 500000LL)) / 1000000LL);
+}
+
+/* Overflow-safe pack power in milliwatts (positive = net discharge, negative = net charge); 0 if vbat_mv invalid. */
+static inline int32_t
+vbat_bcl_power_mw(int32_t vbat_mv, int32_t ibat_ma)
+{
+	int64_t uw;
+
+	if (vbat_mv <= 0) {
+		return 0;
+	}
+	uw = (int64_t)vbat_mv * (int64_t)ibat_ma;
+	return (int32_t)((uw >= 0 ? (uw + 500) : (uw - 500)) / 1000);
+}
+
+/*
+ * Race-free packed 64-bit BCL rolling-average accumulator:
+ *   bits [63:44] = unsigned 20-bit sample count (up to 1,048,575 samples)
+ *   bits [43:0]  = signed 44-bit two's-complement sum_mw (+/- 8.79 trillion mW)
+ * Updated via CAS loop on each sample and drained atomically in a single 64-bit exchange so
+ * count and sum can never tear across producer/consumer boundaries.
+ */
+#define VBAT_BCL_ACCUM_COUNT_SHIFT      44u
+#define VBAT_BCL_ACCUM_COUNT_MAX        0xfffffu
+#define VBAT_BCL_ACCUM_SUM_MASK         ((1ULL << 44) - 1ULL)
+#define VBAT_BCL_ACCUM_SUM_SIGN         (1ULL << 43)
+#define VBAT_BCL_ACCUM_SUM_MAX          ((int64_t)((1ULL << 43) - 1ULL))
+#define VBAT_BCL_ACCUM_SUM_MIN          (-VBAT_BCL_ACCUM_SUM_MAX - 1LL)
+
+static inline uint32_t
+vbat_bcl_accum_count(uint64_t packed)
+{
+	return (uint32_t)(packed >> VBAT_BCL_ACCUM_COUNT_SHIFT);
+}
+
+static inline int64_t
+vbat_bcl_accum_sum(uint64_t packed)
+{
+	uint64_t raw = packed & VBAT_BCL_ACCUM_SUM_MASK;
+
+	if ((raw & VBAT_BCL_ACCUM_SUM_SIGN) != 0ULL) {
+		return -(int64_t)((~raw & VBAT_BCL_ACCUM_SUM_MASK) + 1ULL);
+	}
+	return (int64_t)raw;
+}
+
+static inline uint64_t
+vbat_bcl_accum_pack(uint32_t count, int64_t sum_mw)
+{
+	if (count > VBAT_BCL_ACCUM_COUNT_MAX) {
+		count = VBAT_BCL_ACCUM_COUNT_MAX;
+	}
+	if (sum_mw > VBAT_BCL_ACCUM_SUM_MAX) {
+		sum_mw = VBAT_BCL_ACCUM_SUM_MAX;
+	} else if (sum_mw < VBAT_BCL_ACCUM_SUM_MIN) {
+		sum_mw = VBAT_BCL_ACCUM_SUM_MIN;
+	}
+	return ((uint64_t)count << VBAT_BCL_ACCUM_COUNT_SHIFT) |
+	       ((uint64_t)sum_mw & VBAT_BCL_ACCUM_SUM_MASK);
+}
+
+static inline uint64_t
+vbat_bcl_accum_add(uint64_t packed, int32_t mw)
+{
+	uint32_t count = vbat_bcl_accum_count(packed);
+	int64_t sum = vbat_bcl_accum_sum(packed);
+
+	if (count >= VBAT_BCL_ACCUM_COUNT_MAX) {
+		return packed;
+	}
+	if (mw > 0 && sum > VBAT_BCL_ACCUM_SUM_MAX - (int64_t)mw) {
+		return packed;
+	}
+	if (mw < 0 && sum < VBAT_BCL_ACCUM_SUM_MIN - (int64_t)mw) {
+		return packed;
+	}
+	return vbat_bcl_accum_pack(count + 1u, sum + (int64_t)mw);
+}
+
+static inline int
+vbat_bcl_accum_avg(uint64_t packed, int32_t *out_mw)
+{
+	uint32_t count = vbat_bcl_accum_count(packed);
+	int64_t sum;
+
+	if (count == 0u || out_mw == NULL) {
+		return 0;
+	}
+	sum = vbat_bcl_accum_sum(packed);
+	*out_mw = (int32_t)(sum / (int64_t)count);
+	return 1;
+}
+
 #endif /* HAKIOS_VBAT_CORE_H */

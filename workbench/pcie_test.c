@@ -426,7 +426,7 @@ hakios_test_rd(vm_offset_t addr)
 					if (gen == 0u) gen = 2u;
 					dbi_regs[0x728u / 4] = 0x11u;
 					dbi_regs[0x72cu / 4] = 1u << 4;
-					dbi_regs[(0x70u + 0x10u) / 4] = ((2u << 4) | gen) << 16;
+					dbi_regs[(0x70u + 0x10u) / 4] = (dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu) | (((2u << 4) | gen) << 16);
 				}
 			}
 		}
@@ -1079,6 +1079,10 @@ static const char *const scenarios[] = {
 	"parf_l1_prevent_and_ep_aspm",
 	"sn4_dynamic_scaling",
 	"sn4_rejected_on_teardown",
+	"aspm_l1_optin_and_quiesce",
+	"aspm_l1_refused_without_cap",
+	"aspm_l1_after_amss_clean_teardown",
+	"aspm_l1_enable_quiesce_race",
 	"pcie3_mhi_dispatch",
 	"pcie4_wlfw_dispatch",
 	"pcie4_qdss_override_zero",
@@ -2036,6 +2040,156 @@ main(int argc, char **argv)
 			}
 		}
 		CHECK(last_sn4_data == 0x40000000u, "final SN4 RPMh transaction is zero vote (got %#x)", last_sn4_data);
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "aspm_l1_optin_and_quiesce")) {
+		/* Opt-in pcie_aspm=1 enables L1-only on RC0 & EP, clears REQ_NOT_ENTR_L1, and quiesce restores L0 & LNKCTL. */
+		fake_delay_divisor = 50u;
+		dbi_regs[(0x70u + 0x0cu) / 4] = 0x00000c23u; /* RC0 advertises ASPM L0s+L1 (bit 11) */
+		dbi_regs[(0x70u + 0x10u) / 4] = 0x00000040u; /* Common Clock Config bit preserved */
+		cfg0_regs[(0x70u + 0x0cu) / 4] = 0x00000823u; /* EP advertises ASPM L1 (bit 11) */
+		cfg0_regs[(0x70u + 0x10u) / 4] = 0x10220043u; /* Step 10 clears ASPM -> 0x40; then L1 enables 0x42 */
+		boot_args = "pcie=2 pcie_keep=1 pcie_aspm=1";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 3000, "aspm_l1_optin_and_quiesce bring-up finished");
+		CHECK(pcie_result == 0, "bring-up ok (rc=%d)", pcie_result);
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_ON, "pcie_aspm_state == PCIE_ASPM_ON");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0042u,
+		    "RC0 LNKCTL has ASPM L1-only (got %#x)", dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu);
+		CHECK((cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0042u,
+		    "EP LNKCTL has ASPM L1-only (got %#x)", cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu);
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) == 0u,
+		    "PARF_PM_CTRL_REQ_NOT_ENTR_L1 cleared to allow L1");
+		CHECK(logged("ASPM L1 enabled"), "ASPM L1 enable logged");
+
+		in_return = true;
+		hakios_pcie_quiesce();
+		in_return = false;
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_QUIESCED,
+		    "quiesce transitioned pcie_aspm_state to PCIE_ASPM_QUIESCED");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u,
+		    "quiesce restored RC0 LNKCTL (got %#x)", dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu);
+		CHECK((cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u,
+		    "quiesce restored EP LNKCTL (got %#x)", cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu);
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "quiesce restored PARF_PM_CTRL_REQ_NOT_ENTR_L1");
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "aspm_l1_refused_without_cap")) {
+		/* If either RC0 or EP lacks LINK_CAP ASPM L1 (bit 11), pcie_aspm=1 refuses safely. */
+		fake_delay_divisor = 50u;
+		dbi_regs[(0x70u + 0x0cu) / 4] = 0x00000c23u; /* RC0 has L1 */
+		cfg0_regs[(0x70u + 0x0cu) / 4] = 0x00000423u; /* EP has L0s only, NO L1 */
+		boot_args = "pcie=2 pcie_keep=1 pcie_aspm=1";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 3000, "aspm_l1_refused_without_cap bring-up finished");
+		CHECK(pcie_result == 0, "bring-up ok (rc=%d)", pcie_result);
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_OFF,
+		    "ASPM L1 stays PCIE_ASPM_OFF when EP lacks bit 11");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0x3u) == 0u &&
+		    (cfg0_regs[(0x70u + 0x10u) / 4] & 0x3u) == 0u,
+		    "RC0 and EP ASPM remain off");
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "PARF_PM_CTRL_REQ_NOT_ENTR_L1 kept set");
+		CHECK(logged("L1 unsupported"), "logged L1 unsupported reason");
+		in_return = true;
+		hakios_pcie_quiesce();
+		in_return = false;
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "aspm_l1_after_amss_clean_teardown")) {
+		/* Full pcie=6 with pcie_aspm=1 enables L1 after AMSS/WLFW/Wi-Fi and restores cleanly on teardown. */
+		fake_delay_divisor = 50u;
+		dbi_regs[(0x70u + 0x0cu) / 4] = 0x00000823u;
+		cfg0_regs[(0x70u + 0x0cu) / 4] = 0x00000823u;
+		boot_args = "pcie=6 pcie_keep=0 pcie_aspm=1";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 4000, "aspm_l1_after_amss_clean_teardown finished");
+		CHECK(pcie_result == 0 && mhi_start_calls == 1u && wlfw_start_calls == 1u && wifi_start_calls == 1u,
+		    "full Wi-Fi bring-up completed before ASPM L1 (rc=%d)", pcie_result);
+		CHECK(logged("ASPM L1 enabled") &&
+		    __atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_QUIESCED,
+		    "ASPM L1 enabled then cleanly disabled on teardown");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0x3u) == 0u &&
+		    (cfg0_regs[(0x70u + 0x10u) / 4] & 0x3u) == 0u &&
+		    (parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "clean teardown restored RC0/EP LNKCTL and PARF_PM_CTRL");
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "aspm_l1_enable_quiesce_race")) {
+		/* Astra 6.3 #4 / Fix 2: atomic spinlock pcie_aspm_mmio_lock synchronizes pcie_aspm_enable() with teardown. */
+		fake_delay_divisor = 50u;
+		dbi_regs[(0x70u + 0x0cu) / 4] = 0x00000c23u;
+		dbi_regs[(0x70u + 0x10u) / 4] = 0x00000040u;
+		cfg0_regs[(0x70u + 0x0cu) / 4] = 0x00000823u;
+		cfg0_regs[(0x70u + 0x10u) / 4] = 0x10220040u;
+		boot_args = "pcie=2 pcie_keep=1 pcie_aspm=0";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 3000, "aspm_l1_enable_quiesce_race bring-up finished");
+		CHECK(pcie_result == 0, "bring-up ok (rc=%d)", pcie_result);
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_OFF, "starts PCIE_ASPM_OFF");
+
+		/* Case 1: clean disable (!leaving) transitions ON -> QUIESCED and restores L0 + LNKCTL,
+		 * and blocks subsequent pcie_aspm_enable() with ZERO MMIO writes. */
+		pcie_aspm_enable();
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_ON,
+		    "pcie_aspm_enable() armed L1");
+		pcie_aspm_disable_nolock(false);
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_QUIESCED &&
+		    __atomic_load_n(&pcie_aspm_mmio_lock, __ATOMIC_ACQUIRE) == 0u,
+		    "clean pcie_aspm_disable_nolock(false) transitioned to QUIESCED and released lock");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u &&
+		    (cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u &&
+		    (parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "clean disable restored RC0/EP LNKCTL and PARF_PM_CTRL");
+		unsigned dbi_w = dbi_writes, cfg_w = cfg0_writes, parf_w = parf_writes;
+		pcie_aspm_enable();
+		CHECK(dbi_writes == dbi_w && cfg0_writes == cfg_w && parf_writes == parf_w &&
+		    __atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_QUIESCED,
+		    "pcie_aspm_enable() rejected after clean teardown start with zero MMIO writes");
+
+		/* Case 2: reset ASPM state and simulate a halted CPU holding pcie_aspm_mmio_lock while
+		 * in PCIE_ASPM_ENABLING -> leaving=true quiesce finishes via bounded spin, transitions
+		 * to QUIESCED, and restores L0 + saved LNKCTL without deadlocking or hanging. */
+		__atomic_store_n(&pcie_aspm_quiesce_req, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_ENABLING, __ATOMIC_RELEASE);
+		saved_rc_lctl = 0x0040u;
+		saved_ep_lctl = 0x0040u;
+		__atomic_store_n(&pcie_aspm_lctl_saved, true, __ATOMIC_RELEASE);
+		dbi_regs[(0x70u + 0x10u) / 4] = 0x0042u;
+		cfg0_regs[(0x70u + 0x10u) / 4] = 0x0042u;
+		parf_regs[PARF_PM_CTRL / 4] &= ~PARF_PM_CTRL_REQ_NOT_ENTR_L1;
+		__atomic_store_n(&pcie_aspm_mmio_lock, 1u, __ATOMIC_RELEASE);
+
+		/* Competing pcie_aspm_enable() sees state != OFF and aborts immediately with zero MMIO writes */
+		dbi_w = dbi_writes; cfg_w = cfg0_writes; parf_w = parf_writes;
+		pcie_aspm_enable();
+		CHECK(dbi_writes == dbi_w && cfg0_writes == cfg_w && parf_writes == parf_w,
+		    "concurrent pcie_aspm_enable() aborted with zero MMIO writes while ENABLING");
+
+		/* Leaving quiesce breaks bounded 50 ms spin cleanly, transitions to QUIESCED, and restores L0 */
+		in_return = true;
+		hakios_pcie_quiesce();
+		in_return = false;
+		/* Clear simulated halted-CPU lock bit before post-quiesce late-enable check */
+		__atomic_store_n(&pcie_aspm_mmio_lock, 0u, __ATOMIC_RELEASE);
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_QUIESCED,
+		    "leaving quiesce ended in PCIE_ASPM_QUIESCED");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u &&
+		    (cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u &&
+		    (parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "leaving quiesce restored RC0/EP LNKCTL and PARF_PM_CTRL safely from halted-lock ENABLING");
+
+		/* Case 3: late pcie_aspm_enable() after QUIESCED performs ZERO MMIO writes (no unclocked access) */
+		dbi_w = dbi_writes; cfg_w = cfg0_writes; parf_w = parf_writes;
+		pcie_aspm_enable();
+		CHECK(dbi_writes == dbi_w && cfg0_writes == cfg_w && parf_writes == parf_w &&
+		    unclocked_mmio == 0u,
+		    "late pcie_aspm_enable() after quiesce performs zero MMIO writes");
 		check_shared_rails_never_violated();
 		check_common_invariants();
 

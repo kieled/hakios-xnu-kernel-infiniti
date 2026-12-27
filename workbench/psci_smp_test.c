@@ -536,6 +536,74 @@ deep_idle_cluster_prime_only(void)
 	    (unsigned long long)cpu_suspend_state);
 }
 
+/* Per-cluster deep-idle threshold: Perf (Aff2==0) 580 us vs Prime (Aff2!=0) 700 us; deep_idle_us= overrides both */
+static void
+deep_idle_per_cluster_threshold(void)
+{
+	psci_features_answer = 0;
+	cpu_data[1].cpu_phys_id = 0x00100;      /* Aff2 == 0 (Perf cluster g0) */
+	cpu_data[2].cpu_phys_id = 0x10000;      /* Aff2 == 1 (Prime cluster g1) */
+
+	boot_args = "deep_idle=1";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_perf_min == 580 * NSEC_PER_USEC && psci_smp_deep_min == 700 * NSEC_PER_USEC,
+	    "default thresholds: perf=%llu prime=%llu",
+	    (unsigned long long)psci_smp_deep_perf_min, (unsigned long long)psci_smp_deep_min);
+
+	/* Note: test_clock() advances now_ns by +100 us on entry to psci_smp_idle(), so add 100 us to next_pop */
+	/* 600 us idle: Perf enters deep idle, Prime stays in WFI */
+	psci_smp_idle_len[1] = 600 * NSEC_PER_USEC;
+	psci_smp_idle_len[2] = 600 * NSEC_PER_USEC;
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 700 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 1, "Perf CPU enters deep idle at 600 us (>= 580 us): calls=%u", cpu_suspend_calls);
+	this_cpu = 2;
+	psci_smp_idle(now_ns + 700 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 1, "Prime CPU stays WFI at 600 us (< 700 us): calls=%u", cpu_suspend_calls);
+
+	/* 700 us idle: Prime now enters deep idle */
+	psci_smp_idle_len[2] = 700 * NSEC_PER_USEC;
+	psci_smp_idle(now_ns + 800 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 2, "Prime CPU enters deep idle at 700 us: calls=%u", cpu_suspend_calls);
+
+	/* Explicit deep_idle_us=900 overrides BOTH clusters cleanly */
+	boot_args = "deep_idle=1 deep_idle_us=900";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_perf_min == 900 * NSEC_PER_USEC && psci_smp_deep_min == 900 * NSEC_PER_USEC,
+	    "deep_idle_us=900 overrides both clusters: perf=%llu prime=%llu",
+	    (unsigned long long)psci_smp_deep_perf_min, (unsigned long long)psci_smp_deep_min);
+	psci_smp_idle_len[1] = 800 * NSEC_PER_USEC;
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 900 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 2, "Perf CPU stays WFI at 800 us under deep_idle_us=900: calls=%u", cpu_suspend_calls);
+	psci_smp_idle_len[1] = 900 * NSEC_PER_USEC;
+	psci_smp_idle(now_ns + 1000 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 3, "Perf CPU enters deep idle at 900 us under deep_idle_us=900: calls=%u", cpu_suspend_calls);
+
+	/* Precedence: deep_idle_perf_us=600 overrides deep_idle_us=900 specifically for Perf cluster */
+	boot_args = "deep_idle=1 deep_idle_us=900 deep_idle_perf_us=600";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_perf_min == 600 * NSEC_PER_USEC && psci_smp_deep_min == 900 * NSEC_PER_USEC,
+	    "deep_idle_perf_us overrides deep_idle_us for Perf: perf=%llu prime=%llu",
+	    (unsigned long long)psci_smp_deep_perf_min, (unsigned long long)psci_smp_deep_min);
+
+	/* deep_idle_perf_us=0 disables Perf deep idle without falling back to Prime's deep_idle_us */
+	boot_args = "deep_idle=1 deep_idle_us=700 deep_idle_perf_us=0";
+	psci_smp_deep_init();
+	CHECK(psci_smp_deep_perf_min == 0 && psci_smp_deep_min == 700 * NSEC_PER_USEC,
+	    "deep_idle_perf_us=0 clears Perf min only: perf=%llu prime=%llu",
+	    (unsigned long long)psci_smp_deep_perf_min, (unsigned long long)psci_smp_deep_min);
+	psci_smp_idle_len[1] = 2000 * NSEC_PER_USEC;
+	this_cpu = 1;
+	psci_smp_idle(now_ns + 2100 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 3, "Perf CPU stays WFI when deep_idle_perf_us=0 (calls=%u)", cpu_suspend_calls);
+	psci_smp_idle_len[2] = 2000 * NSEC_PER_USEC;
+	this_cpu = 2;
+	psci_smp_idle(now_ns + 2100 * NSEC_PER_USEC);
+	CHECK(cpu_suspend_calls == 4, "Prime CPU still enters deep idle when deep_idle_perf_us=0 (calls=%u)", cpu_suspend_calls);
+	this_cpu = 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -547,6 +615,7 @@ main(int argc, char **argv)
 		{ "ending_core_takes_device_interrupts", ending_core_takes_device_interrupts },
 		{ "deep_idle_rejects_powerdown", deep_idle_rejects_powerdown },
 		{ "deep_idle_cluster_prime_only", deep_idle_cluster_prime_only },
+		{ "deep_idle_per_cluster_threshold", deep_idle_per_cluster_threshold },
 	};
 
 	if (argc < 2) {

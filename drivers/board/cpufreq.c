@@ -579,6 +579,63 @@ static uint64_t gov_hint_at;            /* mach_absolute_time() of the last touc
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
 static uint64_t gov_frame_hint_at;      /* mach_absolute_time() of the last high-rate frame hint */
 static uint64_t gov_frame_hint_span;    /* GOV_FRAME_HINT_MS in absolute time */
+
+static uint32_t
+hakios_hint_age_ms(const uint64_t *slot)
+{
+	const uint64_t at = os_atomic_load(slot, relaxed);
+	const uint64_t now = mach_absolute_time();
+	uint64_t ns = 0;
+
+	if (at == 0 || now < at) {
+		return 0xffffffffu;
+	}
+	absolutetime_to_nanoseconds(now - at, &ns);
+	ns /= NSEC_PER_MSEC;
+	return ns > 0xffffffffULL ? 0xffffffffu : (uint32_t)ns;
+}
+
+static int
+sysctl_touch_age_ms SYSCTL_HANDLER_ARGS
+{
+	(void)oidp, (void)arg1, (void)arg2;
+	uint32_t ms = hakios_hint_age_ms(&gov_hint_at);
+
+	return SYSCTL_OUT(req, &ms, sizeof(ms));
+}
+
+static int
+sysctl_frame_age_ms SYSCTL_HANDLER_ARGS
+{
+	(void)oidp, (void)arg1, (void)arg2;
+	uint32_t ms = hakios_hint_age_ms(&gov_frame_hint_at);
+
+	return SYSCTL_OUT(req, &ms, sizeof(ms));
+}
+
+uint64_t hakios_cpufreq_activity_ages(void);
+uint64_t
+hakios_cpufreq_activity_ages(void)
+{
+	uint32_t touch_ms = hakios_hint_age_ms(&gov_hint_at);
+	uint32_t frame_ms = hakios_hint_age_ms(&gov_frame_hint_at);
+
+	return ((uint64_t)touch_ms << 32) | (uint64_t)frame_ms;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, touch_age_ms, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_touch_age_ms, "IU", "milliseconds since last touch input hint (UINT32_MAX if none)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_age_ms, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_frame_age_ms, "IU", "milliseconds since last high-rate frame swap hint (UINT32_MAX if none)");
+
+bool hakios_gpu_heavy_active(void);
+#if !defined(FAKEKERNEL_H)
+__attribute__((weak)) bool
+hakios_gpu_heavy_active(void)
+{
+	return false;
+}
+#endif
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
 static struct gov_group {
 	vm_offset_t base;               /* 0: not EPSS-governed */
@@ -603,6 +660,7 @@ static uint32_t gov_scmi_mask;
 #define DDR_IDLE_LOOKS          8u
 #define DDR_HIGH_TOTAL_BUSY     180u    /* >= 1.8 cores aggregate -> tier 2 (16383) */
 #define DDR_HIGH_TOUCH_BUSY     120u    /* touch_moving && >= 1.2 cores aggregate -> tier 2 */
+#define DDR_HIGH_FLING_BUSY     110u    /* frame_moving && (>= 1.1 cores || heavy GPU) -> hold tier 2 during inertial flings */
 #define DDR_HIGH_SINGLE_BUSY    90u     /* >= 90% single core for >= 3 consecutive ticks -> tier 2 */
 #define DDR_HIGH_SINGLE_TICKS   3u
 #define DDR_MID_TOTAL_BUSY      60u     /* >= 0.6 cores aggregate -> tier 1 (8192) */
@@ -910,20 +968,25 @@ gov_look(const uint32_t *busy)
 				light = g->hint_row;
 			}
 			if (g->scmi && d > 0) {
-				/* Prime cluster (2.47x dynamic power): keep low during light UI; boost smoothly on genuine load */
-				if (touch_moving) {
-					if (most >= 45u) {
-						if (want < g->hint_row) {
-							want = g->hint_row;
+				/*
+				 * Perf-first touch hint: keep Prime cluster (2.47x dynamic power) at floor while
+				 * parked or lightly loaded, boosting only when Prime is active and under genuine load.
+				 */
+				if (os_atomic_load(&prime_idle_parked, relaxed) == 0u) {
+					if (touch_moving) {
+						if (most >= 65u) {
+							if (want < g->hint_row) {
+								want = g->hint_row;
+							}
+						} else if (most >= 40u) {
+							if (want < light) {
+								want = light;
+							}
 						}
-					} else if (most >= 20u) {
+					} else if (most >= 65u) {
 						if (want < light) {
 							want = light;
 						}
-					}
-				} else if (most >= 55u) {
-					if (want < light) {
-						want = light;
 					}
 				}
 			} else if (g->scmi) {
@@ -980,9 +1043,10 @@ gov_look(const uint32_t *busy)
 	}
 	/*
 	 * Dynamic 3-tier DDR bandwidth scaling:
-	 *   tier 2 (16383): total_busy >= 180 || (touch_moving && total_busy >= 120) || (any_busy >= 90 for >= 3 ticks)
+	 *   tier 2 (16383): total_busy >= 180 || (touch_moving && total_busy >= 120) ||
+	 *                   (frame_moving && (total_busy >= 110 || heavy GPU)) || (any_busy >= 90 for >= 3 ticks)
 	 *   tier 1 (8192):  total_busy >= 60 || (touch_moving && total_busy >= 35) || (frame_moving && total_busy >= 45)
-	 *   tier 0 (4096):  neither holds for DDR_IDLE_LOOKS (8 ticks = 64 ms) with leaky decay
+	 *   tier 0 (2048):  neither holds for DDR_IDLE_LOOKS (8 ticks = 64 ms) with leaky decay
 	 */
 	if (any_busy >= DDR_HIGH_SINGLE_BUSY) {
 		if (ddr_high_busy_streak < DDR_HIGH_SINGLE_TICKS) {
@@ -994,6 +1058,7 @@ gov_look(const uint32_t *busy)
 	uint8_t want_tier = DDR_TIER_IDLE;
 	if (total_busy >= DDR_HIGH_TOTAL_BUSY ||
 	    (touch_moving && total_busy >= DDR_HIGH_TOUCH_BUSY) ||
+	    (frame_moving && (total_busy >= DDR_HIGH_FLING_BUSY || hakios_gpu_heavy_active())) ||
 	    ddr_high_busy_streak >= DDR_HIGH_SINGLE_TICKS) {
 		want_tier = DDR_TIER_HIGH;
 	} else if (total_busy >= DDR_MID_TOTAL_BUSY ||

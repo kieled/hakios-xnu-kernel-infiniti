@@ -23,14 +23,21 @@ sed_inplace() {
 T=$IOS/root26-darwin-tree
 JOBS=${JOBS-"
 	com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd
-	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd
+	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.fseventsd
 	com.apple.containermanagerd com.apple.containermanagerd.system com.apple.runningboardd
 	com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd
-	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
+	com.apple.powerd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.SpringBoard
 	com.apple.mobile.lockdown
 "}
+# (diagnosticd stays in --rest on-demand so /hakios/bin/oslog still works when invoked, without eager boot cost)
+if [ "${KEEP_DIAGNOSTICD:-0}" = 1 ]; then
+	case " $JOBS " in
+		*" com.apple.diagnosticd "*) ;;
+		*) JOBS="$JOBS com.apple.diagnosticd" ;;
+	esac
+fi
 # (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
 # bsd/dev/board/apple80211.c. Gated behind WIFI_JOB=1 so M1/wifi=0 boots avoid ~25x bluetoothd coex client
 # termination churn while keeping M3 Wi-Fi bring-up a single env flag away.)
@@ -496,11 +503,16 @@ PRUNE_JOBS=(
 	com.apple.siriknowledged
 	com.apple.SiriTTSTrainingAgent
 )
+pruned_jobs=0
 for job in "${PRUNE_JOBS[@]}"; do
-	if [ -e "$J/$job.plist" ]; then
-		rm -f "$J/$job.plist" && echo "  no job $job"
-	fi
+	for dir in "$J" "$T/LaunchDaemons"; do
+		if [ -e "$dir/$job.plist" ]; then
+			rm -f "$dir/$job.plist" && echo "  no job $job"
+			pruned_jobs=$((pruned_jobs + 1))
+		fi
+	done
 done
+echo "  pruned $pruned_jobs bloat LaunchDaemon plists from $J"
 # Gate com.apple.wifid off unless WIFI_JOB=1 (eliminates ~25x bluetoothd coex disconnects when wifi=0).
 if [ "${WIFI_JOB:-0}" != 1 ] && [ -e "$J/com.apple.wifid.plist" ]; then
 	rm -f "$J/com.apple.wifid.plist" && echo "  no job com.apple.wifid (WIFI_JOB=0)"
@@ -676,8 +688,8 @@ for f in $T/var/preferences/FeatureFlags/Domain/*.plist; do
 	printf 'f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/%s\t/var/preferences/FeatureFlags/Domain/%s\n' \
 		"${f##*/}" "${f##*/}" >> $T/etc/var.skel
 done
-# PosterBoard: a first wallpaper that draws without Metal, the collections poster (src: components/wallpaper/inject_poster.c)
-echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
+# PosterBoard (first wallpaper / HEIC->PNG) and dynamic PosterKit wallpaper extensions (generic 3s idle-pause + occlusion/scroll suspend)
+echo "/hakios/lib/libhakios-poster.dylib PosterBoard MercuryPosterExtension AegirPoster EmojiPosterExtension GradientPosterExtension KaleidoscopePoster PridePosterExtension WeatherPoster UnityPoster Unity2025Poster ExtragalacticPoster RhizomePoster ClockPosterExtension DynamicBackgroundPosterExtension GradientBackgroundPosterExtension InfographPoster" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):

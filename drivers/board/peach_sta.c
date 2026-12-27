@@ -53,15 +53,17 @@
 #define PEACH_STA_UNMAP_Q_SIZE          8u
 #define PEACH_STA_LISTEN_INTERVAL       10u
 #define PEACH_STA_DEFAULT_DWELL_MS      110u
-#define PEACH_STA_SN4_IDLE_US           500000ULL       /* >= 500 ms zero TX/RX -> drop SN4 to 50 MB/s idle floor */
+#define PEACH_STA_SN4_IDLE_US           200000ULL       /* >= 200 ms zero TX/RX -> drop SN4 to 50 MB/s idle floor */
 #define PEACH_STA_DEEP_IDLE_US          2000000ULL      /* >= 2 s zero TX/RX -> relax poll to wifi_idle_ms */
-#define PEACH_STA_ACTIVE_SLEEP_MS       2u              /* 500 Hz poll while joined + SN4 active */
-#define PEACH_STA_MID_IDLE_SLEEP_MS     10u             /* 100 Hz poll while 0.5..2 s idle */
+#define PEACH_STA_ACTIVE_QUIET_US       30000ULL        /* >= 30 ms quiet while joined -> relax active poll 2 ms -> 4 ms */
+#define PEACH_STA_ACTIVE_SLEEP_MS       2u              /* 500 Hz poll during active TX/RX burst */
+#define PEACH_STA_ACTIVE_QUIET_SLEEP_MS 4u              /* 250 Hz poll while joined + quiet (< 200 ms) */
+#define PEACH_STA_MID_IDLE_SLEEP_MS     10u             /* 100 Hz poll while 0.2..2 s idle */
 #define PEACH_STA_DEEP_IDLE_SLEEP_MS    25u             /* default 40 Hz deep-idle poll (tunable via wifi_idle_ms) */
 #define PEACH_STA_SCREEN_OFF_SLEEP_MS   50u             /* 20 Hz relaxed poll while display off + >= 2 s idle */
 #define PEACH_STA_DEEP_IDLE_MIN_MS      10u
 #define PEACH_STA_DEEP_IDLE_MAX_MS      100u
-#define PEACH_STA_PS_INACTIVITY_MS      200u            /* conservative BMPS inactivity window when wifi_ps=1 */
+#define PEACH_STA_PS_INACTIVITY_MS      100u            /* BMPS inactivity window when wifi_ps=1 (instant wake on TX/RX) */
 #define PEACH_STA_POST_JOIN_GRACE_US    5000000ULL      /* 5 s post-join grace to keep DHCP/ARP on home channel */
 #define PEACH_STA_GRACE_CACHE_MAX_US    30000000ULL     /* Require cached BSSes <= 30 s old for post-join grace */
 #define PEACH_STA_ASSOC_ACTIVE_DWELL_MS 40u             /* Cap active off-channel dwell while associated */
@@ -2939,9 +2941,10 @@ peach_sta_do_power(struct peach_sta_ctx *st, bool on)
 /* ---- Single-Owner peach-wifi Kernel Thread -------------------------------------------------------- */
 
 /*
- * 3-tier adaptive sleep schedule for peach_wifi_thread (instant thread_wakeup on TX packets & WMI cmds):
- *   - 2 ms while joined + SN4 active (< 500 ms since TX/RX)
- *   - 10 ms during short idle (0.5..2 s)
+ * 4-tier adaptive sleep schedule for peach_wifi_thread (instant thread_wakeup on TX packets & WMI cmds):
+ *   - 2 ms during active TX/RX burst (< 30 ms since TX/RX)
+ *   - 4 ms while joined + SN4 active quiet (30..200 ms since TX/RX)
+ *   - 10 ms during short idle (0.2..2 s)
  *   - wifi_idle_ms (default 25 ms, relaxed to at least 50 ms while display is off, clamped 10..100 ms)
  *     during sustained idle (>= 2 s)
  */
@@ -2949,8 +2952,10 @@ static uint32_t
 peach_sta_sleep_interval_ms(bool joined, bool sn4_active, uint64_t idle_us, uint32_t deep_idle_ms,
     bool screen_off)
 {
-	if (joined && sn4_active)
-		return PEACH_STA_ACTIVE_SLEEP_MS;
+	if (joined && sn4_active) {
+		return idle_us >= PEACH_STA_ACTIVE_QUIET_US ?
+		    PEACH_STA_ACTIVE_QUIET_SLEEP_MS : PEACH_STA_ACTIVE_SLEEP_MS;
+	}
 	if (idle_us >= PEACH_STA_DEEP_IDLE_US) {
 		uint32_t target = deep_idle_ms;
 

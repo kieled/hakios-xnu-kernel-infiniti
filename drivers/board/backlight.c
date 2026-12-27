@@ -240,6 +240,12 @@ hakios_synaptics_backlight_changed(bool off __unused)
 {
 }
 
+void hakios_display_backlight_changed(bool off);
+__attribute__((weak)) void
+hakios_display_backlight_changed(bool off __unused)
+{
+}
+
 bool hakios_display_scan(uint32_t *frame, uint32_t *line);
 __attribute__((weak)) bool
 hakios_display_scan(uint32_t *frame __unused, uint32_t *line __unused)
@@ -259,6 +265,7 @@ bl_set_off(bool off)
 		hakios_thermal_backlight_changed(off);
 		hakios_cpufreq_backlight_changed(off);
 		hakios_synaptics_backlight_changed(off);
+		hakios_display_backlight_changed(off);
 #elif defined(HAKIOS_BACKLIGHT_TEST_NOTIFY)
 		hakios_thermal_backlight_changed(off);
 #endif

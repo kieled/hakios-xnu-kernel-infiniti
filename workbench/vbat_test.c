@@ -339,6 +339,119 @@ test_ntc_thermistor(void)
 	}
 }
 
+static void
+test_bcl_power_meter(void)
+{
+	/* Peripheral validation: accept PMIC7 (0x09) and PMIC5 (0x16); fail-closed on wrong type, bad subtype, or monitor disabled */
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_PMIC7, 0x02u, 0x80u) == 1, "valid PMIC7 SM8850 BCL (0x09/0x02/0x80)");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_COMP, 0x05u, 0x80u) == 1, "valid PMIC5 BCL type/subtype/mon_en");
+	CHECK(vbat_bcl_id_ok(0x02u, 0x05u, 0x80u) == 0, "wrong type rejected");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_PMIC7, 0x00u, 0x80u) == 0, "PMIC7 subtype 0x00 rejected");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_PMIC7, 0xffu, 0x80u) == 0, "PMIC7 subtype 0xff rejected");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_PMIC7, 0x02u, 0x00u) == 0, "PMIC7 disabled monitor rejected");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_COMP, 0x00u, 0x80u) == 0, "subtype 0x00 rejected");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_COMP, 0xffu, 0x80u) == 0, "subtype 0xff rejected");
+	CHECK(vbat_bcl_id_ok(VBAT_BCL_PERPH_TYPE_COMP, 0x05u, 0x00u) == 0, "disabled monitor rejected");
+	CHECK(vbat_bcl_is_pmic7(5u) == 1 && vbat_bcl_is_pmic7(7u) == 1 && vbat_bcl_is_pmic7(4u) == 0,
+	    "DIG_MAJOR_REV >= 5 selects PMIC7 16-bit mode");
+
+	/* PMIC5 8-bit VBAT scaling: 49.827 mV/LSB, with 1S and 2S pack normalization */
+	CHECK(vbat_bcl_vbat_mv(0x00u, 1u) == -1, "raw 0 rejected");
+	CHECK(vbat_bcl_vbat_mv(0x7fu, 1u) == -1, "PMIC5 raw 0x7f invalid code rejected");
+	CHECK(vbat_bcl_vbat_mv(0xffu, 1u) == -1, "raw 0xff rejected");
+	CHECK(vbat_bcl_vbat_mv(20u, 1u) == -1, "below 2500 mV rejected");
+	int32_t v1s = vbat_bcl_vbat_mv(80u, 1u); /* 80 * 49.827 = 3986 mV */
+	CHECK(v1s == 3986, "1S raw 80 -> 3986 mV (got %d)", v1s);
+	int32_t v2s_scaled = vbat_bcl_vbat_mv(80u, 2u); /* per-cell 3986 -> 2S pack 7972 mV */
+	CHECK(v2s_scaled == 7972, "2S per-cell raw 80 -> 7972 mV pack (got %d)", v2s_scaled);
+	int32_t v2s_direct = vbat_bcl_vbat_mv(160u, 2u); /* already 7972 mV pack */
+	CHECK(v2s_direct == 7972, "2S direct raw 160 -> 7972 mV pack (got %d)", v2s_direct);
+	CHECK(vbat_bcl_vbat_mv(200u, 2u) == -1, "above 9400 mV rejected");
+
+	/* PMIC7 16-bit LE VBAT scaling: 194.637 uV/LSB (bcl_pmic5.ko bcl_read_vbat_tz) */
+	CHECK(vbat_bcl_vbat_mv_pmic7(0x0000u, 1u) == -1, "PMIC7 raw 0x0000 rejected");
+	CHECK(vbat_bcl_vbat_mv_pmic7(0x7fffu, 1u) == -1, "PMIC7 raw 0x7fff invalid code rejected");
+	CHECK(vbat_bcl_vbat_mv_pmic7(0xffffu, 1u) == -1, "PMIC7 raw 0xffff rejected");
+	CHECK(vbat_bcl_vbat_mv_pmic7(22300u, 1u) == 4340, "PMIC7 1S raw 22300 -> 4340 mV (got %d)",
+	    vbat_bcl_vbat_mv_pmic7(22300u, 1u));
+	CHECK(vbat_bcl_vbat_mv_pmic7(22300u, 2u) == 8680, "PMIC7 2S scaled raw 22300 -> 8680 mV (got %d)",
+	    vbat_bcl_vbat_mv_pmic7(22300u, 2u));
+
+	/* PMIC5 8-bit signed IBAT scaling: 78.127 mA/LSB (10A FG) and 39.063 mA/LSB (5A QG) */
+	CHECK(vbat_bcl_ibat_ma(0x00u, 0) == 0, "0 mA");
+	CHECK(vbat_bcl_ibat_ma(10u, 0) == 781, "10 LSB FG -> +781 mA (got %d)", vbat_bcl_ibat_ma(10u, 0));
+	CHECK(vbat_bcl_ibat_ma(10u, 1) == 391, "10 LSB QG -> +391 mA (got %d)", vbat_bcl_ibat_ma(10u, 1));
+	CHECK(vbat_bcl_ibat_ma((uint8_t)-10, 0) == -781, "-10 LSB charging -> -781 mA (got %d)", vbat_bcl_ibat_ma((uint8_t)-10, 0));
+	CHECK(vbat_bcl_ibat_ma(0x7fu, 0) == 9922, "max positive +127 -> 9922 mA");
+	CHECK(vbat_bcl_ibat_ma(0x80u, 0) == -10000, "min negative -128 -> -10000 mA");
+
+	/* PMIC7 16-bit signed IBAT scaling: 156.255 uA/LSB (pmih010x_data) */
+	CHECK(vbat_bcl_ibat_ma_pmic7(0x0000u, 0) == 0, "PMIC7 0 mA");
+	CHECK(vbat_bcl_ibat_ma_pmic7(3200u, 0) == 500, "PMIC7 +3200 LSB -> +500 mA (got %d)",
+	    vbat_bcl_ibat_ma_pmic7(3200u, 0));
+	CHECK(vbat_bcl_ibat_ma_pmic7(3200u, 1) == 250, "PMIC7 QG half-scale +3200 LSB -> +250 mA (got %d)",
+	    vbat_bcl_ibat_ma_pmic7(3200u, 1));
+	CHECK(vbat_bcl_ibat_ma_pmic7((uint16_t)(int16_t)-3200, 0) == -500, "PMIC7 -3200 LSB charging -> -500 mA (got %d)",
+	    vbat_bcl_ibat_ma_pmic7((uint16_t)(int16_t)-3200, 0));
+	CHECK(vbat_bcl_ibat_ma_pmic7(0x7fffu, 0) == 5120, "PMIC7 max +32767 -> +5120 mA (got %d)",
+	    vbat_bcl_ibat_ma_pmic7(0x7fffu, 0));
+	CHECK(vbat_bcl_ibat_ma_pmic7(0x8000u, 0) == -5120, "PMIC7 min -32768 -> -5120 mA (got %d)",
+	    vbat_bcl_ibat_ma_pmic7(0x8000u, 0));
+
+	/* Overflow-safe power_mw math */
+	CHECK(vbat_bcl_power_mw(4340, 500) == 2170, "PMIC7 4.340 V * 500 mA = 2170 mW (got %d)", vbat_bcl_power_mw(4340, 500));
+	CHECK(vbat_bcl_power_mw(7972, 391) == 3117, "7.972 V * 391 mA = 3117 mW (got %d)", vbat_bcl_power_mw(7972, 391));
+	CHECK(vbat_bcl_power_mw(7972, -1000) == -7972, "charging negative power = -7972 mW");
+	CHECK(vbat_bcl_power_mw(9400, 9922) == 93267, "high-power no 32-bit overflow = 93267 mW");
+	CHECK(vbat_bcl_power_mw(-1, 500) == 0 && vbat_bcl_power_mw(0, 500) == 0, "invalid voltage -> 0 mW");
+
+	/* Astra 6.3 #6: Race-free packed 64-bit BCL accumulator (20-bit count + 44-bit signed sum_mw) + atomic drain */
+	{
+		volatile uint64_t accum = 0ULL;
+		int32_t avg = 12345;
+		uint64_t drained;
+
+		/* Empty drain returns 0 */
+		drained = __atomic_exchange_n(&accum, 0ULL, __ATOMIC_ACQ_REL);
+		CHECK(vbat_bcl_accum_avg(drained, &avg) == 0 && avg == 12345, "empty BCL accum drain returns 0");
+
+		/* Positive discharge samples: 3000, 4000, 5000 -> avg 4000 */
+		const int32_t pos_samples[3] = { 3000, 4000, 5000 };
+		for (unsigned i = 0; i < 3u; i++) {
+			uint64_t cur = __atomic_load_n(&accum, __ATOMIC_RELAXED), next;
+			do {
+				next = vbat_bcl_accum_add(cur, pos_samples[i]);
+			} while (!__atomic_compare_exchange_n(&accum, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+		}
+		drained = __atomic_exchange_n(&accum, 0ULL, __ATOMIC_ACQ_REL);
+		CHECK(vbat_bcl_accum_count(drained) == 3u && vbat_bcl_accum_sum(drained) == 12000LL &&
+		    vbat_bcl_accum_avg(drained, &avg) == 1 && avg == 4000,
+		    "packed positive drain: count=%u sum=%lld avg=%d",
+		    vbat_bcl_accum_count(drained), (long long)vbat_bcl_accum_sum(drained), avg);
+		/* Second drain immediately after is empty */
+		CHECK(vbat_bcl_accum_avg(__atomic_exchange_n(&accum, 0ULL, __ATOMIC_ACQ_REL), &avg) == 0,
+		    "second consecutive drain is empty");
+
+		/* Negative charging samples + mixed sign samples */
+		uint64_t p = 0ULL;
+		p = vbat_bcl_accum_add(p, -8000);
+		p = vbat_bcl_accum_add(p, -4000);
+		p = vbat_bcl_accum_add(p, 3000);
+		CHECK(vbat_bcl_accum_count(p) == 3u && vbat_bcl_accum_sum(p) == -9000LL &&
+		    vbat_bcl_accum_avg(p, &avg) == 1 && avg == -3000,
+		    "packed signed charging/mixed avg=%d (expected -3000)", avg);
+
+		/* Saturation guards: count at 0xfffff and sum near +/- 2^43 never wrap or corrupt ratio */
+		uint64_t max_cnt = vbat_bcl_accum_pack(VBAT_BCL_ACCUM_COUNT_MAX, 5000000LL);
+		CHECK(vbat_bcl_accum_add(max_cnt, 1000) == max_cnt, "count saturation preserves exact packed value");
+		uint64_t max_sum = vbat_bcl_accum_pack(10u, VBAT_BCL_ACCUM_SUM_MAX);
+		CHECK(vbat_bcl_accum_add(max_sum, 1) == max_sum, "positive sum saturation does not overflow");
+		uint64_t min_sum = vbat_bcl_accum_pack(10u, VBAT_BCL_ACCUM_SUM_MIN);
+		CHECK(vbat_bcl_accum_sum(min_sum) == VBAT_BCL_ACCUM_SUM_MIN &&
+		    vbat_bcl_accum_add(min_sum, -1) == min_sum, "negative sum saturation does not underflow");
+	}
+}
+
 int
 main(void)
 {
@@ -349,6 +462,7 @@ main(void)
 	test_charging_debounce_and_display();
 	test_plug_watch();
 	test_ntc_thermistor();
+	test_bcl_power_meter();
 	if (failures != 0) {
 		fprintf(stderr, "vbat_test: %d failure(s)\n", failures);
 		return 1;

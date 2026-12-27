@@ -353,8 +353,17 @@ _Static_assert(sizeof(struct hfi_bw_table) == 640, "HFI_BW_TABLE must be 640 byt
 #define GPU_TIMES               64
 #define EVENT_INVALIDATE_DEPTH  0x18
 #define EVENT_INVALIDATE_COLOR  0x19
-/* Gen8 CP_EVENT_WRITE7 (opcode 0x46, 4 payload dwords): WRITE_ENABLED (bit 27) | CACHE_CLEAN (0x31), no IRQ. */
-#define G8_EVENT_CACHE_CLEAN_TS 0x08000031u
+/* Gen8 CP_EVENT_WRITE7 (opcode 0x46, 4 payload dwords): WRITE_ENABLED (bit 27) | CACHE_CLEAN (0x31), optional IRQ (bit 31). */
+#define G8_EVENT_CACHE_CLEAN_TS     0x08000031u
+#define G8_EVENT_CACHE_CLEAN_TS_IRQ 0x88000031u
+
+/* Gen8 kgsl_3d0_irq hardware fence completion (SM8850 phone.dts GIC SPI 0x12c = 300 -> INTID 332). */
+#define G8_GPU_IRQ_INTID                (32u + 0x12cu)
+#define G8_RBBM_INT_CLEAR_CMD_W         0x0061u
+#define G8_RBBM_INT_0_MASK_W            0x0062u
+#define G8_RBBM_INT_CACHE_FLUSH_TS      (1u << 20)
+#define G8_RBBM_INT_RB_DONE_TS          (1u << 17)
+#define G8_RBBM_INT_FENCE_MASK          (G8_RBBM_INT_CACHE_FLUSH_TS | G8_RBBM_INT_RB_DONE_TS)
 
 /* Gen8 2-ring hardware preemption layout and packet constants */
 #define G8_PREEMPT_RINGS                2u
@@ -458,7 +467,20 @@ extern bool adreno_core_stuck, adreno_gpu_gx_lost, adreno_gpu_kept;
 extern uint32_t adreno_gpu_fence, adreno_gpu_committed_fence, adreno_gpu_exact;
 extern uint64_t adreno_gpu_ticks, adreno_gpu_total_ticks, adreno_gpu_last_submit_at;
 extern uint32_t adreno_gpu_timed_count, adreno_gpu_timed_by[7], adreno_gpu_submit_seq;
+extern uint32_t adreno_gpu_last_frame_us, adreno_gpu_peak_frame_us;
 extern uint32_t gpu_log;
+
+/* Hardware kgsl_3d0_irq fence completion state (owned by adreno.c, wired on Gen8 when gpu_irq=1) */
+extern uint32_t gpu_irq;
+extern volatile uint32_t adreno_gpu_irq_armed;
+extern int adreno_gpu_fence_wake;
+extern uint64_t adreno_gpu_irq_count, adreno_gpu_irq_wakes, adreno_gpu_fallback_polls;
+
+void adreno_gpu_irq_setup(void);
+void adreno_gpu_irq_teardown(bool leaving);
+void adreno_gpu_irq_isr(void *context, uint32_t intid);
+bool hakios_gpu_wait_fence(uint32_t fence, uint64_t timeout_us);
+void hakios_gpu_irq_stats(uint64_t *irqs, uint64_t *wakes, uint64_t *fallbacks);
 
 /* ---- shared state owned by adreno_gen8.c ----------------------------------------------------------- */
 
@@ -610,9 +632,20 @@ uint32_t gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, 
 uint32_t gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wake_idx, uint32_t boost_idx,
     uint32_t raw_busy, uint32_t ewma_busy, uint32_t dsub, bool active_now, bool idle_expired,
     bool boost_active, bool woke_from_idle, uint32_t *down_ticks, uint32_t *high_ticks);
+uint32_t gpu_gov_compute_target_ft(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wake_idx, uint32_t boost_idx,
+    uint32_t eff_band_max_idx, uint32_t raw_busy, uint32_t ewma_busy, uint32_t frame_us, uint32_t dsub,
+    bool active_now, bool idle_expired, bool boost_active, bool woke_from_idle,
+    uint32_t *down_ticks, uint32_t *high_ticks);
+void gpu_gov_note_frame_us(uint32_t frame_us);
+void gpu_gov_note_frame_us_at(uint32_t frame_us, uint64_t now_us);
+void gpu_gov_reset_frame_bucket(void);
+void hakios_gpu_note_wait_us(uint32_t wait_us);
+uint32_t hakios_gpu_drain_times(void);
+void gpu_gov_opp_buckets(uint32_t *eff, uint32_t *mid, uint32_t *high, uint32_t *ramps);
 void gpu_gov_start(void);
 bool gpu_gov_quiesce(void);
 void hakios_gpu_boost(void);
+uint32_t hakios_gpu_committed(void);
 
 /* ---- shared tiny inline helpers -------------------------------------------------------------------- */
 

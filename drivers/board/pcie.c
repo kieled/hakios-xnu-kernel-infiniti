@@ -178,6 +178,7 @@ hakios_pcie_say(const char *fmt, ...)
 }
 
 static uint32_t pcie_dbi_exp_cap;
+static uint32_t pcie_ep_exp_cap;
 
 static void
 pcie_kept_replay(void)
@@ -312,7 +313,10 @@ pcie_kept_replay(void)
 #define PCI_CMD_MEM_EN                  (1u << 1)
 #define PCI_CMD_BUS_MASTER              (1u << 2)
 #define PCI_EXP_LINK_CAP                0x0cu
+#define PCI_EXP_LINK_CAP_ASPM_L1        (1u << 11)
 #define PCI_EXP_LINK_CTL_STA            0x10u
+#define PCI_EXP_LNKCTL_ASPM_MASK        0x3u
+#define PCI_EXP_LNKCTL_ASPM_L1          0x2u
 #define PCI_EXP_LINK_CTL2               0x30u
 
 /* Outbound iATU (unrolled, 0x200 stride) */
@@ -408,6 +412,17 @@ static volatile bool tcsr_enabled;
 static volatile bool parf_configured, phy_powered, pipe_mux_on_phy, ltssm_enabled;
 static uint32_t saved_parf_pm_ctrl;
 static volatile bool parf_pm_ctrl_saved;
+enum pcie_aspm_state {
+	PCIE_ASPM_OFF = 0,
+	PCIE_ASPM_ENABLING = 1,
+	PCIE_ASPM_ON = 2,
+	PCIE_ASPM_QUIESCED = 3,
+};
+static uint32_t saved_rc_lctl, saved_ep_lctl;
+static volatile bool pcie_aspm_lctl_saved;
+static volatile bool pcie_aspm_quiesce_req;
+static volatile uint32_t pcie_aspm_state;
+static volatile uint32_t pcie_aspm_mmio_lock;
 static volatile bool atu0_enabled, atu1_enabled, ep_cmd_enabled;
 static volatile bool perst_asserted, wlan_en_touched, pins_changed;
 static uint32_t saved_clkreq_cfg, saved_wake_cfg;
@@ -856,6 +871,191 @@ hakios_pcie_diag_read(uint32_t *dbg0_out, uint32_t *dbg1_out,
 	}
 }
 
+/* Force link back to L0 and restore saved EP & RC0 LNKCTL; caller guarantees clocks are voted. */
+static void
+pcie_aspm_restore_l0_nolock(void)
+{
+	bool link_is_l0 = false;
+
+	if (parf_base != 0) {
+		wr(parf_base + PARF_PM_CTRL, rd(parf_base + PARF_PM_CTRL) | PARF_PM_CTRL_REQ_NOT_ENTR_L1);
+	}
+	if (!__atomic_load_n(&pcie_aspm_lctl_saved, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (dbi_base != 0) {
+		for (unsigned i = 0; i < 200u; i++) {
+			if ((rd(dbi_base + DBI_PORT_DEBUG1) & DBI_PORT_DEBUG1_LINK_UP) != 0u &&
+			    (rd(dbi_base + DBI_PORT_DEBUG0) & DBI_LTSSM_MASK) == DBI_LTSSM_L0) {
+				link_is_l0 = true;
+				break;
+			}
+			spin_us(10);
+		}
+	}
+	/* Disable ASPM in reverse order: downstream (EP) first, then upstream (RC0). */
+	if (link_is_l0 && cfg_base != 0 && pcie_ep_exp_cap != 0u &&
+	    pcie_ep_exp_cap + PCI_EXP_LINK_CTL_STA < 0x100u &&
+	    __atomic_load_n(&atu0_enabled, __ATOMIC_ACQUIRE)) {
+		wr(cfg_base + pcie_ep_exp_cap + PCI_EXP_LINK_CTL_STA, saved_ep_lctl & 0xffffu);
+	}
+	if (dbi_base != 0 && pcie_dbi_exp_cap != 0u &&
+	    pcie_dbi_exp_cap + PCI_EXP_LINK_CTL_STA < 0x100u) {
+		wr(dbi_base + pcie_dbi_exp_cap + PCI_EXP_LINK_CTL_STA, saved_rc_lctl & 0xffffu);
+	}
+}
+
+static inline bool
+pcie_aspm_lock_acquire(bool bounded)
+{
+	if (!bounded) {
+		while (__atomic_exchange_n(&pcie_aspm_mmio_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+			__builtin_arm_yield();
+		}
+		return true;
+	}
+	for (unsigned i = 0; i < 5000u; i++) {
+		if (__atomic_exchange_n(&pcie_aspm_mmio_lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
+			return true;
+		}
+		spin_us(10);
+	}
+	return false;
+}
+
+static inline void
+pcie_aspm_lock_release(void)
+{
+	__atomic_store_n(&pcie_aspm_mmio_lock, 0u, __ATOMIC_RELEASE);
+}
+
+/*
+ * Opt-in link-layer ASPM L1 (boot-arg pcie_aspm=1, default 0):
+ * Enabled strictly AFTER link-up and AMSS mission mode bring-up, only when both RC0 and EP
+ * advertise ASPM L1 in LINK_CAP (bit 11). Synchronized with pcie_aspm_disable_nolock() via
+ * the lock-free/sleep-free atomic spinlock pcie_aspm_mmio_lock plus the atomic state machine
+ * (OFF -> ENABLING -> ON -> QUIESCED) so teardown never races DBI/EP/PARF writes or pulls
+ * clocks out from under ASPM programming.
+ */
+static void
+pcie_aspm_enable(void)
+{
+	uint32_t rc_lcap = 0, ep_lcap = 0, rc_lctl = 0, ep_lctl = 0;
+	uint32_t rc_now = 0, ep_now = 0, pm_now = 0;
+	enum { ASPM_LOG_NONE = 0, ASPM_LOG_NOT_L0, ASPM_LOG_NO_CAP, ASPM_LOG_ENABLED } log_kind = ASPM_LOG_NONE;
+	bool link_is_l0;
+
+	if (__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_quiescing, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_aspm_quiesce_req, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gcc_clocks_voted, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) != PCIE_ASPM_OFF ||
+	    parf_base == 0 || dbi_base == 0 || cfg_base == 0 ||
+	    pcie_dbi_exp_cap == 0u || pcie_ep_exp_cap == 0u ||
+	    pcie_dbi_exp_cap + PCI_EXP_LINK_CTL_STA >= 0x100u ||
+	    pcie_ep_exp_cap + PCI_EXP_LINK_CTL_STA >= 0x100u) {
+		return;
+	}
+
+	pcie_aspm_lock_acquire(false);
+	if (__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_quiescing, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_aspm_quiesce_req, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gcc_clocks_voted, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) != PCIE_ASPM_OFF) {
+		pcie_aspm_lock_release();
+		return;
+	}
+	__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_ENABLING, __ATOMIC_RELEASE);
+
+	link_is_l0 = ((rd(dbi_base + DBI_PORT_DEBUG1) & DBI_PORT_DEBUG1_LINK_UP) != 0u) &&
+	    ((rd(dbi_base + DBI_PORT_DEBUG0) & DBI_LTSSM_MASK) == DBI_LTSSM_L0);
+	if (!link_is_l0) {
+		__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_OFF, __ATOMIC_RELEASE);
+		pcie_aspm_lock_release();
+		log_kind = ASPM_LOG_NOT_L0;
+		goto out_log;
+	}
+	rc_lcap = rd(dbi_base + pcie_dbi_exp_cap + PCI_EXP_LINK_CAP);
+	ep_lcap = rd(cfg_base + pcie_ep_exp_cap + PCI_EXP_LINK_CAP);
+	if ((rc_lcap & PCI_EXP_LINK_CAP_ASPM_L1) == 0u || (ep_lcap & PCI_EXP_LINK_CAP_ASPM_L1) == 0u) {
+		__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_OFF, __ATOMIC_RELEASE);
+		pcie_aspm_lock_release();
+		log_kind = ASPM_LOG_NO_CAP;
+		goto out_log;
+	}
+	rc_lctl = rd(dbi_base + pcie_dbi_exp_cap + PCI_EXP_LINK_CTL_STA) & 0xffffu;
+	ep_lctl = rd(cfg_base + pcie_ep_exp_cap + PCI_EXP_LINK_CTL_STA) & 0xffffu;
+	saved_rc_lctl = rc_lctl;
+	saved_ep_lctl = ep_lctl;
+	__atomic_store_n(&pcie_aspm_lctl_saved, true, __ATOMIC_RELEASE);
+
+	/* PCIe Base Spec 5.4.1.3: enable L1-only (0x2) on upstream (RC0) then downstream (EP), then allow PARF L1. */
+	wr(dbi_base + pcie_dbi_exp_cap + PCI_EXP_LINK_CTL_STA,
+	    (rc_lctl & ~PCI_EXP_LNKCTL_ASPM_MASK) | PCI_EXP_LNKCTL_ASPM_L1);
+	wr(cfg_base + pcie_ep_exp_cap + PCI_EXP_LINK_CTL_STA,
+	    (ep_lctl & ~PCI_EXP_LNKCTL_ASPM_MASK) | PCI_EXP_LNKCTL_ASPM_L1);
+	wr(parf_base + PARF_PM_CTRL, rd(parf_base + PARF_PM_CTRL) & ~PARF_PM_CTRL_REQ_NOT_ENTR_L1);
+	rc_now = rd(dbi_base + pcie_dbi_exp_cap + PCI_EXP_LINK_CTL_STA) & 0xffffu;
+	ep_now = rd(cfg_base + pcie_ep_exp_cap + PCI_EXP_LINK_CTL_STA) & 0xffffu;
+	pm_now = rd(parf_base + PARF_PM_CTRL);
+
+	/*
+	 * If teardown arrived while we were writing DBI/EP/PARF, immediately roll back to L0
+	 * before releasing pcie_aspm_mmio_lock so clocks are never cut while L1 is armed.
+	 */
+	if (__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_quiescing, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pcie_aspm_quiesce_req, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n(&gcc_clocks_voted, __ATOMIC_ACQUIRE)) {
+			pcie_aspm_restore_l0_nolock();
+		}
+		__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_QUIESCED, __ATOMIC_RELEASE);
+		pcie_aspm_lock_release();
+		return;
+	}
+	__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_ON, __ATOMIC_RELEASE);
+	pcie_aspm_lock_release();
+	log_kind = ASPM_LOG_ENABLED;
+
+out_log:
+	if (log_kind == ASPM_LOG_NOT_L0) {
+		say("pcie: pcie_aspm=1 skipped (link not in L0)\n");
+	} else if (log_kind == ASPM_LOG_NO_CAP) {
+		say("pcie: pcie_aspm=1 skipped (L1 unsupported: rc_lcap=%#x ep_lcap=%#x)\n", rc_lcap, ep_lcap);
+	} else if (log_kind == ASPM_LOG_ENABLED) {
+		say("pcie: ASPM L1 enabled (rc_lctl=%#x->%#x ep_lctl=%#x->%#x pm_ctrl=%#x)\n",
+		    rc_lctl, rc_now, ep_lctl, ep_now, pm_now);
+	}
+}
+
+/* Lock-free, sleep-free L1 teardown: synchronize with pcie_aspm_enable(), force L0, restore saved LNKCTL. */
+static void
+pcie_aspm_disable_nolock(bool leaving)
+{
+	uint32_t state;
+	bool locked;
+
+	/* Publish ASPM quiesce request FIRST so pcie_aspm_enable() cannot enter or commit ON. */
+	__atomic_store_n(&pcie_aspm_quiesce_req, true, __ATOMIC_SEQ_CST);
+
+	/*
+	 * Acquire pcie_aspm_mmio_lock so any concurrent pcie_aspm_enable() finishes its DBI/EP/PARF
+	 * writes BEFORE teardown touches hardware or drops clocks. Use a bounded 50 ms spin when
+	 * leaving (panic / loader_return) in case another CPU was halted inside the critical section.
+	 */
+	locked = pcie_aspm_lock_acquire(leaving);
+
+	state = __atomic_exchange_n(&pcie_aspm_state, PCIE_ASPM_QUIESCED, __ATOMIC_ACQ_REL);
+	if (state != PCIE_ASPM_OFF && state != PCIE_ASPM_QUIESCED &&
+	    __atomic_load_n(&gcc_clocks_voted, __ATOMIC_ACQUIRE)) {
+		pcie_aspm_restore_l0_nolock();
+	}
+	if (locked) {
+		pcie_aspm_lock_release();
+	}
+}
+
 /* ---- Step 12: clean reverse-order teardown & lock-free/sleep-free quiesce ------------------------- */
 
 static void
@@ -884,6 +1084,9 @@ pcie_teardown(bool leaving)
 	}
 	say("pcie: quiesce start (%s, bt_coex=%u)\n", leaving ? "loader_return" : "clean",
 	    bt_coex_active ? 1u : 0u);
+
+	/* 0a. Force PCIe0 out of ASPM L1 back to L0 and restore LNKCTL BEFORE touching MHI/EP/iATU. */
+	pcie_aspm_disable_nolock(leaving);
 
 	/* 0. Quiesce M3.3 Wi-Fi, M3.2 WLFW & MHI EP BEFORE disabling EP/iATU or asserting PERST#. */
 	wifi_on = __atomic_load_n(&peach_wifi_active, __ATOMIC_ACQUIRE);
@@ -1146,7 +1349,7 @@ hakios_pcie_quiesce(void)
 static int
 pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_rails, unsigned ant_rail,
     unsigned do_wcal, unsigned stop_after, unsigned keep_up, unsigned qdss,
-    unsigned rddm_mode, unsigned rddm_segs)
+    unsigned rddm_mode, unsigned rddm_segs, unsigned aspm)
 {
 	const struct hakios_board *b = hakios_board();
 	uint64_t perst_low_us = 0;
@@ -1172,6 +1375,10 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 	}
 	__atomic_store_n(&pcie_teardown_done, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&pcie_clean_teardown_claimed, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&pcie_aspm_lctl_saved, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&pcie_aspm_quiesce_req, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&pcie_aspm_state, PCIE_ASPM_OFF, __ATOMIC_RELEASE);
+	__atomic_store_n(&pcie_aspm_mmio_lock, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&pcie_hw_active, true, __ATOMIC_RELEASE);
 	saved_clkreq_cfg = rd(GPIO_CFG(b->pcie.clkreq));
 	saved_wake_cfg = rd(GPIO_CFG(b->pcie.wake));
@@ -1682,6 +1889,7 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 	}
 	say("pcie: endpoint 17cb:110e found (polls=%u class=%#x subsys=%#x exp_cap=%#x msi_cap=%#x)\n",
 	    polls, ep_class, ep_subsys, ep_cap, ep_msi_cap);
+	pcie_ep_exp_cap = ep_cap;
 	if (ep_cap != 0u && ep_cap + PCI_EXP_LINK_CTL_STA < 0x100u && dbi_base != 0) {
 		bool link_is_l0 = ((rd(dbi_base + DBI_PORT_DEBUG1) & DBI_PORT_DEBUG1_LINK_UP) != 0u) &&
 		    ((rd(dbi_base + DBI_PORT_DEBUG0) & DBI_LTSSM_MASK) == DBI_LTSSM_L0);
@@ -1886,6 +2094,10 @@ pcie_bringup(unsigned mode, unsigned target_gen, unsigned physeq, unsigned do_ra
 		}
 	}
 
+	if (aspm >= 1u) {
+		pcie_aspm_enable();
+	}
+
 	if (keep_up != 0u) {
 		say("pcie: pcie_keep=1; leaving link up until loader_return quiesce\n");
 	}
@@ -1902,6 +2114,7 @@ pcie_thread(__unused void *arg, __unused wait_result_t wait_result)
 	uint32_t keep_up = (mode == 6u) ? 1u : 0u;
 	uint32_t qdss = 1u;
 	uint32_t rddm_mode = 1, rddm_segs = 0;
+	uint32_t pcie_aspm = 0;
 	int bt_arg = 0;
 	int rc = 0;
 
@@ -1922,6 +2135,8 @@ pcie_thread(__unused void *arg, __unused wait_result_t wait_result)
 	PE_parse_boot_argn("pcie_qdss", &qdss, sizeof(qdss));
 	PE_parse_boot_argn("pcie_rddm", &rddm_mode, sizeof(rddm_mode));
 	PE_parse_boot_argn("pcie_rddm_segs", &rddm_segs, sizeof(rddm_segs));
+	/* boot-arg pcie_aspm=0/1: opt-in link-layer ASPM L1 on RC0+EP after AMSS bring-up (default 0) */
+	PE_parse_boot_argn("pcie_aspm", &pcie_aspm, sizeof(pcie_aspm));
 	if (PE_parse_boot_argn("bt", &bt_arg, sizeof(bt_arg)) && bt_arg != 0) {
 		bt_coex_active = true;
 	}
@@ -1935,8 +2150,8 @@ pcie_thread(__unused void *arg, __unused wait_result_t wait_result)
 		rddm_segs = 16u;
 	}
 
-	say("pcie: start mode=%u gen=%u physeq=%u rails=%u ant=%u wcal=%u stop=%u keep=%u qdss=%u rddm=%u bt_coex=%u\n",
-	    mode, gen, physeq, do_rails, ant_rail, do_wcal, stop_after, keep_up, qdss, rddm_mode, bt_coex_active ? 1u : 0u);
+	say("pcie: start mode=%u gen=%u physeq=%u rails=%u ant=%u wcal=%u stop=%u keep=%u qdss=%u rddm=%u aspm=%u bt_coex=%u\n",
+	    mode, gen, physeq, do_rails, ant_rail, do_wcal, stop_after, keep_up, qdss, rddm_mode, pcie_aspm, bt_coex_active ? 1u : 0u);
 
 	/* Map baseline read-only blocks first */
 	gcc_base = ml_io_map(b->clocks.gcc, 0x100000u);
@@ -1999,7 +2214,7 @@ pcie_thread(__unused void *arg, __unused wait_result_t wait_result)
 	}
 
 	rc = pcie_bringup(mode, gen, physeq, do_rails, ant_rail, do_wcal, stop_after, keep_up, qdss,
-	    rddm_mode, rddm_segs);
+	    rddm_mode, rddm_segs, pcie_aspm);
 	/* Clean single-retry on transient WCN7861 MHI bring-up timeout (rc=-27) after full rollback. */
 	if (rc == -27 && stop_after == 0u && !__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE)) {
 		say("pcie: MHI bring-up failed (rc=-27); rolling back cleanly and retrying once\n");
@@ -2007,7 +2222,7 @@ pcie_thread(__unused void *arg, __unused wait_result_t wait_result)
 		sleep_ms(200);
 		if (!__atomic_load_n(&pcie_quiesce_req, __ATOMIC_ACQUIRE)) {
 			rc = pcie_bringup(mode, gen, physeq, do_rails, ant_rail, do_wcal, stop_after, keep_up, qdss,
-			    rddm_mode, rddm_segs);
+			    rddm_mode, rddm_segs, pcie_aspm);
 		}
 	}
 	if (rc > 0) {

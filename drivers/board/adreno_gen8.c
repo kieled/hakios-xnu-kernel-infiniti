@@ -1250,7 +1250,7 @@ gen8_step_core_power(void)
 	}
 	if (gpu_gov != 0) {
 		gpu_gov_max_idx = explicit_speed ? vote[2] :
-		    MIN(15u, (uint32_t)(adreno_gpu_profile->speed_count - 1));
+		    (uint32_t)(adreno_gpu_profile->speed_count - 1);
 		if (gpu_gov_max_idx < adreno_gpu_profile->default_speed) {
 			gpu_gov_max_idx = adreno_gpu_profile->default_speed;
 		}
@@ -2844,6 +2844,8 @@ gen8_preempt_times(const uint32_t under[6])
 				adreno_gpu_ticks += ticks;
 				os_atomic_add(&adreno_gpu_total_ticks, ticks, relaxed);
 				adreno_gpu_timed_count++;
+				gpu_gov_note_frame_us_at((uint32_t)MIN(0xffffffffull, ticks * 10ull / 192ull),
+				    times[2 * slot + 1] * 10ull / 192ull);
 			}
 		}
 	}
@@ -2936,7 +2938,8 @@ gen8_submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	adreno_ring(CORE_SCRATCH_ADDRESS + G8_RING_TIMES_AT(r) + 16u * slot + 8u);
 	adreno_ring(0);
 	adreno_ring_command(CP_EVENT_WRITE, 4);
-	adreno_ring(G8_EVENT_CACHE_CLEAN_TS);
+	adreno_ring(os_atomic_load(&adreno_gpu_irq_armed, acquire) != 0 ?
+	    G8_EVENT_CACHE_CLEAN_TS_IRQ : G8_EVENT_CACHE_CLEAN_TS);
 	adreno_ring(CORE_SCRATCH_ADDRESS + G8_RING_FENCE_AT(r));
 	adreno_ring(0);
 	adreno_ring(ticket);
@@ -2999,7 +3002,8 @@ gen8_emit_single_submit(const uint64_t *addresses, const uint32_t *words, uint32
 	}
 	adreno_ring_time(fence, 1);
 	adreno_ring_command(CP_EVENT_WRITE, 4);
-	adreno_ring(G8_EVENT_CACHE_CLEAN_TS);
+	adreno_ring(os_atomic_load(&adreno_gpu_irq_armed, acquire) != 0 ?
+	    G8_EVENT_CACHE_CLEAN_TS_IRQ : G8_EVENT_CACHE_CLEAN_TS);
 	adreno_ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	adreno_ring(0);
 	adreno_ring(fence);
@@ -3101,11 +3105,17 @@ gen8_adreno_minute(const int32_t tenths[2])
 	uint32_t lo = g8_gmu_rd(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L);
 	uint32_t hi = g8_gmu_rd(G8_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H);
 	uint64_t ifpc_ms = (((uint64_t)hi << 32) | lo) / 19200ull;
+	uint32_t opp_eff = 0, opp_mid = 0, opp_high = 0, opp_ramps = 0;
 
-	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz; GX: %s (IFPC %llu ms)\n",
+	gpu_gov_opp_buckets(&opp_eff, &opp_mid, &opp_high, &opp_ramps);
+	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz; GX: %s (IFPC %llu ms; irq %llu/%llu/%llu; opp %u/%u/%u ramps %u)\n",
 	    tenths[0] / 10, tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10,
 	    tenths[1] / 10, tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10,
 	    adreno_core_khz / 1000,
 	    (fence_ctrl != 0 || (pwr_state & G8_GMU_PWR_STATE_MASK) != G8_GMU_PWR_STATE_ACTIVE) ? "IFPC" : "active",
-	    ifpc_ms);
+	    ifpc_ms,
+	    os_atomic_load(&adreno_gpu_irq_count, relaxed),
+	    os_atomic_load(&adreno_gpu_irq_wakes, relaxed),
+	    os_atomic_load(&adreno_gpu_fallback_polls, relaxed),
+	    opp_eff, opp_mid, opp_high, opp_ramps);
 }

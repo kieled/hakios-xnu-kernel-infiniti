@@ -131,19 +131,22 @@ th_prime_park_mask(uint32_t all_mask, uint32_t small_mask)
 }
 
 /*
- * Adaptive idle Prime-core parking state machine (boot-arg park_prime_idle=1, park_small=0).
- *   - Park after PRIME_IDLE_CALM_TICKS (32 ticks, ~256 ms) with Prime cluster max busy < 15%,
- *     aggregate busy < 120%, and neither touch nor frame UI movement.
- *   - Instant unpark on touch_moving || total_busy >= 140% || any Perf core busy >= 85%.
- *   - Clean 120..139% aggregate deadband prevents park/unpark oscillation.
+ * Adaptive load-gated Prime-core parking state machine (boot-arg park_prime_idle=1, park_small=0).
+ *   - Park after PRIME_IDLE_CALM_TICKS (16 ticks, ~128 ms) with Prime cluster max busy < 15%,
+ *     Perf cluster max busy < 65%, and aggregate busy < 110% — even during light UI scrolling
+ *     (frame_moving / touch_moving) so 120 Hz scrolling stays on the 6 Perf cores when load fits.
+ *   - Instant 1-tick (8 ms) unpark ONLY when genuine heavy load arrives:
+ *     perf_max_busy >= 75% || total_busy >= 130% (App Library / Safari / Control Center blur).
+ *   - Clean 65..74% Perf and 110..129% aggregate deadbands prevent park/unpark oscillation.
  *   - While screen_off is true, resets idle state so HAKIOS_PRIME_PARK_SCREEN_OFF owns parking
- *     and screen wake unparks immediately without a stale idle hold.
+ *     and screen wake unparks cleanly without a stale idle hold.
  */
-#define PRIME_IDLE_CALM_TICKS           32u
+#define PRIME_IDLE_CALM_TICKS           16u
 #define PRIME_IDLE_MAX_PRIME_BUSY       15u
-#define PRIME_IDLE_MAX_TOTAL_BUSY       120u
-#define PRIME_IDLE_UNPARK_TOTAL_BUSY    140u
-#define PRIME_IDLE_UNPARK_PERF_BUSY     85u
+#define PRIME_IDLE_MAX_PERF_BUSY        65u
+#define PRIME_IDLE_MAX_TOTAL_BUSY       110u
+#define PRIME_IDLE_UNPARK_TOTAL_BUSY    130u
+#define PRIME_IDLE_UNPARK_PERF_BUSY     75u
 
 struct prime_idle_state {
 	uint32_t calm_ticks;
@@ -154,21 +157,24 @@ static inline bool
 prime_idle_step(struct prime_idle_state *st, uint32_t prime_max_busy, uint32_t perf_max_busy,
     uint32_t total_busy, bool touch_moving, bool frame_moving, bool screen_off)
 {
+	(void)touch_moving;
+	(void)frame_moving;
+
 	if (screen_off) {
 		st->calm_ticks = 0u;
 		st->parked = false;
 		return false;
 	}
 	if (st->parked) {
-		if (touch_moving || total_busy >= PRIME_IDLE_UNPARK_TOTAL_BUSY ||
+		if (total_busy >= PRIME_IDLE_UNPARK_TOTAL_BUSY ||
 		    perf_max_busy >= PRIME_IDLE_UNPARK_PERF_BUSY) {
 			st->parked = false;
 			st->calm_ticks = 0u;
 		}
 		return st->parked;
 	}
-	if (!touch_moving && !frame_moving &&
-	    prime_max_busy < PRIME_IDLE_MAX_PRIME_BUSY &&
+	if (prime_max_busy < PRIME_IDLE_MAX_PRIME_BUSY &&
+	    perf_max_busy < PRIME_IDLE_MAX_PERF_BUSY &&
 	    total_busy < PRIME_IDLE_MAX_TOTAL_BUSY) {
 		if (st->calm_ticks < PRIME_IDLE_CALM_TICKS) {
 			st->calm_ticks++;

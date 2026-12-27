@@ -240,12 +240,15 @@ bindDrawer(unsigned index, const char * who)
 		IOLog("MiniIOMobileFramebuffer: %s anywhere: no slower core up for it\n", who);
 	}
 }
-#define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
-static TUNABLE(uint32_t, gQueue, "fb_queue", 1);
+#define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue=0 auto: 1 with DPU flip, 2 on CPU copy fallback) */
+static TUNABLE(uint32_t, gQueue, "fb_queue", 0);
 static inline unsigned
-swapQueue(void)
+swapQueue(unsigned flipCount)
 {
-	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
+	if (gQueue >= 1 && gQueue <= SWAP_QUEUE) {
+		return gQueue;
+	}
+	return flipCount != 0 ? 1 : SWAP_QUEUE;
 }
 /*
  * Boot-arg touch_lat=1: a line for every swap handed over ("tl: s ID at US") and for every frame
@@ -303,9 +306,11 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
+#include "../../bsd/dev/board/dpu13_bench.h"
 extern "C" void hakios_cpufreq_frame_hint(uint32_t gap_ms);
 extern "C" bool hakios_cpufreq_touch_recent(uint32_t window_ms);
 extern "C" void hakios_gpu_boost(void) __attribute__((weak));
+extern "C" bool hakios_gpu_ready(void) __attribute__((weak));
 #define CTL_INTF_FLUSH          0x110
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 #define CTL_FLUSH_DSPP          (1u << 29)              /* (dpu_hw_ctl.c: DSPP sub-block flush pending, board/backlight.c PCC) */
@@ -493,6 +498,7 @@ extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, ke
  * when no new frame comes.
  */
 extern "C" bool hakios_backlight_soft(void);
+extern "C" bool hakios_backlight_is_off(void) __attribute__((weak));
 extern "C" uint32_t hakios_backlight_dim(void);
 extern "C" void hakios_backlight_set_redraw(void (*redraw)(void));
 
@@ -728,6 +734,23 @@ public:
 	bool pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
 	void pipeApplyDpu13Cfg(volatile uint32_t * regs, uint32_t phys, const struct dpu13_pipe_cfg * cfg, uint32_t stride);
+	void benchStart(void);
+	void benchQuiesceCleanup(void);
+	bool benchStopped(void) const;
+	static void benchMain(void * param, wait_result_t);
+	/* local-only dpu13 bench capture state so flipQuiesce() always cleanly stops & disables MISR/CWB */
+	volatile bool        fBenchStop;
+	bool                 fBenchRunning;
+	uint64_t             fBenchSurfPhys;
+	uint64_t             fBenchSurfBytes;
+	volatile bool        fBenchMisrArmed;
+	volatile uint32_t *  fBenchLm0Regs;
+	volatile uint32_t *  fBenchLm1Regs;
+	volatile bool        fBenchCwbArmed;
+	volatile uint32_t *  fBenchMdpTopRegs;
+	volatile uint32_t *  fBenchCwbPageRegs;
+	volatile uint32_t *  fBenchWb2Regs;
+	struct dpu13_bench_cwb_saved fBenchCwbSaved;
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
 	void flipQuiesce(void);
@@ -1129,6 +1152,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	setName("disp0");
 	startReporting();
 	registerService();
+	benchStart();
 	return true;
 }
 
@@ -1393,6 +1417,468 @@ IOMobileFramebuffer::pipeApplyDpu13Cfg(volatile uint32_t * regs, uint32_t phys, 
 }
 
 bool
+IOMobileFramebuffer::benchStopped(void) const
+{
+	return __atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) ||
+	       __atomic_load_n(&fBenchStop, __ATOMIC_ACQUIRE);
+}
+
+void
+IOMobileFramebuffer::benchStart(void)
+{
+	struct dpu13_bench_overrides ov;
+	thread_t th;
+
+	dpu13_bench_parse_args(&ov);
+	if (ov.mode == 0 || !fDpu13 || fFlipCount == 0 || fPipeRegs == NULL || fCtlRegs == NULL) {
+		return;
+	}
+	if (__atomic_load_n(&fBenchRunning, __ATOMIC_ACQUIRE) || benchStopped()) {
+		return;
+	}
+	__atomic_store_n(&fBenchStop, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&fBenchRunning, true, __ATOMIC_RELEASE);
+	if (kernel_thread_start(&IOMobileFramebuffer::benchMain, this, &th) == KERN_SUCCESS) {
+		thread_set_thread_name(th, "dpu13-bench");
+		thread_deallocate(th);
+	} else {
+		__atomic_store_n(&fBenchRunning, false, __ATOMIC_RELEASE);
+	}
+}
+
+struct BenchMmioMap {
+	IOMemoryDescriptor * md;
+	IOMemoryMap *        map;
+	volatile uint32_t *  regs;
+
+	bool open(uint32_t phys, uint32_t len)
+	{
+		md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) phys, len, kIODirectionInOut);
+		map = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
+		regs = map != NULL ? (volatile uint32_t *) map->getVirtualAddress() : NULL;
+		if (regs == NULL) {
+			close();
+			return false;
+		}
+		return true;
+	}
+
+	void close(void)
+	{
+		regs = NULL;
+		OSSafeReleaseNULL(map);
+		OSSafeReleaseNULL(md);
+	}
+};
+
+struct BenchSurfaceMap {
+	IOMemoryDescriptor * md;
+	IOMemoryMap *        map;
+	uint8_t *            virt;
+
+	bool open(uint64_t phys, uint64_t bytes)
+	{
+		md = IOMemoryDescriptor::withAddressRange(phys, bytes, kIODirectionInOut | kIOMemoryMapperNone, NULL);
+		map = md != NULL ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+		virt = map != NULL ? (uint8_t *) map->getVirtualAddress() : NULL;
+		if (virt == NULL) {
+			close();
+			return false;
+		}
+		return true;
+	}
+
+	void close(void)
+	{
+		virt = NULL;
+		OSSafeReleaseNULL(map);
+		OSSafeReleaseNULL(md);
+	}
+};
+
+struct BenchRunGuard {
+	bool * running;
+	BenchSurfaceMap * surf;
+	~BenchRunGuard()
+	{
+		if (surf != NULL) {
+			surf->close();
+		}
+		if (running != NULL) {
+			__atomic_store_n(running, false, __ATOMIC_RELEASE);
+		}
+	}
+};
+
+void
+IOMobileFramebuffer::benchQuiesceCleanup(void)
+{
+	if (fBenchMisrArmed) {
+		dpu13_bench_misr_disable(fBenchLm0Regs, fBenchLm1Regs, fIntfRegs, fIntfPhys);
+		fBenchMisrArmed = false;
+	}
+	if (fBenchCwbArmed) {
+		dpu13_bench_cwb_teardown(fCtlRegs, fCtlPhys, fFlipMask, fIntfIndex,
+		    fBenchMdpTopRegs, fBenchCwbPageRegs, fBenchWb2Regs, &fBenchCwbSaved, true);
+		fBenchCwbArmed = false;
+	}
+}
+
+void
+IOMobileFramebuffer::benchMain(void * param, wait_result_t)
+{
+	IOMobileFramebuffer * self = (IOMobileFramebuffer *) param;
+	BenchSurfaceMap surfMap = {};
+	BenchRunGuard runGuard = { &self->fBenchRunning, &surfMap };
+	struct dpu13_bench_overrides ov;
+
+	if (self->benchStopped()) {
+		return;
+	}
+	dpu13_bench_parse_args(&ov);
+	const uint32_t w = self->fWidth, h = self->fHeight;
+	const uint32_t stride = (w * 4 + 63u) & ~63u;
+	const uint64_t bytes = ((uint64_t) stride * h + 0xfffULL) & ~0xfffULL;
+
+	/* Validate DPU 13 geometry BEFORE allocating lowdma memory or mapping kernel VA. */
+	struct dpu13_pipe_cfg cfgL, cfgR;
+	const bool dual = self->fPipeRightRegs != NULL;
+	bool ok = dual
+	    ? dpu13_calc_dual_pipe_cfg(w, h, self->fPanelWidth, self->fPanelHeight, self->fPipeSaved[8], self->fPipeRightSaved[8], &cfgL, &cfgR)
+	    : dpu13_calc_pipe_cfg(w, h, 0, w, h, self->fPanelWidth, self->fPanelHeight, self->fPipeSaved[8], false, &cfgL);
+	if (!ok) {
+		IOLog("dpu13_bench: invalid geometry %ux%u -> %ux%u\n", w, h, self->fPanelWidth, self->fPanelHeight);
+		return;
+	}
+
+	/* Reuse persistent lowdma surface owned by IOMobileFramebuffer across repeated runs. */
+	uint64_t phys = self->fBenchSurfPhys;
+	if (phys == 0 || self->fBenchSurfBytes < bytes) {
+		phys = hakios_lowdma_alloc(bytes, PAGE_SIZE);
+		if (phys != 0) {
+			self->fBenchSurfPhys = phys;
+			self->fBenchSurfBytes = bytes;
+		}
+	}
+	if (phys == 0 || !surfMap.open(phys, bytes)) {
+		IOLog("dpu13_bench: failed to allocate/map %llu KB lowdma surface\n", (unsigned long long) (bytes >> 10));
+		return;
+	}
+	uint8_t * virt = surfMap.virt;
+	IOLog("dpu13_bench: mode=%u surface=%ux%u stride=%u panel=%ux%u phys=%#llx misr=%u cwb=%u\n",
+	    ov.mode, w, h, stride, self->fPanelWidth, self->fPanelHeight, (unsigned long long) phys, ov.misr, ov.cwb);
+	if (ov.has_srcw0) { cfgL.src_size = (h << 16) | (ov.srcw0 & 0xffffu); }
+	if (ov.has_srcw1) { cfgR.src_size = (h << 16) | (ov.srcw1 & 0xffffu); }
+	if (ov.has_srcx1) { cfgR.src_xy = ov.srcx1; }
+	if (ov.has_pe0)   { cfgL.sw_pix_ext_lr = ov.pe0; }
+	if (ov.has_pe1)   { cfgR.sw_pix_ext_lr = ov.pe1; }
+	if (ov.has_petb)  { cfgL.sw_pix_ext_tb = ov.petb; cfgR.sw_pix_ext_tb = ov.petb; }
+	if (ov.has_qsrc0) {
+		int32_t sw = (int32_t) (cfgL.src_size & 0xffffu) + ov.qsrc0;
+		if (sw > 0) cfgL.qseed_src_size = (h << 16) | (uint32_t) sw;
+	}
+	if (ov.has_qsrc1) {
+		int32_t sw = (int32_t) (cfgR.src_size & 0xffffu) + ov.qsrc1;
+		if (sw > 0) cfgR.qseed_src_size = (h << 16) | (uint32_t) sw;
+	}
+	if (ov.has_ph0)   { cfgL.qseed_phase_init_x = ov.ph0; }
+	if (ov.has_ph1)   { cfgR.qseed_phase_init_x = ov.ph1; }
+	if (ov.has_phv)   { cfgL.qseed_phase_init_y = ov.phv; cfgR.qseed_phase_init_y = ov.phv; }
+	if (ov.has_pre)   { cfgL.qseed_preload = ov.pre; cfgR.qseed_preload = ov.pre; }
+	if (ov.has_pre0)  { cfgL.qseed_preload = ov.pre0; }
+	if (ov.has_pre1)  { cfgR.qseed_preload = ov.pre1; }
+	if (ov.has_qop)   { cfgL.qseed_op_mode = ov.qop; cfgR.qseed_op_mode = ov.qop; cfgL.bypass = (ov.qop == 0); cfgR.bypass = (ov.qop == 0); }
+
+	uint8_t * cpuDst = self->fFlipCount > 1 && self->fFlipVirt[1] != NULL ? self->fFlipVirt[1] : self->fFlipVirt[0];
+	unsigned cpuBufIdx = (cpuDst == self->fFlipVirt[1]) ? 1u : 0u;
+
+	auto clearFlipPendingForHw = [&]() {
+		if (!self->benchStopped() && self->fFlipLock != NULL) {
+			IOLockLock(self->fFlipLock);
+		}
+		self->fPending = FLIP_NONE;
+		self->fPendingSurface = NULL;
+		self->fPendingAddr = 0;
+		self->fFront = 0;
+		if (!self->benchStopped() && self->fFlipLock != NULL) {
+			IOLockUnlock(self->fFlipLock);
+		}
+	};
+
+	auto latchHwSurface = [&]() -> bool {
+		self->pipeApplyDpu13Cfg(self->fPipeRegs, self->fPipePhys, &cfgL, stride);
+		if (dual) {
+			self->pipeApplyDpu13Cfg(self->fPipeRightRegs, self->fPipeRightPhys, &cfgR, stride);
+		}
+		self->fPipeScaled = true;
+		self->fScaledW = w;
+		self->fScaledH = h;
+		self->fScaledStride = stride;
+		self->flushAddress(phys);
+		clearFlipPendingForHw();
+		for (uint32_t i = 0; i < 500; i++) {
+			if (self->pipesLatched(phys)) return true;
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		return false;
+	};
+
+	auto latchCpuSurface = [&]() -> bool {
+		self->flipShow(cpuBufIdx);
+		for (uint32_t i = 0; i < 500; i++) {
+			if (self->pipesLatched(self->fFlipPhys[cpuBufIdx])) return true;
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		return false;
+	};
+
+	/* Map LM_0 / LM_1 temporarily if MISR self-check is requested (cleanly unmapped on exit) */
+	BenchMmioMap lm0Map = {}, lm1Map = {};
+	bool misrMapped = false;
+	if (ov.misr > 0) {
+		if (lm0Map.open(DPU13_LM0_PHYS, 0x1000) && (!dual || lm1Map.open(DPU13_LM1_PHYS, 0x1000))) {
+			misrMapped = true;
+			self->fBenchLm0Regs = lm0Map.regs;
+			self->fBenchLm1Regs = lm1Map.regs;
+			__builtin_arm_dmb(0xf);
+		} else {
+			IOLog("dpu13_bench: MISR failed to map LM0/LM1 MMIO\n");
+			lm0Map.close();
+			lm1Map.close();
+		}
+	}
+
+	auto runMisrOnce = [&](struct dpu13_bench_misr_result * out) -> bool {
+		if (!misrMapped || self->benchStopped()) {
+			memset(out, 0, sizeof(*out));
+			return false;
+		}
+		self->fBenchMisrArmed = true;
+		__builtin_arm_dmb(0xf);
+		bool mOk = dpu13_bench_misr_capture_once(lm0Map.regs, lm1Map.regs,
+		    self->fIntfRegs, self->fIntfPhys, &self->fBenchStop, out);
+		self->fBenchMisrArmed = false;
+		__builtin_arm_dmb(0xf);
+		return mOk;
+	};
+
+	auto closeMisrMaps = [&]() {
+		self->fBenchMisrArmed = false;
+		__builtin_arm_dmb(0xf);
+		self->fBenchLm0Regs = NULL;
+		self->fBenchLm1Regs = NULL;
+		__builtin_arm_dmb(0xf);
+		lm0Map.close();
+		lm1Map.close();
+		misrMapped = false;
+	};
+
+	/* Optional Layer 1 solid-white seam-starvation pre-test (dpu_misr=2):
+	 * If QSEED3lite drops/darkens even 1 pixel at the seam or borders, solid_hw != solid_cpu immediately. */
+	struct dpu13_bench_misr_result solidHwMisr = {}, solidCpuMisr = {};
+	bool solidMatch = false;
+	if (ov.misr >= 2 && ov.mode != 3 && misrMapped && !self->benchStopped()) {
+		dpu13_bench_fill_solid(virt, w, h, stride, 0xffffffffu);
+		__builtin_arm_dsb(0xf);
+		(void) latchHwSurface();
+		delay_for_interval(25, NSEC_PER_MSEC);
+		bool shOk = runMisrOnce(&solidHwMisr);
+
+		dpu13_bench_fill_solid(cpuDst, self->fPanelWidth, self->fPanelHeight, self->fRowBytes, 0xffffffffu);
+		__builtin_arm_dsb(0xf);
+		(void) latchCpuSurface();
+		delay_for_interval(25, NSEC_PER_MSEC);
+		bool scOk = runMisrOnce(&solidCpuMisr);
+
+		solidMatch = shOk && scOk &&
+		    solidHwMisr.lm0 == solidCpuMisr.lm0 &&
+		    (!dual || solidHwMisr.lm1 == solidCpuMisr.lm1);
+	}
+
+	/* Draw CPU-scaled 1:1 reference into fFlipVirt[1] (if available) or fFlipVirt[0] for A/B toggle & clean quiesce */
+	dpu13_bench_draw_chart(virt, w, h, stride, false);
+	__builtin_arm_dsb(0xf);
+	for (uint32_t py = 0; py < self->fPanelHeight; py++) {
+		int64_t sy = ((2 * (int64_t) py + 1) * (int64_t) h - (int64_t) self->fPanelHeight) * 128 / (int64_t) self->fPanelHeight;
+		if (sy < 0) sy = 0;
+		if (sy > ((int64_t) h - 1) * 256) sy = ((int64_t) h - 1) * 256;
+		uint32_t y0 = (uint32_t) (sy >> 8), wy = (uint32_t) (sy & 255);
+		uint32_t y1 = y0 + 1 < h ? y0 + 1 : y0;
+		const uint32_t * r0 = (const uint32_t *) (virt + (size_t) y0 * stride);
+		const uint32_t * r1 = (const uint32_t *) (virt + (size_t) y1 * stride);
+		uint32_t * dst = (uint32_t *) (cpuDst + (size_t) py * self->fRowBytes);
+
+		for (uint32_t px = 0; px < self->fPanelWidth; px++) {
+			int64_t sx = ((2 * (int64_t) px + 1) * (int64_t) w - (int64_t) self->fPanelWidth) * 128 / (int64_t) self->fPanelWidth;
+			if (sx < 0) sx = 0;
+			if (sx > ((int64_t) w - 1) * 256) sx = ((int64_t) w - 1) * 256;
+			uint32_t x0 = (uint32_t) (sx >> 8), wx = (uint32_t) (sx & 255);
+			uint32_t x1 = x0 + 1 < w ? x0 + 1 : x0;
+			uint32_t c0 = dpu13_bench_lerp(r0[x0], r0[x1], wx);
+			uint32_t c1 = dpu13_bench_lerp(r1[x0], r1[x1], wx);
+			dst[px] = dpu13_bench_lerp(c0, c1, wy);
+		}
+	}
+	__builtin_arm_dsb(0xf);
+
+	/* Now draw HW-badged chart into the lowdma scanout surface */
+	dpu13_bench_draw_chart(virt, w, h, stride, true);
+	__builtin_arm_dsb(0xf);
+
+	if (ov.mode == 3) {
+		(void) latchCpuSurface();
+		loader_screen_shown_frame(self->fFlipPhys[cpuBufIdx],
+		    self->fPanelWidth, self->fPanelHeight, self->fRowBytes);
+		IOLog("dpu13_bench: CPU 1:1 reference latched (buf %u)\n", cpuBufIdx);
+		if (ov.misr >= 1 && misrMapped && !self->benchStopped()) {
+			struct dpu13_bench_misr_result cpuMisr = {};
+			delay_for_interval(25, NSEC_PER_MSEC);
+			(void) runMisrOnce(&cpuMisr);
+			IOLog("dpu13_bench: MISR hw=(0x00000000,0x00000000) cpu=(0x%08x,0x%08x) solid_match=0 intf1=(0x00000000,0x%08x)\n",
+			    cpuMisr.lm0, cpuMisr.lm1, cpuMisr.intf1);
+		}
+		closeMisrMaps();
+		dpu13_bench_dump_pipe("pipe0", self->fPipeRegs, self->fPipePhys);
+		if (dual) dpu13_bench_dump_pipe("pipe1", self->fPipeRightRegs, self->fPipeRightPhys);
+		IOLog("=== DPU13_BENCH_DONE mode=3 underruns=0 ===\n");
+		return;
+	}
+
+	/* Program HW DPU 13 scanout & latch */
+	if (self->fIntfRegs != NULL) {
+		dpu13_bench_mmio_wr(self->fIntfRegs, self->fIntfPhys, INTF_INTR_CLEAR, 1u, "intf intr clear");
+	}
+	self->pipeApplyDpu13Cfg(self->fPipeRegs, self->fPipePhys, &cfgL, stride);
+	if (dual) {
+		self->pipeApplyDpu13Cfg(self->fPipeRightRegs, self->fPipeRightPhys, &cfgR, stride);
+	}
+	self->fPipeScaled = true;
+	self->fScaledW = w;
+	self->fScaledH = h;
+	self->fScaledStride = stride;
+	self->flushAddress(phys);
+	clearFlipPendingForHw();
+	loader_screen_shown_frame(phys, w, h, stride);
+
+	uint32_t waited = 0;
+	bool latched = false;
+	for (; waited < 500; waited++) {
+		if (self->pipesLatched(phys)) {
+			latched = true;
+			break;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	dpu13_bench_dump_pipe("pipe0", self->fPipeRegs, self->fPipePhys);
+	if (dual) {
+		dpu13_bench_dump_pipe("pipe1", self->fPipeRightRegs, self->fPipeRightPhys);
+	}
+	/* Observe ~30 refreshes (250 ms) for underruns */
+	if (self->fIntfRegs != NULL) {
+		dpu13_bench_mmio_wr(self->fIntfRegs, self->fIntfPhys, INTF_INTR_CLEAR, 1u, "intf intr clear");
+	}
+	delay_for_interval(250, NSEC_PER_MSEC);
+	uint32_t intr = self->fIntfRegs != NULL
+	    ? dpu13_bench_mmio_rd(self->fIntfRegs, self->fIntfPhys, INTF_INTR_STATUS, "intf intr status")
+	    : 0u;
+	uint32_t underrun = intr & 1u;
+
+	/* Layer 1: LM0 + LM1 (+ INTF_1) MISR CRC self-check on active HW chart vs CPU 1:1 chart */
+	if (ov.misr >= 1 && misrMapped && !self->benchStopped()) {
+		struct dpu13_bench_misr_result hwMisr = {}, cpuMisr = {};
+		(void) runMisrOnce(&hwMisr);
+
+		(void) latchCpuSurface();
+		delay_for_interval(25, NSEC_PER_MSEC);
+		(void) runMisrOnce(&cpuMisr);
+
+		/* Restore HW QSEED3lite chart cleanly before CWB capture or holding on screen */
+		(void) latchHwSurface();
+		loader_screen_shown_frame(phys, w, h, stride);
+		delay_for_interval(25, NSEC_PER_MSEC);
+
+		IOLog("dpu13_bench: MISR hw=(0x%08x,0x%08x) cpu=(0x%08x,0x%08x) solid_match=%u intf1=(0x%08x,0x%08x)\n",
+		    hwMisr.lm0, hwMisr.lm1, cpuMisr.lm0, cpuMisr.lm1, solidMatch ? 1u : 0u, hwMisr.intf1, cpuMisr.intf1);
+		if (ov.misr >= 2) {
+			IOLog("dpu13_bench: MISR solid hw=(0x%08x,0x%08x) cpu=(0x%08x,0x%08x) match=%u\n",
+			    solidHwMisr.lm0, solidHwMisr.lm1, solidCpuMisr.lm0, solidCpuMisr.lm1, solidMatch ? 1u : 0u);
+		}
+	}
+	closeMisrMaps();
+
+	/* Layer 2 (opt-in dpu_cwb=1): Concurrent Writeback CWB_0/1 -> MERGE_3D_4 -> WB_2 into fFlipVirt[2] */
+	if (ov.cwb != 0 && !self->benchStopped()) {
+		if (!dual || self->fFlipCount < 3 || self->fFlipVirt[2] == NULL || self->fFlipPhys[2] == 0) {
+			IOLog("dpu13_bench: CWB skipped (dual=%u flipCount=%u buf2=%#llx)\n",
+			    dual ? 1u : 0u, self->fFlipCount,
+			    (unsigned long long) (self->fFlipCount >= 3 ? self->fFlipPhys[2] : 0ULL));
+		} else {
+			BenchMmioMap mdpTopMap = {}, cwbPageMap = {}, wb2Map = {};
+			if (mdpTopMap.open(DPU13_MDP_TOP_PHYS, 0x1000) &&
+			    cwbPageMap.open(DPU13_CWB_PAGE_PHYS, 0x1000) &&
+			    wb2Map.open(DPU13_WB2_PHYS, 0x1000)) {
+				self->fBenchMdpTopRegs  = mdpTopMap.regs;
+				self->fBenchCwbPageRegs = cwbPageMap.regs;
+				self->fBenchWb2Regs     = wb2Map.regs;
+				memset(&self->fBenchCwbSaved, 0, sizeof(self->fBenchCwbSaved));
+				__builtin_arm_dmb(0xf);
+
+				struct dpu13_bench_cwb_result cwbRes = {};
+				bool cwbOk = dpu13_bench_cwb_capture_once(
+				    self->fCtlRegs, self->fCtlPhys, self->fFlipMask, self->fIntfIndex,
+				    mdpTopMap.regs, cwbPageMap.regs, wb2Map.regs,
+				    self->fFlipVirt[2], self->fFlipPhys[2],
+				    self->fPanelWidth, self->fPanelHeight, self->fRowBytes,
+				    &self->fBenchCwbSaved, &self->fBenchCwbArmed, &self->fBenchStop, &cwbRes);
+
+				self->fBenchCwbArmed = false;
+				__builtin_arm_dmb(0xf);
+				self->fBenchMdpTopRegs  = NULL;
+				self->fBenchCwbPageRegs = NULL;
+				self->fBenchWb2Regs     = NULL;
+				__builtin_arm_dmb(0xf);
+
+				if (cwbOk && !self->benchStopped()) {
+					loader_screen_shown_frame(self->fFlipPhys[2],
+					    self->fPanelWidth, self->fPanelHeight, self->fRowBytes);
+					IOLog("dpu13_bench: CWB exposed post-DPU %ux%u (stride %u) to oem screenshot\n",
+					    self->fPanelWidth, self->fPanelHeight, self->fRowBytes);
+				}
+			} else {
+				IOLog("dpu13_bench: CWB failed to map MDP_TOP/CWB/WB2 MMIO\n");
+			}
+			mdpTopMap.close();
+			cwbPageMap.close();
+			wb2Map.close();
+		}
+	}
+
+	IOLog("=== DPU13_BENCH_DONE mode=%u latched=%u wait_100us=%u intr=%#x underruns=%u ===\n",
+	    ov.mode, latched ? 1u : 0u, waited, intr, underrun);
+
+	if (ov.mode == 2) {
+		bool showHw = true;
+		while (!self->benchStopped()) {
+			for (int t = 0; t < 150 && !self->benchStopped(); t++) {
+				delay_for_interval(20, NSEC_PER_MSEC);
+			}
+			if (self->benchStopped()) break;
+			showHw = !showHw;
+			if (showHw) {
+				self->pipeApplyDpu13Cfg(self->fPipeRegs, self->fPipePhys, &cfgL, stride);
+				if (dual) self->pipeApplyDpu13Cfg(self->fPipeRightRegs, self->fPipeRightPhys, &cfgR, stride);
+				self->fPipeScaled = true;
+				self->flushAddress(phys);
+				clearFlipPendingForHw();
+				loader_screen_shown_frame(phys, w, h, stride);
+			} else {
+				self->flipShow(cpuBufIdx);
+			}
+		}
+	}
+}
+
+bool
 IOMobileFramebuffer::pipeScaledOne(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t srcH, uint32_t dstW,
     uint32_t dstH, uint32_t stride)
 {
@@ -1653,8 +2139,29 @@ IOMobileFramebuffer::flipSettle(void)
 		pendingAddr = fPendingAddr;
 	}
 	if (pending) {
-		bool taken = false;
+		bool taken = pipesLatched(pendingAddr);
 
+		if (!taken && !fFlipQuiescing && gPanel.ok && gPanel.period != 0) {
+			/*
+			 * Single targeted sleep to just before the next scanout start instead of
+			 * 10 kHz (100 us) busy-polling across the entire frame interval.
+			 */
+			const uint64_t now = mach_absolute_time();
+			const uint64_t next = scanNextStart(now);
+			const uint64_t margin = usToAbs(SCAN_MARGIN_US);
+
+			if (next > now + margin) {
+				uint64_t waitNs = 0;
+
+				absolutetime_to_nanoseconds(next - now - margin, &waitNs);
+				if (waitNs > 8000000ULL) {
+					waitNs = 8000000ULL;
+				}
+				if (waitNs >= 200000ULL) {
+					delay_for_interval((uint32_t) (waitNs / NSEC_PER_USEC), NSEC_PER_USEC);
+				}
+			}
+		}
 		for (uint32_t waited = 0; waited < 250 && !taken && !fFlipQuiescing; waited++) {          /* (25 ms: three refreshes) */
 			taken = pipesLatched(pendingAddr);
 			if (!taken && !fFlipQuiescing) {
@@ -1895,7 +2402,16 @@ IOMobileFramebuffer::flipQuiesce(void)
 	if (fFlipCount == 0) {
 		return;
 	}
-	fFlipQuiescing = true;
+	__atomic_store_n(&fBenchStop, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&fFlipQuiescing, true, __ATOMIC_RELEASE);
+	if (ml_get_interrupts_enabled()) {
+		for (unsigned ms = 0; ms < 2000 && __atomic_load_n(&fBenchRunning, __ATOMIC_ACQUIRE); ms += 5) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+		}
+	}
+	if (!__atomic_load_n(&fBenchRunning, __ATOMIC_ACQUIRE) || !ml_get_interrupts_enabled()) {
+		benchQuiesceCleanup();
+	}
 	surface = fPendingSurface != NULL ? fPendingSurface : fPending == FLIP_NONE ? fFrontSurface : NULL;
 	shown = fPending != FLIP_NONE ? fPending : fFront;
 	if (surface != NULL) {
@@ -2876,10 +3392,11 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fReportLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
-	fStatHeld += fSwapsWaiting >= swapQueue();
-	while (fSwapsWaiting >= swapQueue()) {
+	const unsigned queueDepth = swapQueue(fFlipCount);
+	fStatHeld += fSwapsWaiting >= queueDepth;
+	while (fSwapsWaiting >= queueDepth) {
 		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
-		    fSwapsWaiting >= swapQueue()) {
+		    fSwapsWaiting >= queueDepth) {
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
 			fReportLost++;
 			IOLockUnlock(fSwapLock);
@@ -3031,11 +3548,23 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		uint32_t curDrawn = os_atomic_load(&s->drawn, acquire);
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == curDrawn && curDrawn != 0) {
+			if (__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) ||
+			    (hakios_gpu_ready && !hakios_gpu_ready())) {
+				return;
+			}
 			uint64_t waitedUs = 0;
 
 			while ((curDrawn = os_atomic_load(&s->drawn, acquire)) == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+				if (__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) ||
+				    (hakios_gpu_ready && !hakios_gpu_ready())) {
+					return;
+				}
 				delay_for_interval(200, NSEC_PER_USEC);
 				waitedUs += 200;
+			}
+			if (__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) ||
+			    (hakios_gpu_ready && !hakios_gpu_ready())) {
+				return;
 			}
 			fStatStale++;
 			if (curDrawn == fShown[slot].drawn) {
@@ -3053,6 +3582,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+			if (__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) ||
+			    (hakios_gpu_ready && !hakios_gpu_ready())) {
+				return;
+			}
 			static unsigned unfinishedReports;
 
 			if (unfinishedReports < 4) {
@@ -3504,13 +4037,19 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	uint64_t                fVSyncCount;
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	bool                    fVSyncRunning;
+	bool                    fVSyncPaused;           /* paused while backlight is off; re-armed immediately on wake */
 	bool                    fClosed;
+	IOMobileFramebufferUserClient * fVSyncNext;
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
 	void vsync(void);
 	void armVSync(void);
+	bool registerVSyncClient(void);
+	void unregisterVSyncClient(void);
 
 public:
+	static void resumeAllVSyncOnWake(void);
+	void resumeVSyncOnWake(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -3523,6 +4062,105 @@ private:
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+
+/* Lock order: gVSyncClientsLock -> client->fLock (never reverse). */
+static IOLock * gVSyncClientsLock;
+static IOMobileFramebufferUserClient * gVSyncClients;
+
+static IOLock *
+vsyncClientsLock(void)
+{
+	IOLock * lock = __atomic_load_n(&gVSyncClientsLock, __ATOMIC_ACQUIRE);
+
+	if (lock == NULL) {
+		IOLock * fresh = IOLockAlloc();
+
+		if (fresh == NULL) {
+			return NULL;
+		}
+		if (!OSCompareAndSwapPtr(NULL, fresh, (void * volatile *) &gVSyncClientsLock)) {
+			IOLockFree(fresh);
+			lock = __atomic_load_n(&gVSyncClientsLock, __ATOMIC_ACQUIRE);
+		} else {
+			lock = fresh;
+		}
+	}
+	return lock;
+}
+
+bool
+IOMobileFramebufferUserClient::registerVSyncClient(void)
+{
+	IOLock * lock = vsyncClientsLock();
+
+	if (lock == NULL) {
+		return false;
+	}
+	IOLockLock(lock);
+	fVSyncNext = gVSyncClients;
+	gVSyncClients = this;
+	IOLockUnlock(lock);
+	return true;
+}
+
+void
+IOMobileFramebufferUserClient::unregisterVSyncClient(void)
+{
+	IOLock * lock = __atomic_load_n(&gVSyncClientsLock, __ATOMIC_ACQUIRE);
+
+	if (lock == NULL) {
+		return;
+	}
+	IOLockLock(lock);
+	for (IOMobileFramebufferUserClient ** pp = &gVSyncClients; *pp != NULL; pp = &(*pp)->fVSyncNext) {
+		if (*pp == this) {
+			*pp = fVSyncNext;
+			fVSyncNext = NULL;
+			break;
+		}
+	}
+	IOLockUnlock(lock);
+}
+
+void
+IOMobileFramebufferUserClient::resumeVSyncOnWake(void)
+{
+	if (fLock == NULL) {
+		return;
+	}
+	IOLockLock(fLock);
+	if (!fClosed && fVSyncPaused && !fVSyncRunning &&
+	    fCallbacks[kFBNotifyVSync] != 0 && fPorts[kFBNotifyVSync] != NULL) {
+		fVSyncPaused = false;
+		fVSyncRunning = true;
+		fVSyncTime = 0;
+		armVSync();
+	}
+	IOLockUnlock(fLock);
+}
+
+void
+IOMobileFramebufferUserClient::resumeAllVSyncOnWake(void)
+{
+	IOLock * lock = __atomic_load_n(&gVSyncClientsLock, __ATOMIC_ACQUIRE);
+
+	if (lock == NULL) {
+		return;
+	}
+	IOLockLock(lock);
+	for (IOMobileFramebufferUserClient * c = gVSyncClients; c != NULL; c = c->fVSyncNext) {
+		c->resumeVSyncOnWake();
+	}
+	IOLockUnlock(lock);
+}
+
+extern "C" void
+hakios_display_backlight_changed(bool off)
+{
+	if (!off) {
+		IOMobileFramebufferUserClient::resumeAllVSyncOnWake();
+	}
+}
 
 bool
 IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
@@ -3553,7 +4191,13 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
-	return fLock != NULL && fVSyncCall != NULL;
+	if (fLock == NULL || fVSyncCall == NULL) {
+		return false;
+	}
+	if (!registerVSyncClient()) {
+		return false;
+	}
+	return true;
 }
 
 IOReturn
@@ -3562,8 +4206,10 @@ IOMobileFramebufferUserClient::clientClose(void)
 	if (fLock != NULL) {
 		IOLockLock(fLock);
 		fClosed = true;
+		fVSyncPaused = false;
 		IOLockUnlock(fLock);
 	}
+	unregisterVSyncClient();
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
@@ -3576,6 +4222,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 void
 IOMobileFramebufferUserClient::free(void)
 {
+	unregisterVSyncClient();
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
@@ -3677,7 +4324,17 @@ IOMobileFramebufferUserClient::vsync(void)
 	now = fVSyncTime;
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
+		fVSyncPaused = false;
+	} else if (hakios_backlight_is_off != NULL && hakios_backlight_is_off()) {
+		/*
+		 * Display is off: pause vsync Mach IPC notifications to avoid 120 Hz backboardd wakeups.
+		 * Checked under fLock so bl_set_off(false) -> hakios_display_backlight_changed(false)
+		 * cannot race past us and leave vsync paused after screen wake.
+		 */
+		fVSyncRunning = false;
+		fVSyncPaused = true;
 	} else {
+		fVSyncPaused = false;
 		fVSyncCount++;
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
 		args[0] = (uint32_t) now;

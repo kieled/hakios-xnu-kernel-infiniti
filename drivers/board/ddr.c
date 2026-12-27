@@ -137,7 +137,7 @@ ddr_slots(void)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
 #define BCM_ACV_APPS            8
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see hakios_ddr_quiesce() */
-#define DDR_IDLE                4096            /* tier 0 idle vote (ddr_idle=N): 12.4 GB/s for fast wake, lower PHY heat */
+#define DDR_IDLE                2048            /* tier 0 idle vote (ddr_idle=N): 6.2 GB/s (~3.6x 120 Hz scanout), lower LPDDR5X idle power */
 #define DDR_MID                 8192            /* tier 1 mid vote: moderate load / non-touch frame motion */
 
 enum {
@@ -153,9 +153,11 @@ static uint32_t ddr_mid_vote = DDR_MID;
 static uint32_t ddr_idle_vote = DDR_IDLE;
 static bool ddr_voted;
 static uint8_t ddr_tier;
+static uint32_t ddr_quiesced;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
+extern bool hakios_rpmh_trylock(void);
 extern void hakios_rpmh_unlock(void);
 
 /* What RPMh is told for the bus clock manager of that name; 0: the command database has none. */
@@ -216,6 +218,7 @@ ddr_raise(void)
 	ddr_mid_vote = ddr_idle_vote >= ddr_active_vote ? ddr_active_vote :
 	    MAX(ddr_idle_vote, MIN((uint32_t)DDR_MID, ddr_active_vote));
 	ddr_rsc = ml_io_map(hakios_board()->rpmh.rsc, RSC_SIZE);
+	__atomic_store_n(&ddr_quiesced, 0u, __ATOMIC_RELEASE);
 	hakios_rpmh_lock();
 	problem = ddr_vote(vote);
 	hakios_rpmh_unlock();
@@ -243,10 +246,10 @@ ddr_vote_for_tier(uint8_t tier)
 
 /*
  * Dynamic 3-tier DDR bandwidth scaling (called from cpufreq.c's governor thread):
- *   tier 0 = ddr_idle_vote (default 4096, 12.4 GB/s)
+ *   tier 0 = ddr_idle_vote (default 2048, 6.2 GB/s; override via ddr_idle=N)
  *   tier 1 = ddr_mid_vote  (default 8192, mid bandwidth for non-touch motion / moderate load)
- *   tier 2 = ddr_active_vote (default 16383, max bandwidth for touch / sustained heavy load)
- * Always serialized under hakios_rpmh_lock().
+ *   tier 2 = ddr_active_vote (default 16383, max bandwidth for touch / flings / sustained heavy load)
+ * Always serialized under hakios_rpmh_lock() and fenced against hakios_ddr_quiesce() via ddr_quiesced.
  */
 bool hakios_ddr_set_tier(uint8_t tier);
 bool
@@ -258,7 +261,8 @@ hakios_ddr_set_tier(uint8_t tier)
 	if (tier > DDR_TIER_HIGH) {
 		tier = DDR_TIER_HIGH;
 	}
-	if (!ddr_voted || ddr_rsc == 0 || ddr_idle_vote >= ddr_active_vote) {
+	if (__atomic_load_n(&ddr_quiesced, __ATOMIC_ACQUIRE) != 0u ||
+	    !ddr_voted || ddr_rsc == 0 || ddr_idle_vote >= ddr_active_vote) {
 		return false;
 	}
 	if (tier == ddr_tier) {
@@ -269,7 +273,7 @@ hakios_ddr_set_tier(uint8_t tier)
 	address[1] = ddr_sh0;
 	data[0] = data[1] = BCM_VOTE(target, target);
 	hakios_rpmh_lock();
-	if (ddr_voted) {
+	if (ddr_voted && __atomic_load_n(&ddr_quiesced, __ATOMIC_ACQUIRE) == 0u) {
 		if (tier == ddr_tier) {
 			ok = true;
 		} else if (target == ddr_vote_for_tier(ddr_tier)) {
@@ -297,10 +301,32 @@ hakios_ddr_quiesce(void)
 {
 	uint32_t address[2] = { ddr_mc0, ddr_sh0 };
 	uint32_t rest = DDR_REST, data[2];
-	bool done;
+	bool done, locked = false;
 
+	/* Publish quiesce FIRST so no new hakios_ddr_set_tier() can enter RPMh. */
+	__atomic_store_n(&ddr_quiesced, 1u, __ATOMIC_SEQ_CST);
 	hakios_cpufreq_quiesce();       /* the cores' groups at their top rows, the cache slices as they were (cpufreq.c) */
 	if (!ddr_voted) {
+		return;
+	}
+	/*
+	 * Bounded trylock drains any in-flight hakios_ddr_set_tier() without ever deadlocking if
+	 * loader_return() arrived from a panic while another halted CPU held hakios_rsc_lock.
+	 * Never touch RPMh TCS slots unlocked: if trylock times out, leave ddr_quiesced = 1 and return.
+	 */
+	for (unsigned tries = 0; tries < 500u; tries++) {
+		if (hakios_rpmh_trylock()) {
+			locked = true;
+			break;
+		}
+		delay(10);
+	}
+	if (!locked) {
+		tell("ddr: memory bandwidth vote skipped on quiesce (RPMh lock held)\n");
+		return;
+	}
+	if (!ddr_voted) {
+		hakios_rpmh_unlock();
 		return;
 	}
 	ddr_voted = false;
@@ -309,6 +335,7 @@ hakios_ddr_quiesce(void)
 	rest = MIN(rest, 0x3fff);
 	data[0] = data[1] = rest != 0 ? BCM_VOTE(rest, rest) : BCM_COMMIT;     /* 0: no request */
 	done = ddr_rpmh_write(address, data, 2);
+	hakios_rpmh_unlock();
 	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
 }
 

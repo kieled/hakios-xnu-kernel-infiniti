@@ -104,6 +104,7 @@ static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
  */
 extern lck_mtx_t hakios_rsc_lock;
 void hakios_rpmh_lock(void) { lck_mtx_lock(&hakios_rsc_lock); }
+bool hakios_rpmh_trylock(void) { return lck_mtx_try_lock(&hakios_rsc_lock) != 0; }
 void hakios_rpmh_unlock(void) { lck_mtx_unlock(&hakios_rsc_lock); }
 extern lck_mtx_t hakios_gcc_vote_lock;
 void hakios_gcc_lock(void) { lck_mtx_lock(&hakios_gcc_vote_lock); }

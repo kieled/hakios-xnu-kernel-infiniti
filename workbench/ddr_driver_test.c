@@ -23,7 +23,8 @@ void hakios_test_wr(vm_offset_t address, uint32_t value) { rsc_model_wr(address,
 
 /* ---- the kernel around the driver ---------------------------------------------------------------- */
 
-static unsigned database_maps, locks, unlocks;
+static unsigned database_maps, locks, trylocks, trylock_acquired, unlocks;
+static bool trylock_busy;
 static uint32_t database_at, database_size;
 
 vm_offset_t
@@ -39,6 +40,14 @@ ml_io_map_wcomb(vm_offset_t phys, vm_size_t size)
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void hakios_rpmh_lock(void) { locks++; }
+bool hakios_rpmh_trylock(void) {
+	trylocks++;
+	if (trylock_busy) {
+		return false;
+	}
+	trylock_acquired++;
+	return true;
+}
 void hakios_rpmh_unlock(void) { unlocks++; }
 /* the CPU frequency driver's own quiet (board/cpufreq.c), asked for before DDR's */
 static unsigned cpufreq_quiesced;
@@ -372,12 +381,12 @@ three_tier_scaling(void)
 	CHECK(hakios_ddr_set_tier(1u), "redundant tier 1 returns true");
 	CHECK(rsc.triggers == 2, "redundant tier 1 sends nothing");
 
-	/* Tier 0 -> DDR_IDLE (4096) on MC0 & SH0 */
+	/* Tier 0 -> DDR_IDLE (2048) on MC0 & SH0 */
 	rsc.sends = 0;
 	CHECK(hakios_ddr_set_tier(0u), "tier 0 returns true");
 	CHECK(rsc.triggers == 3 && rsc.sends == 2 &&
-	    rsc.sent[0].data == VOTE(4096) && rsc.sent[1].data == VOTE(4096),
-	    "tier 0 sends 4096 on MC0/SH0: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
+	    rsc.sent[0].data == VOTE(2048) && rsc.sent[1].data == VOTE(2048),
+	    "tier 0 sends 2048 on MC0/SH0: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
 
 	/* Failed RPMh vote returns false, keeps ddr_tier unchanged, and allows retry on recovery */
 	rsc.busy = true;
@@ -392,12 +401,12 @@ three_tier_scaling(void)
 	    rsc.sent[0].data == VOTE(0x3fff) && rsc.sent[1].data == VOTE(0x3fff),
 	    "tier 2 restores 16383: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
 
-	/* Backward-compat hakios_ddr_set_active(false/true) maps to tier 0 (4096) and tier 2 (16383) */
+	/* Backward-compat hakios_ddr_set_active(false/true) maps to tier 0 (2048) and tier 2 (16383) */
 	rsc.sends = 0;
 	CHECK(hakios_ddr_set_active(false), "set_active(false) returns true");
 	CHECK(rsc.triggers == 5 && rsc.sends == 2 &&
-	    rsc.sent[0].data == VOTE(4096) && rsc.sent[1].data == VOTE(4096),
-	    "set_active(false) sends 4096");
+	    rsc.sent[0].data == VOTE(2048) && rsc.sent[1].data == VOTE(2048),
+	    "set_active(false) sends 2048");
 	rsc.sends = 0;
 	CHECK(hakios_ddr_set_active(true), "set_active(true) returns true");
 	CHECK(rsc.triggers == 6 && rsc.sends == 2 &&
@@ -409,7 +418,54 @@ three_tier_scaling(void)
 	unsigned trigs = rsc.triggers;
 	CHECK(!hakios_ddr_set_tier(1u), "tier vote after quiesce returns false");
 	CHECK(rsc.triggers == trigs, "no tier votes after quiesce");
-	CHECK(locks == unlocks, "RPMh locks balanced (%u, %u)", locks, unlocks);
+	CHECK(locks + trylock_acquired == unlocks, "RPMh locks balanced (%u+%u, %u)", locks, trylock_acquired, unlocks);
+	as_found();
+}
+
+/* Boot-arg ddr_idle=N overrides the tier-0 idle vote cleanly */
+static void
+ddr_idle_boot_arg(void)
+{
+	phone("phone-cmd", true);
+	boot_args = "ddr_idle=4096";
+	hakios_ddr_init(true);
+	rsc.sends = 0;
+	CHECK(hakios_ddr_set_tier(0u), "tier 0 with ddr_idle=4096 returns true");
+	CHECK(rsc.sends == 2 && rsc.sent[0].data == VOTE(4096) && rsc.sent[1].data == VOTE(4096),
+	    "ddr_idle=4096 voted 4096: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
+	hakios_ddr_quiesce();
+	as_found();
+}
+
+/* Quiesce sets ddr_quiesced first, blocks set_tier() strictly, and never deadlocks if RPMh lock is busy on panic */
+static void
+quiesce_blocks_set_tier(void)
+{
+	phone("phone-cmd", true);
+	hakios_ddr_init(true);
+	CHECK(hakios_ddr_set_tier(1u), "tier 1 works before quiesce");
+
+	/* Simulate panic path where another halted CPU holds hakios_rsc_lock: trylock fails boundedly without deadlock OR unlocked RPMh write */
+	trylock_busy = true;
+	trylocks = 0;
+	unsigned trigs_before = rsc.triggers;
+	hakios_ddr_quiesce();
+	trylock_busy = false;
+	CHECK(ddr_quiesced == 1u, "ddr_quiesced set by hakios_ddr_quiesce()");
+	CHECK(trylocks == 500u, "bounded trylock attempted 500 times without deadlock (got %u)", trylocks);
+	CHECK(rsc.triggers == trigs_before, "ZERO unlocked RPMh writes when trylock fails (trigs %u->%u)",
+	    trigs_before, rsc.triggers);
+	CHECK(logged("skipped on quiesce (RPMh lock held)"), "logged skipped quiesce when RPMh lock held: %s", log_text);
+	CHECK(locks + trylock_acquired == unlocks, "RPMh locks balanced (%u+%u, %u)", locks, trylock_acquired, unlocks);
+
+	/* Post-quiesce hakios_ddr_set_tier() is a strict no-op (zero locks, zero RPMh writes) */
+	unsigned locks_before = locks;
+	unsigned trigs_after = rsc.triggers;
+	CHECK(!hakios_ddr_set_tier(2u), "set_tier(2) rejected after quiesce");
+	CHECK(!hakios_ddr_set_tier(0u), "set_tier(0) rejected after quiesce");
+	CHECK(locks == locks_before && rsc.triggers == trigs_after,
+	    "zero locks or RPMh writes after quiesce (locks %u->%u, trigs %u->%u)",
+	    locks_before, locks, trigs_after, rsc.triggers);
 	as_found();
 }
 
@@ -418,7 +474,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "not_listed_not_asked", not_listed_not_asked }, { "the_most", the_most }, { "given_back", given_back }, { "other_votes", other_votes }, { "rest_too_much", rest_too_much }, { "too_much", too_much },
-		{ "not_asked", not_asked }, { "explicit_without_cpufreq", explicit_without_cpufreq }, { "three_tier_scaling", three_tier_scaling }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
+		{ "not_asked", not_asked }, { "explicit_without_cpufreq", explicit_without_cpufreq }, { "three_tier_scaling", three_tier_scaling }, { "ddr_idle_boot_arg", ddr_idle_boot_arg }, { "quiesce_blocks_set_tier", quiesce_blocks_set_tier }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
 		{ "one_missing", one_missing }, { "no_database", no_database }, { "another_soc", another_soc }, { "not_listed", not_listed },
 	};
 

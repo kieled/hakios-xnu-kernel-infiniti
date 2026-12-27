@@ -75,49 +75,44 @@ main(void)
 	    th_prime_park_mask(0x0fu, 0x0eu));
 	CHECK(th_prime_park_mask(0x3fu, 0x3fu) == 0u && th_prime_park_mask(0x3fu, 0u) == 0u && th_prime_park_mask(0u, 0u) == 0u,
 	    "homogeneous or empty topology -> no-op");
-	/* Adaptive idle Prime parking hysteresis + deadband + instant unpark + screen-off reset */
+	/* Load-gated Prime parking: 16-tick calm re-park (even during light frame_moving), deadband, 1-tick load unpark, screen-off reset */
 	{
 		struct prime_idle_state st = { 0 };
 		bool parked = false;
 
+		CHECK(PRIME_IDLE_CALM_TICKS == 16u && PRIME_IDLE_MAX_PERF_BUSY == 65u &&
+		    PRIME_IDLE_MAX_TOTAL_BUSY == 110u && PRIME_IDLE_UNPARK_PERF_BUSY == 75u &&
+		    PRIME_IDLE_UNPARK_TOTAL_BUSY == 130u, "load-gated Prime parking thresholds");
 		for (unsigned i = 0; i < PRIME_IDLE_CALM_TICKS - 1u; i++) {
-			parked = prime_idle_step(&st, 10u, 40u, 90u, false, false, false);
+			parked = prime_idle_step(&st, 10u, 40u, 90u, false, true, false);
 		}
-		CHECK(!parked && st.calm_ticks == 31u, "not parked before 32 consecutive calm ticks: %u", st.calm_ticks);
-		/* Interrupted by frame_moving on tick 32 -> resets calm counter cleanly */
+		CHECK(!parked && st.calm_ticks == 15u, "not parked before 16 consecutive calm ticks: %u", st.calm_ticks);
+		/* 16th calm tick while frame_moving=true still parks Prime cleanly */
 		parked = prime_idle_step(&st, 10u, 40u, 90u, false, true, false);
-		CHECK(!parked && st.calm_ticks == 0u, "frame_moving resets calm_ticks: %u", st.calm_ticks);
-		/* Prime busy == 15% does not count as calm */
+		CHECK(parked, "16 calm ticks parks Prime even while frame_moving is true");
+		/* Touch moving or frame moving with low load MUST NOT unpark Prime */
+		parked = prime_idle_step(&st, 0u, 50u, 90u, true, true, false);
+		CHECK(parked, "touch_moving + frame_moving under low load keeps Prime parked");
+		/* Deadband (Perf 65..74%, aggregate 110..129%) stays parked without oscillation */
+		parked = prime_idle_step(&st, 0u, 74u, 129u, true, true, false);
+		CHECK(parked, "deadband (perf=74%%, total=129%%) stays parked");
+		/* Instant 1-tick unpark on total_busy >= 130% */
+		parked = prime_idle_step(&st, 0u, 60u, 130u, false, false, false);
+		CHECK(!parked && st.calm_ticks == 0u, "total_busy >= 130 unparks immediately");
+		/* Prime busy >= 15%, Perf busy >= 65%, or total_busy >= 110% resets calm_ticks */
 		parked = prime_idle_step(&st, 15u, 20u, 40u, false, false, false);
 		CHECK(!parked && st.calm_ticks == 0u, "prime_max_busy >= 15 resets calm_ticks");
-		/* total_busy == 120% does not count as calm */
-		parked = prime_idle_step(&st, 10u, 40u, 120u, false, false, false);
-		CHECK(!parked && st.calm_ticks == 0u, "total_busy >= 120 resets calm_ticks");
-		/* 32 consecutive calm ticks -> parks cleanly */
+		parked = prime_idle_step(&st, 10u, 65u, 80u, false, false, false);
+		CHECK(!parked && st.calm_ticks == 0u, "perf_max_busy >= 65 resets calm_ticks");
+		parked = prime_idle_step(&st, 10u, 50u, 110u, false, false, false);
+		CHECK(!parked && st.calm_ticks == 0u, "total_busy >= 110 resets calm_ticks");
+		/* Re-park in 16 ticks even with touch_moving + frame_moving, then instant unpark on Perf >= 75% */
 		for (unsigned i = 0; i < PRIME_IDLE_CALM_TICKS; i++) {
-			parked = prime_idle_step(&st, 14u, 50u, 119u, false, false, false);
+			parked = prime_idle_step(&st, 14u, 64u, 109u, true, true, false);
 		}
-		CHECK(parked, "32 calm ticks parks Prime");
-		/* Deadband (120..139% aggregate, Perf < 85%, no touch): stays parked without oscillation */
-		parked = prime_idle_step(&st, 0u, 70u, 139u, false, true, false);
-		CHECK(parked, "deadband 139%% stays parked (no oscillation)");
-		/* Instant unpark on total_busy >= 140% */
-		parked = prime_idle_step(&st, 0u, 70u, 140u, false, false, false);
-		CHECK(!parked && st.calm_ticks == 0u, "total_busy >= 140 unparks immediately");
-		/* Re-park then instant unpark on Perf core >= 85% */
-		for (unsigned i = 0; i < PRIME_IDLE_CALM_TICKS; i++) {
-			parked = prime_idle_step(&st, 5u, 20u, 50u, false, false, false);
-		}
-		CHECK(parked, "re-parked after 32 calm ticks");
-		parked = prime_idle_step(&st, 0u, 85u, 85u, false, false, false);
-		CHECK(!parked, "Perf >= 85%% unparks immediately");
-		/* Re-park then instant unpark on touch_moving */
-		for (unsigned i = 0; i < PRIME_IDLE_CALM_TICKS; i++) {
-			parked = prime_idle_step(&st, 5u, 20u, 50u, false, false, false);
-		}
-		CHECK(parked, "re-parked before touch test");
-		parked = prime_idle_step(&st, 0u, 10u, 10u, true, false, false);
-		CHECK(!parked, "touch_moving unparks immediately");
+		CHECK(parked, "re-parked after 16 calm ticks despite touch_moving/frame_moving");
+		parked = prime_idle_step(&st, 0u, 75u, 75u, false, false, false);
+		CHECK(!parked && st.calm_ticks == 0u, "Perf >= 75%% unparks immediately");
 		/* Re-park then screen_off resets idle state cleanly so wake unparks immediately */
 		for (unsigned i = 0; i < PRIME_IDLE_CALM_TICKS; i++) {
 			parked = prime_idle_step(&st, 0u, 5u, 5u, false, false, false);

@@ -346,8 +346,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			    "they are left out\n", (uint64_t)lost, (uint64_t)BOOT_LINE_LENGTH, c);
 		}
 	}
-	if (low_dma != 0) {
+	if (low_dma_size != 0) {
 		char text[48] = "lowdma=0x";
+		uint64_t mb = low_dma_size >> 20;
 		int k = 9;
 		for (int shift = 28; shift >= 0; shift -= 4) {
 			text[k++] = "0123456789abcdef"[(low_dma >> shift) & 0xF];
@@ -356,11 +357,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		for (const char *m = " lowdma_mb="; *m; m++) {
 			text[k++] = *m;
 		}
-		if ((LOW_DMA_SIZE >> 20) >= 100) {
-			text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) / 100);
+		if (mb >= 100) {
+			text[k++] = (char)('0' + mb / 100);
 		}
-		text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) / 10 % 10);
-		text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) % 10);
+		if (mb >= 10) {
+			text[k++] = (char)('0' + mb / 10 % 10);
+		}
+		text[k++] = (char)('0' + mb % 10);
 		text[k++] = ' ';
 		text[k] = 0;
 		for (const char *c = text; *c && n < BOOT_LINE_LENGTH - 1; c++) {

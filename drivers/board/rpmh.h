@@ -122,6 +122,7 @@ hakios_rpmh_send_rsc(vm_offset_t rsc, uint32_t tcs_offset, const uint32_t *addre
 
 /* the lock around the first slot set (bsd/dev/input.c) */
 void hakios_rpmh_lock(void);
+bool hakios_rpmh_trylock(void);
 void hakios_rpmh_unlock(void);
 
 /*

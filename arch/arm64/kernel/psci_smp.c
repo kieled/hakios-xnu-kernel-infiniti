@@ -143,19 +143,23 @@ static const char *psci_error(int64_t status);
  * to per-core 0x04.
  *
  * Boot-args: psci_idle=0 or deep_idle=0 (WFI only), deep_idle_state=N (default 0x04),
- * deep_idle_us=N (default 700), deep_idle_cluster_state=N (default 0/off),
- * deep_idle_cluster_us=N (default 9144).
+ * deep_idle_us=N (sets both clusters unless deep_idle_perf_us= also overrides Perf; defaults: Perf g0 580 us, Prime g1 700 us),
+ * deep_idle_perf_us=N (Perf cluster g0 threshold, overrides deep_idle_us= for Perf; 0 disables Perf deep idle; default 580),
+ * deep_idle_cluster_state=N (default 0/off), deep_idle_cluster_us=N (default 9144).
  */
 #define DEEP_IDLE_MIN_US        700
+#define DEEP_IDLE_PERF_US       580             /* Perf cluster (Aff2 == 0) retention entry threshold */
 #define DEEP_IDLE_CLUSTER_US    9144            /* phone.dts LARGE_CLUSTER_PWR_DN min-residency-us (0x23b8) */
 #define DEEP_IDLE_QUICK_US      10              /* quick-return threshold (us) indicating TF-A did not idle */
 #define DEEP_IDLE_QUICK_LIMIT   64              /* quick returns before trip-disabling deep idle on a CPU */
 #define PSCI_STATE_TYPE_POWERDOWN (1u << 30)    /* PSCI power_state StateType: 0 = standby/retention, 1 = powerdown */
 static uint32_t psci_smp_deep_on = 1, psci_smp_deep_state = 0x00000004u, psci_smp_deep_us = DEEP_IDLE_MIN_US;
+static uint32_t psci_smp_deep_perf_us = DEEP_IDLE_PERF_US;
 static uint32_t psci_smp_cluster_state = 0, psci_smp_cluster_us = DEEP_IDLE_CLUSTER_US;
 static uint32_t psci_smp_cluster_on = 0;
 static uint32_t psci_smp_quick_wfi = 1;         /* boot-arg deep_idle_quick_wfi=1/0 */
-static uint64_t psci_smp_deep_min;              /* DEEP_IDLE_MIN_US in mach_absolute_time units; 0: not armed */
+static uint64_t psci_smp_deep_min;              /* Prime/default DEEP_IDLE_MIN_US in mach_absolute_time units; 0: not armed */
+static uint64_t psci_smp_deep_perf_min;         /* Perf cluster DEEP_IDLE_PERF_US in mach_absolute_time units; 0: use deep_min */
 static uint64_t psci_smp_cluster_min;           /* DEEP_IDLE_CLUSTER_US in mach_absolute_time units; 0: not armed */
 static uint64_t psci_smp_quick_min;             /* DEEP_IDLE_QUICK_US in mach_absolute_time units */
 static uint64_t psci_smp_idle_len[MAX_CPUS];    /* each core's previous idle duration */
@@ -180,15 +184,17 @@ psci_smp_idle(uint64_t next_pop)
 {
 	int cpu = cpu_number();
 	uint64_t now = mach_absolute_time(), t1;
+	const bool non_c0 = (cpu >= 0 && cpu < MAX_CPUS) ? psci_smp_cpu_is_non_cluster0(cpu) : false;
+	const uint64_t deep_min = !non_c0 ? psci_smp_deep_perf_min : psci_smp_deep_min;
 
-	if (__atomic_load_n(&psci_smp_deep_on, __ATOMIC_RELAXED) && psci_smp_deep_min != 0 &&
+	if (__atomic_load_n(&psci_smp_deep_on, __ATOMIC_RELAXED) && deep_min != 0 &&
 	    (psci_smp_deep_state & PSCI_STATE_TYPE_POWERDOWN) == 0 &&
 	    cpu >= 0 && cpu < MAX_CPUS && !psci_smp_deep_disabled[cpu] && next_pop > now &&
-	    next_pop - now >= psci_smp_deep_min && psci_smp_idle_len[cpu] >= psci_smp_deep_min) {
+	    next_pop - now >= deep_min && psci_smp_idle_len[cpu] >= deep_min) {
 		bool try_cluster = __atomic_load_n(&psci_smp_cluster_on, __ATOMIC_RELAXED) &&
 		    psci_smp_cluster_min != 0 && psci_smp_cluster_state != 0 &&
 		    (psci_smp_cluster_state & PSCI_STATE_TYPE_POWERDOWN) == 0 &&
-		    psci_smp_cpu_is_non_cluster0(cpu) &&
+		    non_c0 &&
 		    next_pop - now >= psci_smp_cluster_min && psci_smp_idle_len[cpu] >= psci_smp_cluster_min;
 		uint32_t state = try_cluster ? psci_smp_cluster_state : psci_smp_deep_state;
 		int64_t status = psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
@@ -223,7 +229,7 @@ psci_smp_idle(uint64_t next_pop)
 					__atomic_store_n(&psci_smp_cluster_idles[cpu],
 					    psci_smp_cluster_idles[cpu] + 1, __ATOMIC_RELAXED);
 				}
-				if (dt >= psci_smp_deep_min) {
+				if (dt >= deep_min) {
 					psci_smp_deep_quick[cpu] = 0;
 				}
 				t1 = after;
@@ -297,14 +303,20 @@ psci_smp_deep_init(void)
 {
 	int64_t features;
 
+	psci_smp_deep_us = DEEP_IDLE_MIN_US;
+	psci_smp_deep_perf_us = DEEP_IDLE_PERF_US;
 	/* boot-arg deep_idle=0/1: enable PSCI standby retention deep idle (default 1) */
 	(void)PE_parse_boot_argn("deep_idle", &psci_smp_deep_on, sizeof(psci_smp_deep_on));
 	/* boot-arg psci_idle=0/1: alias for deep_idle */
 	(void)PE_parse_boot_argn("psci_idle", &psci_smp_deep_on, sizeof(psci_smp_deep_on));
 	/* boot-arg deep_idle_state=N: per-core PSCI standby power_state (default 0x04; bit 30 must be 0) */
 	(void)PE_parse_boot_argn("deep_idle_state", &psci_smp_deep_state, sizeof(psci_smp_deep_state));
-	/* boot-arg deep_idle_us=N: minimum idle residency in us before entering PSCI standby (default 700) */
-	(void)PE_parse_boot_argn("deep_idle_us", &psci_smp_deep_us, sizeof(psci_smp_deep_us));
+	/* boot-arg deep_idle_us=N: minimum idle residency in us before PSCI standby (sets both clusters unless deep_idle_perf_us= also overrides Perf; default 700 Prime / 580 Perf) */
+	if (PE_parse_boot_argn("deep_idle_us", &psci_smp_deep_us, sizeof(psci_smp_deep_us))) {
+		psci_smp_deep_perf_us = psci_smp_deep_us;
+	}
+	/* boot-arg deep_idle_perf_us=N: Perf cluster (Aff2==0) minimum idle residency in us (overrides deep_idle_us= for Perf when both are set; 0 disables Perf deep idle; default 580) */
+	(void)PE_parse_boot_argn("deep_idle_perf_us", &psci_smp_deep_perf_us, sizeof(psci_smp_deep_perf_us));
 	/* boot-arg deep_idle_quick_wfi=0/1: fall back to WFI if PSCI_CPU_SUSPEND returns immediately (default 1) */
 	(void)PE_parse_boot_argn("deep_idle_quick_wfi", &psci_smp_quick_wfi, sizeof(psci_smp_quick_wfi));
 	/* boot-arg deep_idle_cluster_state=N: Aff2!=0 (Prime cluster) retention state, e.g. 0x01000054 (default 0/off; bit 30 must be 0) */
@@ -337,17 +349,18 @@ psci_smp_deep_init(void)
 	psci_smp_cluster_on = (psci_smp_deep_on && psci_smp_cluster_state != 0) ? 1u : 0u;
 	if (psci_smp_deep_on) {
 		nanoseconds_to_absolutetime((uint64_t)psci_smp_deep_us * NSEC_PER_USEC, &psci_smp_deep_min);
+		nanoseconds_to_absolutetime((uint64_t)psci_smp_deep_perf_us * NSEC_PER_USEC, &psci_smp_deep_perf_min);
 		nanoseconds_to_absolutetime((uint64_t)DEEP_IDLE_QUICK_US * NSEC_PER_USEC, &psci_smp_quick_min);
 		if (psci_smp_cluster_on) {
 			nanoseconds_to_absolutetime((uint64_t)psci_smp_cluster_us * NSEC_PER_USEC, &psci_smp_cluster_min);
 		}
 	}
 	{
-		char line[200];
+		char line[220];
 
 		snprintf(line, sizeof(line),
-		    "hakios: deep idle %s: CPU_SUSPEND features %lld, power_state 0x%x, from %u us idle (cluster 0x%x from %u us)\n",
-		    psci_smp_deep_on ? "ON" : "off", features, psci_smp_deep_state, psci_smp_deep_us,
+		    "hakios: deep idle %s: CPU_SUSPEND features %lld, power_state 0x%x, from perf %u us / prime %u us idle (cluster 0x%x from %u us)\n",
+		    psci_smp_deep_on ? "ON" : "off", features, psci_smp_deep_state, psci_smp_deep_perf_us, psci_smp_deep_us,
 		    psci_smp_cluster_on ? psci_smp_cluster_state : 0u, psci_smp_cluster_us);
 		loader_log_line(line);
 	}

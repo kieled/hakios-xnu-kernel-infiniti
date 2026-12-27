@@ -51,6 +51,8 @@ static struct { uint32_t type; uint64_t from, to; } ranges[16];
 static unsigned range_count, descriptor_size = sizeof(efi_memory_descriptor);
 static unsigned maps_asked;
 static efi_status map_status, claim_status, low_status;
+static uint64_t low_fail_pages; /* if non-zero, fail AllocateMaxAddress for requests >= this many pages */
+static uint64_t low_alloc_addr = 0x90000000ULL;
 static struct { int how, kind; uint64_t pages, at; } claims[4];
 static unsigned claim_count;
 
@@ -96,8 +98,11 @@ allocate_pages(int how, int kind, uint64_t pages, uint64_t *at)
 	}
 	claim_count++;
 	if (how == AllocateMaxAddress) {
+		if (low_fail_pages != 0 && pages >= low_fail_pages) {
+			return EFI_OUT_OF_RESOURCES;
+		}
 		if (!EFI_ERROR(low_status)) {
-			*at = 0x90000000ULL;            /* somewhere under the limit it gave */
+			*at = low_alloc_addr;           /* somewhere under the limit it gave */
 		}
 		return low_status;
 	}
@@ -148,7 +153,8 @@ phone_8gb(void)
 	sound();
 	CHECK(claim_count == 2 && claims[1].how == AllocateMaxAddress && claims[1].at == 0xffffffffULL && claims[1].pages == LOW_DMA_SIZE >> 12,
 	    "memory under 4 GB is asked for as well, once");
-	CHECK(low_dma == 0x90000000ULL, "and kept: %#llx", (unsigned long long)low_dma);
+	CHECK(low_dma == 0x90000000ULL && low_dma_size == LOW_DMA_SIZE, "and kept: %#llx (%llu MB)",
+	    (unsigned long long)low_dma, (unsigned long long)(low_dma_size >> 20));
 	/* asked again (the next run of a kernel): the same window, the firmware is not asked */
 	CHECK(choose() == 1 && maps_asked == 1 && claim_count == 2, "the window is chosen once");
 }
@@ -296,7 +302,44 @@ no_low_memory(void)
 {
 	range(EfiConventionalMemory, 0x100000000ULL, 0x180000000ULL);
 	low_status = EFI_ERROR_BIT | 9;
-	CHECK(choose() == 1 && win_size == 2 * GB && low_dma == 0, "the window without it: low memory at %#llx", (unsigned long long)low_dma);
+	CHECK(choose() == 1 && win_size == 2 * GB && low_dma == 0 && low_dma_size == 0,
+	    "the window without it: low memory at %#llx (%llu MB)",
+	    (unsigned long long)low_dma, (unsigned long long)(low_dma_size >> 20));
+	CHECK(strstr(said, "fallback failed") != NULL, "logs fallback failure: %s", said);
+	sound();
+}
+
+/* 128 MB <4 GB pool fragmented: falls back cleanly to 96 MB and records actual low_dma_size */
+static void
+low_dma_fallback_96mb(void)
+{
+	range(EfiConventionalMemory, 0x100000000ULL, 0x180000000ULL);
+	low_fail_pages = LOW_DMA_SIZE >> 12;
+	CHECK(choose() == 1 && win_size == 2 * GB, "window chosen despite 128 MB lowdma fragmentation");
+	CHECK(low_dma == 0x90000000ULL && low_dma_size == LOW_DMA_FALLBACK_SIZE,
+	    "fell back to 96 MB lowdma: %#llx (%llu MB)",
+	    (unsigned long long)low_dma, (unsigned long long)(low_dma_size >> 20));
+	CHECK(claim_count == 3 && claims[1].pages == (LOW_DMA_SIZE >> 12) &&
+	    claims[2].pages == (LOW_DMA_FALLBACK_SIZE >> 12),
+	    "tried 128 MB then 96 MB fallback: count=%u p1=%llu p2=%llu",
+	    claim_count, (unsigned long long)claims[1].pages, (unsigned long long)claims[2].pages);
+	CHECK(strstr(said, "trying %d MB fallback") != NULL, "logged fallback notice: %s", said);
+	sound();
+}
+
+/* Address 0 returned with EFI_SUCCESS is NOT conflated with allocation failure */
+static void
+low_dma_addr_zero_ok(void)
+{
+	range(EfiConventionalMemory, 0x100000000ULL, 0x180000000ULL);
+	low_alloc_addr = 0ULL;
+	CHECK(choose() == 1 && win_size == 2 * GB, "window chosen with low_dma at phys 0");
+	CHECK(low_dma == 0ULL && low_dma_size == LOW_DMA_SIZE,
+	    "phys 0 accepted without spurious fallback: addr=%#llx size=%llu MB",
+	    (unsigned long long)low_dma, (unsigned long long)(low_dma_size >> 20));
+	CHECK(claim_count == 2 && claims[1].pages == (LOW_DMA_SIZE >> 12),
+	    "only 1 low_dma attempt made (count=%u)", claim_count);
+	CHECK(strstr(said, "fallback") == NULL, "no fallback logged: %s", said);
 	sound();
 }
 
@@ -368,7 +411,7 @@ main(int argc, char **argv)
 		{ "phone_8gb", phone_8gb }, { "payload_near_the_end", payload_near_the_end }, { "ends_are_cut", ends_are_cut },
 		{ "more_than_the_kernel_takes", more_than_the_kernel_takes }, { "largest_free_range", largest_free_range },
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
-		{ "no_low_memory", no_low_memory }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
+		{ "no_low_memory", no_low_memory }, { "low_dma_fallback_96mb", low_dma_fallback_96mb }, { "low_dma_addr_zero_ok", low_dma_addr_zero_ok }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
 	};
 

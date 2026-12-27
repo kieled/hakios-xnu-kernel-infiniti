@@ -60,13 +60,140 @@ gen8_set_perf_level(uint32_t perf_idx)
 #define GPU_GOV_BOOST_MS          120u
 #define GPU_GOV_BOOST_KHZ         580000u /* ~578 MHz (idx 10 on SM8850 Bin 1) */
 #define GPU_GOV_BOOST_IDX         10u     /* fallback when profile speeds are unavailable */
+#define GPU_GOV_EFF_BAND_KHZ      500000u /* efficiency band ceiling (idx 9 = 500 MHz, vlvl 0x50, below 0x80 voltage cliff) */
+#define GPU_GOV_EFF_BAND_IDX      9u
 #define GPU_GOV_WAKE_KHZ          425000u /* ~422 MHz (idx 7 on SM8850 Bin 1) on wake from idle_sleep */
 #define GPU_GOV_WAKE_IDX          7u      /* fallback when profile speeds are unavailable */
 #define GPU_GOV_DOWN_HYST         4u      /* 4 ticks (~64 ms at 16 ms) before stepping down */
+#define GPU_GOV_FRAME_LIGHT_US    4200u   /* <= 4.2 ms GPU frame time: stay in high-efficiency 342..500 MHz band */
+#define GPU_GOV_FRAME_HEAVY_US    5000u   /* > 5.0 ms GPU frame time: heavy blur / Liquid Glass -> 1-frame burst ramp */
+#define GPU_GOV_FRAME_DOWN_US     3500u   /* <= 3.5 ms GPU frame time: allow smooth hysteresis step-down */
+#define GPU_GOV_FRAME_WINDOW_US   7000u   /* 7.0 ms frame accumulation window (< 8.33 ms 120 Hz vsync period) */
 #define GPU_GOV_THERMAL_START     5u      /* ~25% of 20: begin GPU thermal capping alongside CPU braking */
 #define GPU_GOV_THERMAL_CRIT      18u     /* critical thermal: allow dropping below active floor */
 #define GPU_GOV_THERMAL_FLOOR_KHZ 580000u /* ~578 MHz (idx 10 on SM8850 Bin 1) active floor while th_s < crit */
 #define GPU_GOV_THERMAL_FLOOR_IDX 10u     /* fallback when profile speeds are unavailable */
+
+static uint32_t gpu_gov_opp_samples[HAKIOS_GPU_SPEEDS];
+static uint32_t gpu_gov_heavy_ramps;
+/* Packed 64-bit per-frame GPU work accumulator: top 40 bits = window start (100 us ticks), bottom 24 bits = sum (us). */
+static volatile uint64_t gpu_gov_frame_bucket;
+
+void
+gpu_gov_opp_buckets(uint32_t *eff, uint32_t *mid, uint32_t *high, uint32_t *ramps)
+{
+	uint32_t b_eff = 0, b_mid = 0, b_high = 0;
+	const struct adreno_board_profile *p = adreno_gpu_profile;
+
+	for (uint32_t i = 0; i < HAKIOS_GPU_SPEEDS; i++) {
+		uint32_t n = os_atomic_load(&gpu_gov_opp_samples[i], relaxed);
+		uint32_t khz = (p != NULL && i < p->speed_count) ? p->speeds[i].khz : 0u;
+
+		if (n == 0) {
+			continue;
+		}
+		if (khz == 0u ? (i <= GPU_GOV_EFF_BAND_IDX) : (khz <= GPU_GOV_EFF_BAND_KHZ)) {
+			b_eff += n;
+		} else if (khz == 0u ? (i <= 12u) : (khz <= 730000u)) {
+			b_mid += n;
+		} else {
+			b_high += n;
+		}
+	}
+	if (eff != NULL) {
+		*eff = b_eff;
+	}
+	if (mid != NULL) {
+		*mid = b_mid;
+	}
+	if (high != NULL) {
+		*high = b_high;
+	}
+	if (ramps != NULL) {
+		*ramps = os_atomic_load(&gpu_gov_heavy_ramps, relaxed);
+	}
+}
+
+static void
+gpu_gov_publish_frame_us(uint32_t total_us)
+{
+	uint32_t prev_peak;
+
+	os_atomic_store(&adreno_gpu_last_frame_us, total_us, release);
+	prev_peak = os_atomic_load(&adreno_gpu_peak_frame_us, relaxed);
+	while (total_us > prev_peak &&
+	    !os_atomic_cmpxchg(&adreno_gpu_peak_frame_us, prev_peak, total_us, acq_rel)) {
+		prev_peak = os_atomic_load(&adreno_gpu_peak_frame_us, relaxed);
+	}
+	if (total_us > GPU_GOV_FRAME_HEAVY_US &&
+	    os_atomic_load(&gpu_gov_running, acquire) != 0 &&
+	    gen8_active_perf_idx < gpu_gov_max_idx) {
+		os_atomic_inc(&gpu_gov_kick, seq_cst);
+		thread_wakeup(&gpu_gov_wake);
+	}
+}
+
+void
+gpu_gov_reset_frame_bucket(void)
+{
+	os_atomic_store(&gpu_gov_frame_bucket, 0ull, release);
+}
+
+/*
+ * Record a completed submission's GPU execution time (us) at timestamp `now_us`, accumulating
+ * multi-submit passes that complete within one 7.0 ms frame window (e.g. 3 x 2 ms App Library
+ * Liquid Glass blur passes = 6 ms > 5.0 ms -> triggers 1-frame burst ramp to 902 MHz, while
+ * consecutive 120 Hz light frames 8.33 ms apart each start a fresh bucket and stay <= 500 MHz).
+ */
+void
+gpu_gov_note_frame_us_at(uint32_t frame_us, uint64_t now_us)
+{
+	const uint64_t win_ticks = GPU_GOV_FRAME_WINDOW_US / 100u;
+	uint64_t now_ticks = (now_us / 100ull) & 0xffffffffffull;
+	uint64_t cur, next;
+	uint32_t total_us;
+
+	if (frame_us == 0u) {
+		return;
+	}
+	do {
+		cur = os_atomic_load(&gpu_gov_frame_bucket, relaxed);
+		uint64_t cur_start = cur >> 24;
+		uint32_t cur_sum = (uint32_t)(cur & 0xffffffu);
+		uint64_t diff = now_ticks >= cur_start ? (now_ticks - cur_start) : (cur_start - now_ticks);
+
+		if (cur != 0ull && diff < win_ticks) {
+			uint64_t sum64 = (uint64_t)cur_sum + (uint64_t)frame_us;
+			uint64_t merged_start = MIN(cur_start, now_ticks);
+
+			total_us = sum64 > 0xffffffull ? 0xffffffu : (uint32_t)sum64;
+			next = (merged_start << 24) | (uint64_t)total_us;
+		} else {
+			total_us = frame_us > 0xffffffu ? 0xffffffu : frame_us;
+			next = (now_ticks << 24) | (uint64_t)total_us;
+		}
+	} while (!os_atomic_cmpxchg(&gpu_gov_frame_bucket, cur, next, acq_rel));
+
+	gpu_gov_publish_frame_us(total_us);
+}
+
+void
+gpu_gov_note_frame_us(uint32_t frame_us)
+{
+	uint64_t now_ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	gpu_gov_note_frame_us_at(frame_us, now_ns / 1000ull);
+}
+
+/* Fallback for display-critical waits > 5 ms when no fresh hardware ring timestamps were drained. */
+void
+hakios_gpu_note_wait_us(uint32_t wait_us)
+{
+	if (wait_us > GPU_GOV_FRAME_HEAVY_US) {
+		gpu_gov_publish_frame_us(wait_us);
+	}
+}
 
 uint32_t
 gpu_gov_idx_for_khz(const struct adreno_board_profile *p, uint32_t target_khz, uint32_t fallback_idx)
@@ -157,9 +284,10 @@ gpu_gov_compute_cap(uint32_t min_idx, uint32_t max_idx, uint32_t th_s, uint32_t 
 }
 
 uint32_t
-gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wake_idx, uint32_t boost_idx,
-    uint32_t raw_busy, uint32_t ewma_busy, uint32_t dsub, bool active_now, bool idle_expired,
-    bool boost_active, bool woke_from_idle, uint32_t *down_ticks, uint32_t *high_ticks)
+gpu_gov_compute_target_ft(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wake_idx, uint32_t boost_idx,
+    uint32_t eff_band_max_idx, uint32_t raw_busy, uint32_t ewma_busy, uint32_t frame_us, uint32_t dsub,
+    bool active_now, bool idle_expired, bool boost_active, bool woke_from_idle,
+    uint32_t *down_ticks, uint32_t *high_ticks)
 {
 	uint32_t target = cur;
 	uint32_t eff_busy = MAX(raw_busy, ewma_busy);
@@ -174,6 +302,21 @@ gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wa
 		target = MAX(cur, wake_target);
 		*down_ticks = 0;
 		*high_ticks = 0;
+	} else if (frame_us > GPU_GOV_FRAME_HEAVY_US &&
+	    (raw_busy >= 30u || ewma_busy >= 30u || dsub >= 2u)) {
+		/*
+		 * Heavy Liquid Glass / App Library blur frame (> 5.0 ms GPU time) during an active
+		 * high-rate workload: ramp aggressively on tick 1 (at least idx 14 / 902 MHz or cur + 3)
+		 * and hit full cap (up to 1200 MHz / bw_idx 11) on tick 2 or frame_us >= 7000 us.
+		 * Low-rate 10 fps idle frames (dsub <= 1, low busy) fall through and step down.
+		 */
+		if (++(*high_ticks) >= 2u || frame_us >= 7000u) {
+			target = cap;
+		} else {
+			uint32_t burst_floor = MIN(cap, MAX(14u, cur + 3u));
+			target = MIN(cap, burst_floor);
+		}
+		*down_ticks = 0;
 	} else if (raw_busy >= 85u) {
 		if (++(*high_ticks) >= 2u) {
 			target = cap;
@@ -186,12 +329,30 @@ gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wa
 		*down_ticks = 0;
 		*high_ticks = 0;
 	} else if (eff_busy >= 50u) {
-		target = MIN(cap, cur + 1u);
+		uint32_t next = MIN(cap, cur + 1u);
+
+		/* Light frames (<= 4.2 ms GPU time) stay in the high-efficiency <=500 MHz band (vlvl <= 0x50). */
+		if (frame_us != 0 && frame_us <= GPU_GOV_FRAME_LIGHT_US && eff_band_max_idx >= min_idx) {
+			uint32_t eff_cap = MIN(cap, eff_band_max_idx);
+			if (cur <= eff_cap && next > eff_cap) {
+				next = eff_cap;
+			}
+		}
+		target = next;
 		*down_ticks = 0;
 		*high_ticks = 0;
 	} else if (ewma_busy >= 25u) {
-		*down_ticks = 0;
 		*high_ticks = 0;
+		/* If sitting above efficiency band while frame times dropped <= 3.5 ms, step down smoothly. */
+		if (frame_us != 0 && frame_us <= GPU_GOV_FRAME_DOWN_US &&
+		    eff_band_max_idx >= min_idx && cur > eff_band_max_idx && !boost_active) {
+			if (++(*down_ticks) >= GPU_GOV_DOWN_HYST) {
+				target = cur > min_idx + 1u ? cur - 1u : min_idx;
+				*down_ticks = 0;
+			}
+		} else {
+			*down_ticks = 0;
+		}
 	} else {
 		*high_ticks = 0;
 		if (!boost_active) {
@@ -206,7 +367,9 @@ gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wa
 		}
 	}
 	if (boost_active) {
-		uint32_t boost_target = MIN(cap, MAX(min_idx, boost_idx));
+		uint32_t boost_ref = (frame_us != 0 && frame_us <= GPU_GOV_FRAME_LIGHT_US &&
+		    eff_band_max_idx >= min_idx) ? eff_band_max_idx : boost_idx;
+		uint32_t boost_target = MIN(cap, MAX(min_idx, boost_ref));
 
 		if (target < boost_target) {
 			target = boost_target;
@@ -222,6 +385,16 @@ gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wa
 	return target;
 }
 
+uint32_t
+gpu_gov_compute_target(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t wake_idx, uint32_t boost_idx,
+    uint32_t raw_busy, uint32_t ewma_busy, uint32_t dsub, bool active_now, bool idle_expired,
+    bool boost_active, bool woke_from_idle, uint32_t *down_ticks, uint32_t *high_ticks)
+{
+	return gpu_gov_compute_target_ft(min_idx, cap, cur, wake_idx, boost_idx, cap,
+	    raw_busy, ewma_busy, 0u, dsub, active_now, idle_expired, boost_active, woke_from_idle,
+	    down_ticks, high_ticks);
+}
+
 static void
 gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -229,6 +402,7 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 	const uint32_t max_idx = MAX(min_idx, gpu_gov_max_idx);
 	const uint32_t wake_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_WAKE_KHZ, GPU_GOV_WAKE_IDX);
 	const uint32_t boost_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_IDX);
+	const uint32_t eff_band_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_EFF_BAND_KHZ, GPU_GOV_EFF_BAND_IDX);
 	uint64_t prev_ticks = os_atomic_load(&adreno_gpu_total_ticks, relaxed);
 	uint64_t prev_sample_us = 0, gpu_active_since_us = 0, init_ns = 0;
 	uint32_t prev_seq = os_atomic_load(&adreno_gpu_submit_seq, acquire);
@@ -319,7 +493,9 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 			gpu_active_since_us = 0;
 		}
 		busy_us = MIN(dt_us, done_us + inflight_us);
-		raw_busy_pct = (uint32_t)MIN(100ull, (busy_us * 100ull) / dt_us);
+		uint64_t busy_win_us = (dsub <= 1u && !active_now && dt_us < (uint64_t)GPU_GOV_MS * 1000ull) ?
+		    (uint64_t)GPU_GOV_MS * 1000ull : dt_us;
+		raw_busy_pct = (uint32_t)MIN(100ull, (busy_us * 100ull) / busy_win_us);
 		if (woke_from_idle) {
 			ewma_busy = raw_busy_pct;
 			down_ticks = 0;
@@ -344,10 +520,20 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 			absolutetime_to_nanoseconds(now - last_sub, &idle_ns);
 		}
 		bool idle_expired = last_sub == 0 || idle_ns >= (uint64_t)GPU_GOV_IDLE_MS * NSEC_PER_MSEC;
+		uint32_t peak_frame_us = os_atomic_xchg(&adreno_gpu_peak_frame_us, 0u, acq_rel);
+		uint32_t last_frame_us = os_atomic_load(&adreno_gpu_last_frame_us, acquire);
+		uint32_t frame_us = peak_frame_us != 0 ? peak_frame_us : ((active_now || dsub != 0) ? last_frame_us : 0u);
 
 		cap = gpu_gov_compute_cap(min_idx, max_idx, th_s, th_of, th_g);
-		target = gpu_gov_compute_target(min_idx, cap, cur, wake_idx, boost_idx, raw_busy_pct, ewma_busy,
-		    dsub, active_now, idle_expired, boost_active, woke_from_idle, &down_ticks, &high_ticks);
+		target = gpu_gov_compute_target_ft(min_idx, cap, cur, wake_idx, boost_idx, eff_band_idx,
+		    raw_busy_pct, ewma_busy, frame_us, dsub, active_now, idle_expired, boost_active,
+		    woke_from_idle, &down_ticks, &high_ticks);
+		if (frame_us > GPU_GOV_FRAME_HEAVY_US && target > cur) {
+			os_atomic_inc(&gpu_gov_heavy_ramps, relaxed);
+		}
+		if (target < HAKIOS_GPU_SPEEDS) {
+			os_atomic_inc(&gpu_gov_opp_samples[target], relaxed);
+		}
 		if (target != cur) {
 			if (!gen8_set_perf_level(target)) {
 				if (++failures >= 3u) {
@@ -370,6 +556,30 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	os_atomic_store(&gpu_gov_sleeping, 0u, seq_cst);
 	os_atomic_store(&gpu_gov_running, 0, release);
+}
+
+bool hakios_gpu_heavy_active(void);
+bool
+hakios_gpu_heavy_active(void)
+{
+	if (!is_gen8() || !adreno_gpu_kept || adreno_gpu_gx_lost) {
+		return false;
+	}
+	if (gen8_active_perf_idx < 10u && adreno_core_khz < 550000u) {
+		return false;
+	}
+	uint32_t fence = os_atomic_load(&adreno_gpu_committed_fence, acquire);
+	if (fence != 0 && !hakios_gpu_done(fence)) {
+		return true;
+	}
+	uint64_t last_sub = os_atomic_load(&adreno_gpu_last_submit_at, acquire);
+	uint64_t now = mach_absolute_time(), age_ns = 0;
+
+	if (last_sub == 0 || now < last_sub) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(now - last_sub, &age_ns);
+	return age_ns < 40ULL * NSEC_PER_MSEC;
 }
 
 void

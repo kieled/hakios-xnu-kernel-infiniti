@@ -3497,6 +3497,7 @@ gpu_block_stop(void)
 	bool power_off = adreno_cx_ours;               /* (also where a step failed before the GMU had its memory: steps 5 to 12) */
 
 	if (is_gen8()) {
+		adreno_gpu_irq_teardown(false);
 		gen8_gmu_power_off();
 		return;
 	}
@@ -3616,6 +3617,7 @@ hakios_adreno_quiesce(void)
 	bool gen8_gbif_tried = false, gen8_gbif_halted = false;
 
 	os_atomic_store(&gpu_gov_stop, 1u, release);
+	adreno_gpu_irq_teardown(true);
 	if (adreno_cx_off) {
 		return;
 	}
@@ -3730,10 +3732,355 @@ static uint32_t gpu_timed;              /* ... of the last whose times have been
 uint64_t adreno_gpu_ticks;              /* how long the core has worked on the submissions added up */
 uint32_t adreno_gpu_timed_count;
 uint32_t adreno_gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
+uint32_t adreno_gpu_last_frame_us;
+uint32_t adreno_gpu_peak_frame_us;
 uint32_t adreno_gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
+
+/*
+ * Hardware kgsl_3d0_irq (SM8850 GIC SPI 0x12c = 300, INTID 332) GPU fence completion:
+ * boot-arg gpu_irq=1 (default ON on Gen8; gpu_irq=0 falls back cleanly to polling).
+ */
+uint32_t gpu_irq = 1;
+volatile uint32_t adreno_gpu_irq_armed;
+int adreno_gpu_fence_wake;
+uint64_t adreno_gpu_irq_count, adreno_gpu_irq_wakes, adreno_gpu_fallback_polls;
+static uint32_t adreno_gpu_irq_attached;
+static uint32_t adreno_gpu_irq_seq;
+static uint32_t adreno_gpu_irq_quiesced;
+static uint32_t adreno_gpu_irq_lock;
+
+#if !defined(HAKIOS_MMIO_TEST)
+extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+#endif
+
+static inline bool
+adreno_gpu_irq_lock_acquire(bool bounded_ms5)
+{
+	if (!bounded_ms5) {
+		while (os_atomic_xchg(&adreno_gpu_irq_lock, 1u, acquire) != 0u) {
+			__builtin_arm_yield();
+		}
+		return true;
+	}
+	for (unsigned i = 0; i < 500u; i++) {
+		if (os_atomic_xchg(&adreno_gpu_irq_lock, 1u, acquire) == 0u) {
+			return true;
+		}
+		spin_us(10);
+	}
+	return false;
+}
+
+static inline void
+adreno_gpu_irq_lock_release(void)
+{
+	os_atomic_store(&adreno_gpu_irq_lock, 0u, release);
+}
+
+/*
+ * Lock-free, sleep-free, print-free bus safety guard before touching Gen8 RBBM IRQ registers
+ * from ISR or teardown/panic quiesce: CX must be powered, GX must not be lost, GPU & GMU
+ * blocks must already be mapped, and the GMU AO AHB fence must be open (AHB_FENCE_CTRL == 0).
+ */
+static inline bool
+g8_rbbm_irq_mmio_safe(void)
+{
+	uint32_t fence_off = 0;
+
+	if (!is_gen8() || adreno_cx_off || adreno_gpu_gx_lost ||
+	    adreno_gpu.base == 0 || adreno_gmu.base == 0) {
+		return false;
+	}
+	if (!g8_gmu_off(G8_GMU_AO_AHB_FENCE_CTRL_W, &fence_off)) {
+		return false;
+	}
+	return rd(adreno_gmu.base + fence_off) == 0u;
+}
+
+/*
+ * Interrupt handler for kgsl_3d0_irq (GIC SPI 300 / INTID 332, level-triggered).
+ * Strictly acks ONLY fence-completion bits (CACHE_FLUSH_TS | RB_DONE_TS) without touching GMU
+ * interrupts, bumps the wake sequence, and wakes all threads blocked in hakios_gpu_wait_fence().
+ * Synchronized with adreno_gpu_irq_setup() and adreno_gpu_irq_teardown() via adreno_gpu_irq_lock
+ * + adreno_gpu_irq_quiesced so RBBM MMIO can never race teardown or CX/GX collapse; masks GIC
+ * and disarms fail-closed on quiesce, unsafe MMIO, lock contention timeout, or unexpected bit.
+ */
+void
+adreno_gpu_irq_isr(void *context __unused, uint32_t intid)
+{
+	bool locked = false;
+	bool need_wake = false;
+
+	for (unsigned i = 0; i < 1000u; i++) {
+		if (os_atomic_load(&adreno_gpu_irq_quiesced, acquire) != 0u ||
+		    os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u) {
+			gic_v3_spi_mask(intid);
+			if (os_atomic_xchg(&adreno_gpu_irq_armed, 0u, acq_rel) != 0u) {
+				os_atomic_inc(&adreno_gpu_irq_seq, release);
+				thread_wakeup(&adreno_gpu_fence_wake);
+			}
+			return;
+		}
+		if (os_atomic_xchg(&adreno_gpu_irq_lock, 1u, acquire) == 0u) {
+			locked = true;
+			break;
+		}
+		__builtin_arm_yield();
+	}
+	if (!locked) {
+		gic_v3_spi_mask(intid);
+		if (os_atomic_xchg(&adreno_gpu_irq_armed, 0u, acq_rel) != 0u) {
+			os_atomic_inc(&adreno_gpu_irq_seq, release);
+			thread_wakeup(&adreno_gpu_fence_wake);
+		}
+		return;
+	}
+
+	if (os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u ||
+	    os_atomic_load(&adreno_gpu_irq_quiesced, acquire) != 0u) {
+		gic_v3_spi_mask(intid);
+		if (os_atomic_xchg(&adreno_gpu_irq_armed, 0u, acq_rel) != 0u) {
+			os_atomic_inc(&adreno_gpu_irq_seq, release);
+			need_wake = true;
+		}
+	} else if (!g8_rbbm_irq_mmio_safe()) {
+		gic_v3_spi_mask(intid);
+		os_atomic_store(&adreno_gpu_irq_armed, 0u, release);
+		os_atomic_inc(&adreno_gpu_irq_seq, release);
+		need_wake = true;
+	} else {
+		uint32_t status = rd(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_0_STATUS));
+
+		if ((status & G8_RBBM_INT_FENCE_MASK) != 0u) {
+			wr(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_CLEAR_CMD_W), status & G8_RBBM_INT_FENCE_MASK);
+			hakios_barrier();
+			os_atomic_inc(&adreno_gpu_irq_count, relaxed);
+			os_atomic_inc(&adreno_gpu_irq_seq, release);
+			need_wake = true;
+		}
+		if ((status & ~G8_RBBM_INT_FENCE_MASK) != 0u) {
+			/* Unexpected non-fence bit asserted while only G8_RBBM_INT_FENCE_MASK was enabled: mask to prevent any storm. */
+			wr(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_0_MASK_W), 0u);
+			hakios_barrier();
+			gic_v3_spi_mask(intid);
+			os_atomic_store(&adreno_gpu_irq_armed, 0u, release);
+			os_atomic_inc(&adreno_gpu_irq_seq, release);
+			need_wake = true;
+		}
+	}
+
+	adreno_gpu_irq_lock_release();
+	if (need_wake) {
+		thread_wakeup(&adreno_gpu_fence_wake);
+	}
+}
+
+void
+adreno_gpu_irq_setup(void)
+{
+	uint32_t arg = 1;
+	bool attached_here = false;
+	bool armed = false;
+
+	/* boot-arg gpu_irq=0/1: enable Gen8 kgsl_3d0_irq hardware fence completion (default 1; 0: polling) */
+	PE_parse_boot_argn("gpu_irq", &arg, sizeof(arg));
+	gpu_irq = arg;
+	if (!is_gen8() || gpu_irq == 0 ||
+	    os_atomic_load(&adreno_gpu_irq_quiesced, acquire) != 0u ||
+	    os_atomic_load(&gpu_gov_stop, acquire) != 0u ||
+	    !g8_rbbm_irq_mmio_safe()) {
+		os_atomic_store(&adreno_gpu_irq_armed, 0u, release);
+		return;
+	}
+	/* Attach SPI OUTSIDE adreno_gpu_irq_lock while armed == 0 so any spurious IRQ masks immediately. */
+	if (os_atomic_load(&adreno_gpu_irq_attached, acquire) == 0u) {
+		if (gic_v3_spi_attach(G8_GPU_IRQ_INTID, false, adreno_gpu_irq_isr, NULL) != KERN_SUCCESS) {
+			printf("adreno: gpu_irq: gic_v3_spi_attach(%u) failed; falling back to polling\n", G8_GPU_IRQ_INTID);
+			os_atomic_store(&adreno_gpu_irq_armed, 0u, release);
+			return;
+		}
+		os_atomic_store(&adreno_gpu_irq_attached, 1u, release);
+		attached_here = true;
+		gic_v3_spi_mask(G8_GPU_IRQ_INTID);
+	}
+
+	{
+#if !defined(HAKIOS_MMIO_TEST)
+		boolean_t istate = ml_set_interrupts_enabled(FALSE);
+#endif
+		adreno_gpu_irq_lock_acquire(false);
+		if (os_atomic_load(&adreno_gpu_irq_quiesced, acquire) == 0u &&
+		    os_atomic_load(&gpu_gov_stop, acquire) == 0u &&
+		    g8_rbbm_irq_mmio_safe()) {
+			/* Clear any stale fence-completion status bits and unmask ONLY CACHE_FLUSH_TS | RB_DONE_TS. */
+			wr(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_CLEAR_CMD_W), G8_RBBM_INT_FENCE_MASK);
+			wr(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_0_MASK_W), G8_RBBM_INT_FENCE_MASK);
+			hakios_barrier();
+			os_atomic_store(&adreno_gpu_irq_armed, 1u, release);
+			gic_v3_spi_unmask(G8_GPU_IRQ_INTID);
+			armed = true;
+		} else {
+			os_atomic_store(&adreno_gpu_irq_armed, 0u, release);
+			gic_v3_spi_mask(G8_GPU_IRQ_INTID);
+		}
+		adreno_gpu_irq_lock_release();
+#if !defined(HAKIOS_MMIO_TEST)
+		ml_set_interrupts_enabled(istate);
+#endif
+	}
+
+	if (!armed) {
+		if (attached_here && os_atomic_xchg(&adreno_gpu_irq_attached, 0u, acq_rel) != 0u) {
+			gic_v3_spi_detach(G8_GPU_IRQ_INTID);
+		}
+		return;
+	}
+	printf("adreno: gpu_irq: Gen8 kgsl_3d0_irq armed (GIC INTID %u / SPI %u, mask %#x; gpu_irq=0 to poll)\n",
+	    G8_GPU_IRQ_INTID, G8_GPU_IRQ_INTID - 32u, G8_RBBM_INT_FENCE_MASK);
+}
+
+void
+adreno_gpu_irq_teardown(bool leaving)
+{
+	bool was_armed, was_attached, locked;
+
+	/* Publish quiesced latch FIRST so neither ISR nor setup can enter RBBM MMIO after us. */
+	os_atomic_store(&adreno_gpu_irq_quiesced, 1u, seq_cst);
+	was_armed = os_atomic_xchg(&adreno_gpu_irq_armed, 0u, acq_rel) != 0u;
+	was_attached = os_atomic_load(&adreno_gpu_irq_attached, acquire) != 0u;
+	if (was_attached) {
+		gic_v3_spi_mask(G8_GPU_IRQ_INTID);
+	}
+
+	{
+#if !defined(HAKIOS_MMIO_TEST)
+		boolean_t istate = ml_set_interrupts_enabled(FALSE);
+#endif
+		/* Drain any in-flight ISR or setup RBBM MMIO before returning or collapsing CX/GX. */
+		locked = adreno_gpu_irq_lock_acquire(leaving);
+		if (os_atomic_xchg(&adreno_gpu_irq_armed, 0u, acq_rel) != 0u) {
+			was_armed = true;
+		}
+		if (os_atomic_load(&adreno_gpu_irq_attached, acquire) != 0u) {
+			was_attached = true;
+			gic_v3_spi_mask(G8_GPU_IRQ_INTID);
+		}
+		if (was_armed && g8_rbbm_irq_mmio_safe()) {
+			/* Lock-free / sleep-free mask & clear only when CX is powered and GX AHB fence is open. */
+			wr(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_0_MASK_W), 0u);
+			wr(adreno_gpu.base + GPU_WORD(G8_RBBM_INT_CLEAR_CMD_W), G8_RBBM_INT_FENCE_MASK);
+			hakios_barrier();
+		}
+		if (locked) {
+			adreno_gpu_irq_lock_release();
+		}
+#if !defined(HAKIOS_MMIO_TEST)
+		ml_set_interrupts_enabled(istate);
+#endif
+	}
+
+	if (!leaving && was_attached && os_atomic_xchg(&adreno_gpu_irq_attached, 0u, acq_rel) != 0u) {
+		/* Clean stop (other CPUs alive): detach SPI cleanly so re-attach never returns KERN_NAME_EXISTS. */
+		gic_v3_spi_detach(G8_GPU_IRQ_INTID);
+	}
+	if (was_armed) {
+		os_atomic_inc(&adreno_gpu_irq_seq, release);
+		thread_wakeup(&adreno_gpu_fence_wake);
+	}
+}
+
+void
+hakios_gpu_irq_stats(uint64_t *irqs, uint64_t *wakes, uint64_t *fallbacks)
+{
+	if (irqs != NULL) {
+		*irqs = os_atomic_load(&adreno_gpu_irq_count, relaxed);
+	}
+	if (wakes != NULL) {
+		*wakes = os_atomic_load(&adreno_gpu_irq_wakes, relaxed);
+	}
+	if (fallbacks != NULL) {
+		*fallbacks = os_atomic_load(&adreno_gpu_fallback_polls, relaxed);
+	}
+}
+
+/*
+ * Lock-free hardware-IRQ fence wait helper called OUTSIDE gGPULock by BoardGPU.cpp.
+ * Returns true as soon as fence retires (either immediately, via hardware IRQ wake, or on a
+ * bounded 16 ms safety-timeout poll fallback), or false when timeout_us elapses.
+ */
+bool
+hakios_gpu_wait_fence(uint32_t fence, uint64_t timeout_us)
+{
+	const uint64_t max_timeout_us = 1000000ULL * (NSEC_PER_SEC / NSEC_PER_USEC);
+	uint64_t began, delta_abs = 0, deadline;
+
+	if (hakios_gpu_done(fence)) {
+		return true;
+	}
+	if (timeout_us == 0) {
+		return false;
+	}
+	if (timeout_us > max_timeout_us) {
+		timeout_us = max_timeout_us;
+	}
+	began = mach_absolute_time();
+	nanoseconds_to_absolutetime(timeout_us * NSEC_PER_USEC, &delta_abs);
+	deadline = (began > UINT64_MAX - delta_abs) ? UINT64_MAX : (began + delta_abs);
+
+	for (uint32_t iter = 0;; iter++) {
+		uint64_t now = mach_absolute_time();
+		uint64_t rem_ns = 0;
+
+		if (hakios_gpu_done(fence)) {
+			return true;
+		}
+		if (now >= deadline) {
+			return false;
+		}
+		absolutetime_to_nanoseconds(deadline - now, &rem_ns);
+		if (os_atomic_load(&adreno_gpu_irq_armed, acquire) != 0) {
+			uint32_t seq_before = os_atomic_load(&adreno_gpu_irq_seq, acquire);
+			uint32_t slice_us = (uint32_t)MIN(16000ull, MAX(50ull, rem_ns / NSEC_PER_USEC));
+
+			assert_wait_timeout(&adreno_gpu_fence_wake, THREAD_UNINT, slice_us, NSEC_PER_USEC);
+			if (hakios_gpu_done(fence) ||
+			    os_atomic_load(&adreno_gpu_irq_seq, acquire) != seq_before) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				if (hakios_gpu_done(fence)) {
+					os_atomic_inc(&adreno_gpu_irq_wakes, relaxed);
+					return true;
+				}
+				continue;
+			}
+			wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+			bool irq_fired = os_atomic_load(&adreno_gpu_irq_seq, acquire) != seq_before;
+
+			if (hakios_gpu_done(fence)) {
+				if (wr == THREAD_TIMED_OUT || !irq_fired) {
+					os_atomic_inc(&adreno_gpu_fallback_polls, relaxed);
+				} else {
+					os_atomic_inc(&adreno_gpu_irq_wakes, relaxed);
+				}
+				return true;
+			}
+			if (wr == THREAD_TIMED_OUT || !irq_fired) {
+				os_atomic_inc(&adreno_gpu_fallback_polls, relaxed);
+			}
+		} else {
+			uint32_t ask_us = iter < 8u ? 50u : iter < 16u ? 100u : 250u;
+			uint32_t slice_us = (uint32_t)MIN((uint64_t)ask_us, MAX(10ull, rem_ns / NSEC_PER_USEC));
+
+			sleep_us(slice_us);
+		}
+	}
+}
 static struct {
 	uint64_t start, size;
 } gpu_free[1024];                       /* the addresses not in use, in order */
@@ -3830,6 +4177,7 @@ hakios_gpu_stop(void)
 
 		adreno_gpu_kept = false;                       /* (nothing more is taken) */
 		os_atomic_store(&adreno_gpu_committed_fence, 0u, release);
+		adreno_gpu_irq_teardown(false);
 		if (!gpu_gov_quiesce()) {               /* stop Gen8 DVFS thread before HFI_PREPARE_SLUMBER */
 			printf("adreno: gpu_gov thread did not stop before shutdown; leaving GPU powered for stale_stop\n");
 			return;
@@ -3899,10 +4247,24 @@ hakios_adreno_core_mhz(void)
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
 }
 
+/* Weak fallback for standalone driver tests without cpufreq.c; kernel links strong version from cpufreq.c. */
+uint64_t hakios_cpufreq_activity_ages(void);
+__attribute__((weak)) uint64_t
+hakios_cpufreq_activity_ages(void)
+{
+	return ~0ull;
+}
+
+#define HAKIOS_PARAM_ACTIVITY_AGES      0x484b0001u
+
 /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
 bool
 hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
+	if (which == HAKIOS_PARAM_ACTIVITY_AGES) {
+		*value = hakios_cpufreq_activity_ages();
+		return true;
+	}
 	if (adreno_gpu_profile == NULL) { return false; }
 	switch (which) {
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
@@ -4219,6 +4581,12 @@ hakios_gpu_last(void)
 	return adreno_gpu_fence;
 }
 
+uint32_t
+hakios_gpu_committed(void)
+{
+	return os_atomic_load(&adreno_gpu_committed_fence, acquire);
+}
+
 /*
  * How long (ms) the 3D core has had unfinished work without any fence advancing; 0 when idle or
  * not kept. Called by BoardGPU::gpuWait() and hakios_gpu_submit() under gGPULock so short client
@@ -4270,6 +4638,9 @@ adreno_gpu_times(void)
 {
 	static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
 
+	if (adreno_core_scratch.memory == 0) {
+		return;
+	}
 	if (os_atomic_load(&gen8_preempt_on, acquire)) {
 		gen8_preempt_times(under);
 		return;
@@ -4287,6 +4658,7 @@ adreno_gpu_times(void)
 
 		if (gpu_timed != 0 && times[2 * slot + 1] > times[2 * slot]) {
 			uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
+			uint64_t end_us = times[2 * slot + 1] * 10ull / 192ull;
 			unsigned by = 0;
 
 			if (gpu_log) {
@@ -4304,8 +4676,27 @@ adreno_gpu_times(void)
 			adreno_gpu_ticks += ticks;
 			os_atomic_add(&adreno_gpu_total_ticks, ticks, relaxed);
 			adreno_gpu_timed_count++;
+			gpu_gov_note_frame_us_at((uint32_t)MIN(0xffffffffull, ticks * 10ull / 192ull), end_us);
 		}
 	}
+}
+
+/*
+ * Drain newly retired hardware GPU submission timestamps immediately (called under gGPULock
+ * from BoardGPU::gpuWait() on fence completion so gpu_gov sees real-time frame GPU work
+ * within < 1 ms instead of waiting for the next submit or 5 s stats summary).
+ */
+uint32_t
+hakios_gpu_drain_times(void)
+{
+	uint32_t before;
+
+	if (!adreno_gpu_kept || adreno_core_scratch.memory == 0) {
+		return 0u;
+	}
+	before = adreno_gpu_timed_count;
+	adreno_gpu_times();
+	return adreno_gpu_timed_count - before;
 }
 
 /*
@@ -5279,6 +5670,8 @@ hakios_adreno_init(void)
 
 	printf("adreno: steps up to %u, without those in mask %#x; step %u is the new one and waits %u ms %s\n", last_step,
 	    skip_steps, adreno_newest_step, pause_ms, fine ? "before every access" : "after each announcement");
+	/* Clean GPU start: clear IRQ quiesced latch before bring-up steps run. */
+	os_atomic_store(&adreno_gpu_irq_quiesced, 0u, release);
 	for (adreno_step = 1; adreno_step <= last_step; adreno_step++) {
 		if (skip_steps & 1u << adreno_step) {
 			continue;
@@ -5314,6 +5707,9 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
 			if (is_gen8() && gpu8_preempt_arg != 0) {
 				gen8_preempt_setup();
+			}
+			if (is_gen8()) {
+				adreno_gpu_irq_setup();
 			}
 			if (is_gen8() && gpu_ifpc != 0 && gen8_boot_slumber_held) {
 				g8_oob_clear(G8_OOB_BOOT_SLUMBER);

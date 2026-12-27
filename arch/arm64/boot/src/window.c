@@ -53,8 +53,42 @@ print_memory_map(void)
 	}
 }
 
-#define LOW_DMA_SIZE        0x8000000ULL    /* 128 MB: the sound (64 KiB), the Wi-Fi chip's firmware, its memory and rings, the driver's buffers (124 MB from 4 MB on; 60 ran out before the first receive buffers: run wifi22) */
+#define LOW_DMA_SIZE          0x8000000ULL  /* 128 MB: the sound (64 KiB), the Wi-Fi chip's firmware, its memory and rings, the driver's buffers (124 MB from 4 MB on; 60 ran out before the first receive buffers: run wifi22) */
+#define LOW_DMA_FALLBACK_SIZE 0x6000000ULL  /* 96 MB fallback when 128 MB <4 GB contiguous RAM is fragmented */
 static uint64_t low_dma;
+static uint64_t low_dma_size;
+
+static int
+alloc_low_dma(uint64_t size, uint64_t pay_lo, uint64_t pay_hi, uint64_t *addr_out, efi_status *status_out)
+{
+	uint64_t at = 0xFFFFFFFFULL;
+	efi_status s = BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, size >> 12, &at);
+
+	if (EFI_ERROR(s)) {
+		*addr_out = 0;
+		*status_out = s;
+		return 0;
+	}
+	if (at < pay_hi && at + size > pay_lo) {
+		/* (over the payload, which UEFI may count as free: the devices would write into the next run's) */
+		BS->free_pages(at, size >> 12);
+		if (pay_lo <= size) {
+			*addr_out = 0;
+			*status_out = EFI_OUT_OF_RESOURCES;
+			return 0;
+		}
+		at = pay_lo - 1;
+		s = BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, size >> 12, &at);
+		if (EFI_ERROR(s)) {
+			*addr_out = 0;
+			*status_out = s;
+			return 0;
+		}
+	}
+	*addr_out = at;
+	*status_out = 0;
+	return 1;
+}
 
 static int
 choose_window(const struct payload_info *pi)
@@ -124,24 +158,27 @@ choose_window(const struct payload_info *pi)
 	/*
 	 * Memory below 4 GB for devices that take only 32-bit addresses (the audio DSP's buffers): every
 	 * page of the kernel's window is above. Once, kept for the kernel (UEFI stays alive), and handed to
-	 * it as boot-arg lowdma=<address> (LOW_DMA_SIZE bytes).
+	 * it as boot-arg lowdma=<address> lowdma_mb=<size_mb>. Prefer LOW_DMA_SIZE (128 MB) and fall back
+	 * gracefully to LOW_DMA_FALLBACK_SIZE (96 MB) if UEFI <4 GB RAM is fragmented.
 	 */
-	if (low_dma == 0) {
-		uint64_t at = 0xFFFFFFFFULL;
-		if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
-			at = 0;
-		}
-		if (at != 0 && at < pay_hi && at + LOW_DMA_SIZE > pay_lo) {
-			/* (over the payload, which UEFI may count as free: the devices would write into the next run's) */
-			BS->free_pages(at, LOW_DMA_SIZE >> 12);
-			at = pay_lo - 1;
-			if (pay_lo <= LOW_DMA_SIZE ||
-			    EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
+	if (low_dma_size == 0) {
+		efi_status s = 0;
+		uint64_t size = LOW_DMA_SIZE;
+		uint64_t at = 0;
+
+		if (!alloc_low_dma(size, pay_lo, pay_hi, &at, &s)) {
+			print("low DMA %d MB allocation failed (status %x); trying %d MB fallback\n",
+			    LOW_DMA_SIZE >> 20, s, LOW_DMA_FALLBACK_SIZE >> 20);
+			size = LOW_DMA_FALLBACK_SIZE;
+			if (!alloc_low_dma(size, pay_lo, pay_hi, &at, &s)) {
+				print("low DMA %d MB fallback failed (status %x)\n", LOW_DMA_FALLBACK_SIZE >> 20, s);
+				size = 0;
 				at = 0;
 			}
 		}
 		low_dma = at;
-		print("low DMA memory %x\n", low_dma);
+		low_dma_size = size;
+		print("low DMA memory %x (%d MB)\n", low_dma, low_dma_size >> 20);
 	}
 	return 1;
 }

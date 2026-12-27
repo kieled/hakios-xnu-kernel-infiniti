@@ -3719,18 +3719,22 @@ scenario_idle_sleep_backoff_and_wifi_ps(void)
 	struct hakios_sta_scan scan;
 	struct hakios_sta_join join;
 
-	/* 1. Pure 3-tier + screen-off sleep backoff checks */
+	/* 1. Pure 4-tier + screen-off sleep backoff checks (2 -> 4 -> 10 -> 25/50 ms) */
+	CHECK(PEACH_STA_SN4_IDLE_US == 200000ULL && PEACH_STA_PS_INACTIVITY_MS == 100u,
+	    "BMPS inactivity=100 ms and SN4 idle=200 ms");
 	CHECK(peach_sta_sleep_interval_ms(false, false, 0ULL, 25u, false) == 10u &&
 	    peach_sta_sleep_interval_ms(false, false, 5000000ULL, 25u, false) == 25u,
 	    "unassociated idle backs off cleanly (10 -> 25 ms; commands wake immediately)");
 	CHECK(peach_sta_sleep_interval_ms(true, true, 0ULL, 25u, false) == 2u &&
-	    peach_sta_sleep_interval_ms(true, true, 499999ULL, 25u, false) == 2u &&
-	    peach_sta_sleep_interval_ms(true, true, 5000000ULL, 25u, true) == 2u,
-	    "sn4_active stays at 2 ms even while screen_off");
-	CHECK(peach_sta_sleep_interval_ms(true, false, 500000ULL, 25u, false) == 10u &&
+	    peach_sta_sleep_interval_ms(true, true, 29999ULL, 25u, false) == 2u &&
+	    peach_sta_sleep_interval_ms(true, true, 30000ULL, 25u, false) == 4u &&
+	    peach_sta_sleep_interval_ms(true, true, 199999ULL, 25u, false) == 4u &&
+	    peach_sta_sleep_interval_ms(true, true, 5000000ULL, 25u, true) == 4u,
+	    "sn4_active uses 2 ms burst (<30 ms) then 4 ms quiet active poll (>=30 ms)");
+	CHECK(peach_sta_sleep_interval_ms(true, false, 200000ULL, 25u, false) == 10u &&
 	    peach_sta_sleep_interval_ms(true, false, 1999999ULL, 25u, false) == 10u &&
 	    peach_sta_sleep_interval_ms(true, false, 1999999ULL, 25u, true) == 10u,
-	    "0.5..2 s idle uses 10 ms");
+	    "0.2..2 s idle uses 10 ms");
 	CHECK(peach_sta_sleep_interval_ms(true, false, 2000000ULL, 25u, false) == 25u &&
 	    peach_sta_sleep_interval_ms(true, false, 10000000ULL, 40u, false) == 40u,
 	    ">= 2 s screen-on idle uses configured deep_idle_ms");

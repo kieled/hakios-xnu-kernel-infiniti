@@ -130,6 +130,7 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void hakios_backlight_set_cap(uint32_t level) { cap = level; }
 uint32_t hakios_adreno_core_mhz(void) { return 550; }
+bool hakios_bcl_avg_power_mw(int32_t *out_mw __unused) { return false; }
 
 void __printflike(1, 2)
 hakios_tl(const char *format, ...)

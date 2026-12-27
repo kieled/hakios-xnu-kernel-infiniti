@@ -107,6 +107,7 @@ static unsigned gen8_fence_drop_reads;  /* how many times G8_GMU_AHB_FENCE_STATU
 static uint32_t gen8_fence_drop_mask;   /* dropped bitmask returned while gen8_fence_drop_reads > 0 (0 defaults to 1) */
 static unsigned gen8_fence_ctrl_busy_reads; /* how many times G8_GMU_AO_AHB_FENCE_CTRL reads non-zero before opening */
 static unsigned gen8_pwr_state_trans_reads; /* optional RPMH_POWER_STATE transition countdown to ACTIVE(0) after wake */
+static unsigned test_rbbm_irq_reads;
 static uint8_t test_zap_buf[G8_ZAP_SIZE];
 static bool test_zap_mapped;
 static unsigned test_zap_mapped_at_scm;
@@ -136,14 +137,23 @@ hakios_test_rd(vm_offset_t address)
 		} else {
 			*reg(address) = 2u;
 		}
-		return *reg(address);
+		if (gen8_model_active && address == G8_GPU + 4u * 0x006au) {
+		test_rbbm_irq_reads++;
+	}
+	return *reg(address);
 	}
 	if (gen8_model_active && address == G8_GMU + (0x23b10u * 4u - (G8_GMU - G8_GPU))) {
 		if (gen8_fence_ctrl_busy_reads > 0) {
 			gen8_fence_ctrl_busy_reads--;
 			return 1u;
 		}
-		return *reg(address);
+		if (gen8_model_active && address == G8_GPU + 4u * 0x006au) {
+		test_rbbm_irq_reads++;
+	}
+	return *reg(address);
+	}
+	if (gen8_model_active && address == G8_GPU + 4u * 0x006au) {
+		test_rbbm_irq_reads++;
 	}
 	return *reg(address);
 }
@@ -205,6 +215,10 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		}
 		if (gen8_auto_rptr && address == G8_GPU + 4u * 0x807u) {
 			*reg(G8_GPU + 4u * 0x806u) = value;
+		}
+		/* Gen8 RBBM_INT_CLEAR_CMD (0x0061) clears bits in RBBM_INT_0_STATUS (0x006a) */
+		if (address == G8_GPU + 4u * 0x0061u) {
+			*reg(G8_GPU + 4u * 0x006au) &= ~value;
 		}
 	}
 	/* the frequency counter: started, it is done at once with a count of the ticks it ran for, 10 a tick of a clock that runs */
@@ -360,6 +374,64 @@ in_memory(const void *table)
 }
 
 static bool (*gen8_preempt_flag_reader)(void);
+
+/* GICv3 SPI mock for Gen8 kgsl_3d0_irq (INTID 332) testing */
+static bool test_gic_attach_fail;
+static bool test_gic_attached;
+static bool test_gic_masked = true;
+static uint32_t test_gic_intid;
+static unsigned test_gic_attaches, test_gic_detaches, test_gic_masks, test_gic_unmasks;
+static void (*test_gic_handler)(void *, uint32_t);
+static void *test_gic_ctx;
+
+#ifndef KERN_NAME_EXISTS
+#define KERN_NAME_EXISTS 13
+#endif
+
+kern_return_t
+gic_v3_spi_attach(uint32_t intid, bool edge __unused, void (*handler)(void *, uint32_t), void *context)
+{
+	if (test_gic_attach_fail) {
+		return KERN_FAILURE;
+	}
+	if (test_gic_attached && test_gic_intid == intid) {
+		return KERN_NAME_EXISTS;
+	}
+	test_gic_attached = true;
+	test_gic_intid = intid;
+	test_gic_handler = handler;
+	test_gic_ctx = context;
+	test_gic_attaches++;
+	return KERN_SUCCESS;
+}
+
+void
+gic_v3_spi_mask(uint32_t intid __unused)
+{
+	test_gic_masked = true;
+	test_gic_masks++;
+}
+
+void
+gic_v3_spi_unmask(uint32_t intid __unused)
+{
+	test_gic_masked = false;
+	test_gic_unmasks++;
+}
+
+void
+gic_v3_spi_detach(uint32_t intid __unused)
+{
+	test_gic_attached = false;
+	test_gic_handler = NULL;
+	test_gic_detaches++;
+}
+
+uint64_t
+gic_v3_spi_count(uint32_t intid __unused)
+{
+	return 0;
+}
 
 static kern_return_t
 test_adreno_thread_start(thread_continue_t fn, void *arg, thread_t *thread)
@@ -3055,6 +3127,505 @@ gen8_ifpc_sub517_transitional_pwr_state_and_wake(void)
 	free(rec1_mem);
 }
 
+/*
+ * 23. Gen8 kgsl_3d0_irq (GIC SPI 300 / INTID 332):
+ *     - gpu_irq=0 opt-out leaves IRQ unarmed and falls back to polling
+ *     - gpu_irq=1 (default) attaches INTID 332, unmasks only CACHE_FLUSH_TS | RB_DONE_TS,
+ *       emits G8_EVENT_CACHE_CLEAN_TS_IRQ in submit(), acks & wakes waiters from ISR,
+ *       falls back cleanly on timeout if IRQ missed, disarms on unexpected non-fence bit
+ *       (storm guard), and masks cleanly in hakios_adreno_quiesce() & hakios_gpu_stop().
+ */
+static void
+irq_fire_thread(void *arg, wait_result_t wr __unused)
+{
+	uint32_t target_fence = *(uint32_t *)arg;
+
+	usleep(3000);
+	*(volatile uint32_t *)(adreno_core_scratch.memory + GPU_FENCE_AT) = target_fence;
+	*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = G8_RBBM_INT_CACHE_FLUSH_TS;
+	if (test_gic_handler != NULL) {
+		test_gic_handler(test_gic_ctx, G8_GPU_IRQ_INTID);
+	}
+}
+
+static void
+gen8_gpu_irq_wake_fallback_and_quiesce(void)
+{
+	void *ring_mem = calloc(1, CORE_RING_SIZE);
+	void *scratch_mem = calloc(1, 0x1000u);
+	uint64_t ib_addr = 0x10000000ull;
+	uint32_t ib_words = 8u;
+	uint64_t irqs = 0, wakes = 0, fallbacks = 0;
+
+	phone_gen8();
+	adreno_gpu_kept = true;
+	adreno_gpu_gx_lost = false;
+	os_atomic_store(&gen8_preempt_on, false, release);
+	adreno_core_ring.memory = (vm_offset_t)ring_mem;
+	adreno_core_ring.size = CORE_RING_SIZE;
+	adreno_core_scratch.memory = (vm_offset_t)scratch_mem;
+	adreno_core_scratch.size = 0x1000u;
+	adreno_ring_at = 0;
+	adreno_ring_sent = 0;
+	adreno_gpu_fence = 10u;
+	*(volatile uint32_t *)(adreno_core_scratch.memory + GPU_FENCE_AT) = 10u;
+	*reg(G8_GMU + (G8_GMU_CM3_FW_INIT_RESULT_W * 4u - (G8_GMU - G8_GPU))) = 0x100u;
+	*reg(G8_GMU + (G8_GMU_PWR_CLK_STATUS_W * 4u - (G8_GMU - G8_GPU))) = 0u;
+	*reg(G8_GMU + (G8_GPU_GMU_CX_GMU_RPMH_POWER_STATE * 4u - (G8_GMU - G8_GPU))) = 0u;
+
+	/* 1. gpu_irq=0 opt-out keeps polling mode */
+	boot_args = "gpu_irq=0";
+	adreno_gpu_irq_setup();
+	CHECK(gpu_irq == 0u && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u && !test_gic_attached,
+	    "gpu_irq=0 keeps IRQ unarmed");
+	CHECK(hakios_gpu_wait_fence(10u, 1000u), "already-done fence returns immediately");
+	CHECK(!hakios_gpu_wait_fence(11u, 1500u), "unretired fence times out cleanly in polling mode");
+
+	/* 2. gpu_irq=1 (default) arms INTID 332 and emits G8_EVENT_CACHE_CLEAN_TS_IRQ */
+	boot_args = "";
+	*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = G8_RBBM_INT_FENCE_MASK;
+	adreno_gpu_irq_setup();
+	CHECK(gpu_irq == 1u && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 1u &&
+	    test_gic_attached && test_gic_intid == G8_GPU_IRQ_INTID && !test_gic_masked,
+	    "gpu_irq=1 attaches and unmasks INTID %u (got %u)", G8_GPU_IRQ_INTID, test_gic_intid);
+	CHECK(*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_MASK_W)) == G8_RBBM_INT_FENCE_MASK &&
+	    *reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) == 0u,
+	    "RBBM_INT_0_MASK set to fence bits and stale status cleared");
+
+	{
+		uint32_t ticket = hakios_gpu_submit(&ib_addr, &ib_words, 1u);
+		const uint32_t *rb = (const uint32_t *)ring_mem;
+		bool found_irq_ev = false;
+
+		for (uint32_t i = 0; i < adreno_ring_at; i++) {
+			if (rb[i] == G8_EVENT_CACHE_CLEAN_TS_IRQ) {
+				found_irq_ev = true;
+			}
+		}
+		CHECK(ticket == 11u && hakios_gpu_committed() == 11u && found_irq_ev,
+		    "submit emitted G8_EVENT_CACHE_CLEAN_TS_IRQ and updated hakios_gpu_committed()");
+
+		/* 3. Background ISR completes fence 11 and wakes hakios_gpu_wait_fence() */
+		thread_t thr = NULL;
+		uint32_t wake_fence = 11u;
+		CHECK(kernel_thread_start(irq_fire_thread, &wake_fence, &thr) == KERN_SUCCESS, "start mock ISR thread");
+		CHECK(hakios_gpu_wait_fence(11u, 100000u), "hakios_gpu_wait_fence woke on hardware IRQ");
+		if (thr != NULL) {
+			thread_deallocate(thr);
+		}
+		hakios_gpu_irq_stats(&irqs, &wakes, &fallbacks);
+		CHECK(irqs >= 1u && wakes >= 1u && *reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) == 0u,
+		    "ISR acked status and recorded irq=%llu wake=%llu", irqs, wakes);
+	}
+
+	/* 4. Missed IRQ falls back cleanly via bounded 16 ms safety poll */
+	CHECK(!hakios_gpu_wait_fence(12u, 3000u), "missed IRQ times out cleanly");
+	hakios_gpu_irq_stats(&irqs, &wakes, &fallbacks);
+	CHECK(fallbacks >= 1u, "missed IRQ incremented fallback_polls (%llu)", fallbacks);
+
+	/* 5. Spurious status=0 does NOT disarm IRQ; unexpected non-fence bit DOES disarm (storm guard) */
+	*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = 0u;
+	test_gic_handler(test_gic_ctx, G8_GPU_IRQ_INTID);
+	CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 1u && !test_gic_masked,
+	    "benign status=0 does not disarm gpu_irq");
+	*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = (1u << 10);
+	test_gic_handler(test_gic_ctx, G8_GPU_IRQ_INTID);
+	CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u && test_gic_masked &&
+	    *reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_MASK_W)) == 0u,
+	    "unexpected RBBM bit triggers storm guard (masks RBBM + GIC SPI and disarms)");
+
+	/* 6. Re-arm and verify panic quiesce masks GIC SPI WITHOUT detaching, then clean stop detaches cleanly */
+	adreno_gpu_irq_setup();
+	CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 1u && !test_gic_masked && test_gic_attached,
+	    "re-armed before quiesce");
+	{
+		unsigned detaches_before = test_gic_detaches;
+
+		adreno_gpu_irq_teardown(true);
+		CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u && test_gic_masked &&
+		    test_gic_attached && test_gic_detaches == detaches_before &&
+		    *reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_MASK_W)) == 0u,
+		    "panic quiesce teardown masks GIC SPI without detaching and zeroes RBBM_INT_0_MASK");
+	}
+	/* Fix 3: setup MUST be rejected after teardown/quiesce with zero RBBM writes and no unmask */
+	{
+		const vm_offset_t rbbm_lo = G8_GPU + GPU_WORD(G8_RBBM_INT_CLEAR_CMD_W);
+		const vm_offset_t rbbm_hi = G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS) + 4u;
+		unsigned unmasks_before = test_gic_unmasks;
+		unsigned attaches_before = test_gic_attaches;
+
+		write_count = 0;
+		test_rbbm_irq_reads = 0;
+		adreno_gpu_irq_setup();
+		CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u &&
+		    os_atomic_load(&adreno_gpu_irq_quiesced, acquire) == 1u &&
+		    test_gic_masked && test_gic_unmasks == unmasks_before &&
+		    test_gic_attaches == attaches_before &&
+		    test_rbbm_irq_reads == 0u && writes_to(rbbm_lo, rbbm_hi) == 0u,
+		    "setup rejected after panic teardown with zero RBBM writes/unmask");
+
+		/* ISR arriving while quiesced masks cleanly with zero RBBM MMIO */
+		test_gic_masked = false;
+		*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = G8_RBBM_INT_CACHE_FLUSH_TS;
+		write_count = 0;
+		test_rbbm_irq_reads = 0;
+		test_gic_handler(test_gic_ctx, G8_GPU_IRQ_INTID);
+		CHECK(test_gic_masked && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u &&
+		    test_rbbm_irq_reads == 0u && writes_to(rbbm_lo, rbbm_hi) == 0u,
+		    "ISR under quiesced latch masks GIC cleanly with zero RBBM MMIO");
+	}
+	/* Clean re-init clears adreno_gpu_irq_quiesced before setup; clean stop (leaving == false) detaches SPI */
+	os_atomic_store(&adreno_gpu_irq_quiesced, 0u, release);
+	adreno_gpu_irq_setup();
+	{
+		unsigned detaches_before = test_gic_detaches;
+		unsigned attaches_before = test_gic_attaches;
+
+		adreno_gpu_irq_teardown(false);
+		CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u && test_gic_masked &&
+		    !test_gic_attached && test_gic_detaches == detaches_before + 1u &&
+		    os_atomic_load(&adreno_gpu_irq_attached, acquire) == 0u &&
+		    os_atomic_load(&adreno_gpu_irq_quiesced, acquire) == 1u,
+		    "clean stop teardown masks AND detaches GIC SPI cleanly and sets quiesced latch");
+
+		/* Setup while quiesced after clean stop is also rejected with zero RBBM writes/attach/unmask */
+		const vm_offset_t rbbm_lo = G8_GPU + GPU_WORD(G8_RBBM_INT_CLEAR_CMD_W);
+		const vm_offset_t rbbm_hi = G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS) + 4u;
+		unsigned unmasks_before = test_gic_unmasks;
+		write_count = 0;
+		adreno_gpu_irq_setup();
+		CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u && !test_gic_attached &&
+		    test_gic_attaches == attaches_before && test_gic_unmasks == unmasks_before &&
+		    writes_to(rbbm_lo, rbbm_hi) == 0u,
+		    "setup rejected after clean teardown with zero RBBM writes/attach/unmask");
+
+		/* Clean start clears quiesced latch -> re-attach succeeds without KERN_NAME_EXISTS */
+		os_atomic_store(&adreno_gpu_irq_quiesced, 0u, release);
+		adreno_gpu_irq_setup();
+		CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 1u && !test_gic_masked &&
+		    test_gic_attached && test_gic_attaches == attaches_before + 1u,
+		    "re-attach after clean start succeeds without KERN_NAME_EXISTS");
+	}
+
+	/* 7. Astra 6.3 #1: ISR and teardown MUST skip ALL RBBM MMIO when adreno_cx_off or AHB_FENCE_CTRL != 0 */
+	{
+		const vm_offset_t fence_ctrl_addr = G8_GMU + (G8_GMU_AO_AHB_FENCE_CTRL_W * 4u - (G8_GMU - G8_GPU));
+		const vm_offset_t rbbm_lo = G8_GPU + GPU_WORD(G8_RBBM_INT_CLEAR_CMD_W);
+		const vm_offset_t rbbm_hi = G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS) + 4u;
+		uint32_t seq_before;
+
+		/* 7a. ISR under adreno_cx_off: zero RBBM reads/writes, masks GIC, disarms, bumps seq */
+		adreno_cx_off = true;
+		*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = G8_RBBM_INT_CACHE_FLUSH_TS;
+		test_rbbm_irq_reads = 0;
+		write_count = 0;
+		seq_before = os_atomic_load(&adreno_gpu_irq_seq, acquire);
+		test_gic_handler(test_gic_ctx, G8_GPU_IRQ_INTID);
+		CHECK(test_rbbm_irq_reads == 0u && writes_to(rbbm_lo, rbbm_hi) == 0u &&
+		    test_gic_masked && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u &&
+		    os_atomic_load(&adreno_gpu_irq_seq, acquire) == seq_before + 1u,
+		    "ISR skips RBBM MMIO and masks/disarms cleanly when adreno_cx_off=true");
+		adreno_cx_off = false;
+
+		/* 7b. ISR under AHB_FENCE_CTRL != 0 (GX fenced in IFPC): zero RBBM reads/writes, masks/disarms */
+		adreno_gpu_irq_setup();
+		*reg(fence_ctrl_addr) = 1u;
+		*reg(G8_GPU + GPU_WORD(G8_RBBM_INT_0_STATUS)) = G8_RBBM_INT_CACHE_FLUSH_TS;
+		test_rbbm_irq_reads = 0;
+		write_count = 0;
+		seq_before = os_atomic_load(&adreno_gpu_irq_seq, acquire);
+		test_gic_handler(test_gic_ctx, G8_GPU_IRQ_INTID);
+		CHECK(test_rbbm_irq_reads == 0u && writes_to(rbbm_lo, rbbm_hi) == 0u &&
+		    test_gic_masked && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u &&
+		    os_atomic_load(&adreno_gpu_irq_seq, acquire) == seq_before + 1u,
+		    "ISR skips RBBM MMIO and masks/disarms cleanly when AHB_FENCE_CTRL != 0");
+		*reg(fence_ctrl_addr) = 0u;
+
+		/* 7c. Teardown/quiesce under adreno_cx_off skips RBBM MMIO completely */
+		adreno_gpu_irq_setup();
+		adreno_cx_off = true;
+		test_rbbm_irq_reads = 0;
+		write_count = 0;
+		hakios_adreno_quiesce();
+		CHECK(test_rbbm_irq_reads == 0u && writes_to(rbbm_lo, rbbm_hi) == 0u &&
+		    test_gic_masked && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u,
+		    "hakios_adreno_quiesce skips RBBM MMIO when adreno_cx_off=true");
+		adreno_cx_off = false;
+		os_atomic_store(&gpu_gov_stop, 0u, release);
+		os_atomic_store(&adreno_gpu_irq_quiesced, 0u, release);
+
+		/* 7d. Teardown under AHB_FENCE_CTRL != 0 skips RBBM MMIO completely */
+		adreno_gpu_irq_setup();
+		*reg(fence_ctrl_addr) = 1u;
+		test_rbbm_irq_reads = 0;
+		write_count = 0;
+		adreno_gpu_irq_teardown(false);
+		CHECK(test_rbbm_irq_reads == 0u && writes_to(rbbm_lo, rbbm_hi) == 0u &&
+		    test_gic_masked && !test_gic_attached && os_atomic_load(&adreno_gpu_irq_armed, acquire) == 0u,
+		    "adreno_gpu_irq_teardown skips RBBM MMIO when AHB_FENCE_CTRL != 0");
+		*reg(fence_ctrl_addr) = 0u;
+	}
+
+	/* 8. Fix 4: hakios_gpu_wait_fence timeout_us overflow clamping & deadline saturation under ASan+UBSan */
+	{
+		os_atomic_store(&adreno_gpu_irq_quiesced, 0u, release);
+		adreno_gpu_irq_setup();
+		CHECK(os_atomic_load(&adreno_gpu_irq_armed, acquire) == 1u, "re-armed for timeout overflow tests");
+
+		/* 8a. UINT64_MAX must NOT wrap timeout_us * 1000 to a tiny deadline or fail early; wakes cleanly on IRQ */
+		thread_t thr1 = NULL;
+		uint32_t wake_fence1 = 13u;
+		CHECK(kernel_thread_start(irq_fire_thread, &wake_fence1, &thr1) == KERN_SUCCESS,
+		    "start mock ISR thread for UINT64_MAX timeout");
+		CHECK(hakios_gpu_wait_fence(13u, UINT64_MAX),
+		    "hakios_gpu_wait_fence(UINT64_MAX) did not wrap/timeout prematurely");
+		if (thr1 != NULL) {
+			thread_deallocate(thr1);
+		}
+
+		/* 8b. UINT64_MAX / 1000 + 1 (just past uint64_t * NSEC_PER_USEC wrap boundary) must NOT wrap to tiny value */
+		thread_t thr2 = NULL;
+		uint32_t wake_fence2 = 14u;
+		CHECK(kernel_thread_start(irq_fire_thread, &wake_fence2, &thr2) == KERN_SUCCESS,
+		    "start mock ISR thread for UINT64_MAX/1000+1 timeout");
+		CHECK(hakios_gpu_wait_fence(14u, (UINT64_MAX / NSEC_PER_USEC) + 1ull),
+		    "hakios_gpu_wait_fence(UINT64_MAX/1000+1) did not wrap/timeout prematurely");
+		if (thr2 != NULL) {
+			thread_deallocate(thr2);
+		}
+		adreno_gpu_irq_teardown(false);
+	}
+
+	adreno_gpu_kept = false;
+	adreno_core_ring.memory = adreno_core_scratch.memory = 0;
+	free(ring_mem);
+	free(scratch_mem);
+}
+
+/*
+ * 24. Frame-time-aware GPU governor (Wave 2 Item 6):
+ *     - Light frames (<= 4.2 ms) stay in high-efficiency <= 500 MHz band (vlvl <= 0x50) even with boost/moderate load
+ *     - Heavy Liquid Glass / App Library blur frames (> 5.0 ms) ramp within 1 frame up toward 902 MHz (idx 14, bw_idx=7)
+ *     - Smooth step-down once frame times fall <= 3.5 ms
+ *     - gpu_gov_note_frame_us() tracks peak frame_us and wakes governor immediately on > 5.0 ms
+ */
+static void
+gen8_gpu_gov_frame_time_aware(void)
+{
+	const uint32_t min_idx = 1u, cap = 14u; /* 160..902 MHz */
+	uint32_t wake_idx, boost_idx, eff_idx;
+	uint32_t down_ticks = 0, high_ticks = 0;
+
+	phone_gen8();
+	wake_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_WAKE_KHZ, GPU_GOV_WAKE_IDX);
+	boost_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_BOOST_KHZ, GPU_GOV_BOOST_IDX);
+	eff_idx = gpu_gov_idx_for_khz(adreno_gpu_profile, GPU_GOV_EFF_BAND_KHZ, GPU_GOV_EFF_BAND_IDX);
+	CHECK(eff_idx == 9u && boost_idx == 10u, "SM8850 Bin1 eff_idx=%u (500 MHz) boost_idx=%u (578 MHz)", eff_idx, boost_idx);
+
+	/* 1. Light frame (<= 4.2 ms) under moderate load + touch boost stays <= eff_idx (500 MHz) */
+	CHECK(gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
+	    55u, 55u, 3200u, 1u, true, false, true, false, &down_ticks, &high_ticks) == eff_idx,
+	    "light 3.2 ms frame at 55%% busy + boost stays in <=500 MHz efficiency band");
+
+	/* 2. Heavy blur frame (5.8 ms > 5.0 ms) from eff_idx ramps within 1 frame above boost_idx toward 902 MHz */
+	uint32_t t1 = gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
+	    55u, 45u, 5800u, 1u, true, false, false, false, &down_ticks, &high_ticks);
+	CHECK(t1 >= 11u && high_ticks == 1u, "first heavy 5.8 ms frame jumps immediately to >= idx 11 (got %u)", t1);
+	uint32_t t2 = gpu_gov_compute_target_ft(min_idx, cap, t1, wake_idx, boost_idx, eff_idx,
+	    60u, 55u, 6200u, 1u, true, false, false, false, &down_ticks, &high_ticks);
+	CHECK(t2 == cap, "second consecutive heavy frame reaches 902 MHz cap (%u)", t2);
+
+	/* 3. Extreme frame (>= 8.0 ms) jumps straight to cap on first tick */
+	high_ticks = 0;
+	CHECK(gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
+	    40u, 40u, 8200u, 1u, true, false, false, false, &down_ticks, &high_ticks) == cap,
+	    "extreme >=8.0 ms frame hits 902 MHz cap in 1 tick");
+
+	/* 4. Once frame times drop <= 3.5 ms at moderate load, step down smoothly after hysteresis */
+	down_ticks = 0;
+	high_ticks = 0;
+	for (unsigned i = 0; i < GPU_GOV_DOWN_HYST - 1u; i++) {
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap, 13u, wake_idx, boost_idx, eff_idx,
+		    35u, 35u, 2800u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 13u,
+		    "light frame holds during hysteresis tick %u", i + 1u);
+	}
+	CHECK(gpu_gov_compute_target_ft(min_idx, cap, 13u, wake_idx, boost_idx, eff_idx,
+	    35u, 35u, 2800u, 1u, true, false, false, false, &down_ticks, &high_ticks) == 12u,
+	    "light <=3.5 ms frame steps down smoothly after hysteresis");
+
+	/* 5. gpu_gov_note_frame_us() tracks peak and increments gpu_gov_kick on heavy frame */
+	gpu_gov_reset_frame_bucket();
+	os_atomic_store(&adreno_gpu_peak_frame_us, 0u, release);
+	os_atomic_store(&gpu_gov_running, 1u, release);
+	gen8_active_perf_idx = eff_idx;
+	gpu_gov_max_idx = cap;
+	uint32_t kicks_before = os_atomic_load(&gpu_gov_kick, acquire);
+	gpu_gov_note_frame_us_at(2400u, 10000ull);
+	CHECK(os_atomic_load(&gpu_gov_kick, acquire) == kicks_before &&
+	    os_atomic_load(&adreno_gpu_peak_frame_us, acquire) == 2400u,
+	    "light frame does not spuriously kick governor");
+	gpu_gov_note_frame_us_at(6100u, 20000ull);
+	CHECK(os_atomic_load(&gpu_gov_kick, acquire) == kicks_before + 1u &&
+	    os_atomic_load(&adreno_gpu_peak_frame_us, acquire) == 6100u,
+	    "heavy >5.0 ms single submission updates peak and kicks governor immediately");
+
+	/* 6. Multi-submit App Library blur frame (3 x 2.0 ms within 7 ms window = 6.0 ms -> triggers heavy burst!) */
+	gpu_gov_reset_frame_bucket();
+	os_atomic_store(&adreno_gpu_peak_frame_us, 0u, release);
+	kicks_before = os_atomic_load(&gpu_gov_kick, acquire);
+	gpu_gov_note_frame_us_at(2000u, 100000ull);
+	gpu_gov_note_frame_us_at(2000u, 102000ull);
+	CHECK(os_atomic_load(&gpu_gov_kick, acquire) == kicks_before &&
+	    os_atomic_load(&adreno_gpu_peak_frame_us, acquire) == 4000u,
+	    "2 x 2.0 ms (= 4.0 ms <= 4.2 ms) stays below heavy threshold (peak=%u)",
+	    os_atomic_load(&adreno_gpu_peak_frame_us, acquire));
+	gpu_gov_note_frame_us_at(2000u, 104000ull);
+	{
+		uint32_t acc_peak = os_atomic_load(&adreno_gpu_peak_frame_us, acquire);
+		uint32_t acc_target;
+
+		high_ticks = 0;
+		down_ticks = 0;
+		acc_target = gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
+		    50u, 45u, acc_peak, 3u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(acc_peak == 6000u && os_atomic_load(&gpu_gov_kick, acquire) == kicks_before + 1u &&
+		    acc_target >= 11u,
+		    "3 x 2.0 ms within 7 ms window accumulated to %u us, kicked gov, and ramped to idx %u",
+		    acc_peak, acc_target);
+	}
+
+	/* 7. Consecutive light 120 Hz frames (2.0 ms every 8.33 ms) start fresh buckets and stay <= 500 MHz */
+	gpu_gov_reset_frame_bucket();
+	os_atomic_store(&adreno_gpu_peak_frame_us, 0u, release);
+	kicks_before = os_atomic_load(&gpu_gov_kick, acquire);
+	gpu_gov_note_frame_us_at(2000u, 200000ull);
+	gpu_gov_note_frame_us_at(2000u, 208333ull);
+	gpu_gov_note_frame_us_at(2000u, 216666ull);
+	{
+		uint32_t light_peak = os_atomic_load(&adreno_gpu_peak_frame_us, acquire);
+		uint32_t light_target = gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
+		    55u, 55u, light_peak, 1u, true, false, true, false, &down_ticks, &high_ticks);
+
+		CHECK(light_peak == 2000u && os_atomic_load(&gpu_gov_kick, acquire) == kicks_before &&
+		    light_target == eff_idx,
+		    "consecutive light 120 Hz frames stayed at peak=%u us, zero kicks, target=%u (<=500 MHz)",
+		    light_peak, light_target);
+	}
+
+	/* 8. Real-time hakios_gpu_drain_times() drains retired scratch timestamps immediately into gpu_gov */
+	{
+		uint8_t scratch_page[4096];
+		volatile uint64_t *times = (volatile uint64_t *)(scratch_page + GPU_TIMES_AT);
+
+		bzero(scratch_page, sizeof(scratch_page));
+		adreno_core_scratch.memory = (vm_offset_t)scratch_page;
+		adreno_core_scratch.size = sizeof(scratch_page);
+		adreno_gpu_kept = true;
+		os_atomic_store(&gen8_preempt_on, false, release);
+		gpu_timed = 0;
+		gpu_gov_reset_frame_bucket();
+		os_atomic_store(&adreno_gpu_peak_frame_us, 0u, release);
+		kicks_before = os_atomic_load(&gpu_gov_kick, acquire);
+
+		/* Three retired 2.0 ms submissions (38,400 ticks each at 19.2 MHz) back-to-back within 6 ms */
+		const uint64_t t0 = 19200000ull; /* 1.000 s */
+		times[2 * 1 + 0] = t0;
+		times[2 * 1 + 1] = t0 + 38400ull;
+		times[2 * 2 + 0] = t0 + 38400ull;
+		times[2 * 2 + 1] = t0 + 76800ull;
+		times[2 * 3 + 0] = t0 + 76800ull;
+		times[2 * 3 + 1] = t0 + 115200ull;
+		*(volatile uint32_t *)(scratch_page + GPU_FENCE_AT) = 3u;
+
+		uint32_t drained = hakios_gpu_drain_times();
+		CHECK(drained == 3u && os_atomic_load(&adreno_gpu_peak_frame_us, acquire) == 6000u &&
+		    os_atomic_load(&gpu_gov_kick, acquire) == kicks_before + 1u,
+		    "hakios_gpu_drain_times drained %u submits -> peak=%u us and kicked gov immediately",
+		    drained, os_atomic_load(&adreno_gpu_peak_frame_us, acquire));
+		adreno_gpu_kept = false;
+		adreno_core_scratch.memory = 0;
+	}
+	/* 9. Wave 2.1: 10 fps idle frame (dsub=1, raw_busy=8, ewma_busy=8, frame_us=6000) must NOT ramp to 902 MHz
+	 *    and must step down smoothly toward min_idx; active 120 Hz heavy blur (dsub=2, raw_busy=45, frame_us=6000)
+	 *    MUST burst immediately toward 902 MHz!
+	 */
+	down_ticks = 0;
+	high_ticks = 0;
+	for (unsigned i = 0; i < GPU_GOV_DOWN_HYST - 1u; i++) {
+		uint32_t idle_t = gpu_gov_compute_target_ft(min_idx, cap, 12u, wake_idx, boost_idx, eff_idx,
+		    8u, 8u, 6000u, 1u, false, false, false, false, &down_ticks, &high_ticks);
+		CHECK(idle_t == 12u && high_ticks == 0u,
+		    "10 fps idle 6 ms frame does NOT ramp on tick %u (got idx %u)", i + 1u, idle_t);
+	}
+	{
+		uint32_t idle_step = gpu_gov_compute_target_ft(min_idx, cap, 12u, wake_idx, boost_idx, eff_idx,
+		    8u, 8u, 6000u, 1u, false, false, false, false, &down_ticks, &high_ticks);
+		CHECK(idle_step < 12u && high_ticks == 0u,
+		    "10 fps idle 6 ms frame steps down smoothly toward min_idx (12 -> %u)", idle_step);
+	}
+	down_ticks = 0;
+	high_ticks = 0;
+	{
+		uint32_t active_t1 = gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
+		    45u, 35u, 6000u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t active_t2 = gpu_gov_compute_target_ft(min_idx, cap, active_t1, wake_idx, boost_idx, eff_idx,
+		    50u, 45u, 6000u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(active_t1 >= 14u && active_t2 == cap,
+		    "active 120 Hz heavy blur (dsub=2, raw=45, frame=6000 us) bursts immediately (%u -> %u)",
+		    active_t1, active_t2);
+	}
+
+	/* 10. Wave 2.3: 1200 MHz heavy-burst cap (idx 18, bw_idx 11), <=500 MHz light efficiency band,
+	 *     160 MHz idle floor, and HAKIOS_PARAM_ACTIVITY_AGES query.
+	 */
+	{
+		const uint32_t cap1200 = (uint32_t)(adreno_gpu_profile->speed_count - 1u);
+		uint64_t ages_val = 0;
+
+		CHECK(cap1200 == 18u && adreno_gpu_profile->speeds[cap1200].khz == 1200000u &&
+		    gen8_bw_idx_for_khz(adreno_gpu_profile->speeds[cap1200].khz) == 11u,
+		    "SM8850 Bin1 top OPP is idx 18 (1200 MHz, bw_idx 11), got idx=%u khz=%u bw=%u",
+		    cap1200, adreno_gpu_profile->speeds[cap1200].khz,
+		    gen8_bw_idx_for_khz(adreno_gpu_profile->speeds[cap1200].khz));
+
+		/* Light <=4.2 ms frame stays strictly <=500 MHz even when cap is 1200 MHz */
+		down_ticks = 0;
+		high_ticks = 0;
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		    55u, 55u, 3800u, 1u, true, false, true, false, &down_ticks, &high_ticks) == eff_idx,
+		    "light 3.8 ms frame stays in <=500 MHz band even with 1200 MHz cap");
+
+		/* Idle still drops to 160 MHz (min_idx) */
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, cap1200, wake_idx, boost_idx, eff_idx,
+		    0u, 0u, 0u, 0u, false, true, false, false, &down_ticks, &high_ticks) == min_idx,
+		    "idle drops from 1200 MHz straight to 160 MHz floor");
+
+		/* Heavy >5.0 ms frame hits >= idx 14 (902 MHz) on tick 1 and 1200 MHz (idx 18) on tick 2 */
+		down_ticks = 0;
+		high_ticks = 0;
+		uint32_t b1 = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		    55u, 45u, 5800u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t b2 = gpu_gov_compute_target_ft(min_idx, cap1200, b1, wake_idx, boost_idx, eff_idx,
+		    65u, 55u, 6200u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(b1 == 14u && b2 == cap1200,
+		    "heavy 5.8-6.2 ms blur ramps idx 9 -> %u (>=902 MHz) -> %u (1200 MHz)", b1, b2);
+
+		/* Very heavy >=7.0 ms frame hits 1200 MHz cap in 1 tick */
+		down_ticks = 0;
+		high_ticks = 0;
+		uint32_t b_hi = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		    45u, 40u, 7100u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(b_hi == cap1200,
+		    "heavy >=7.0 ms frame jumps directly to 1200 MHz cap in 1 tick (got %u)", b_hi);
+
+		/* HAKIOS_PARAM_ACTIVITY_AGES selector returns weak fallback (~0ull) in standalone test */
+		CHECK(hakios_gpu_parameter(0x484b0001u, &ages_val) && ages_val == ~0ull,
+		    "HAKIOS_PARAM_ACTIVITY_AGES returns ~0ull in standalone test (got %#llx)",
+		    (unsigned long long)ages_val);
+	}
+	os_atomic_store(&gpu_gov_running, 0u, release);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3088,6 +3659,8 @@ main(int argc, char **argv)
 		{ "gen8_ifpc_xoclk_regs_and_counter_setup", gen8_ifpc_xoclk_regs_and_counter_setup },
 		{ "gen8_ifpc_hfi_order", gen8_ifpc_hfi_order },
 		{ "gen8_ifpc_sub517_transitional_pwr_state_and_wake", gen8_ifpc_sub517_transitional_pwr_state_and_wake },
+		{ "gen8_gpu_irq_wake_fallback_and_quiesce", gen8_gpu_irq_wake_fallback_and_quiesce },
+		{ "gen8_gpu_gov_frame_time_aware", gen8_gpu_gov_frame_time_aware },
 	};
 
 	if (argc < 2) {

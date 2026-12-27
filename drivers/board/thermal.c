@@ -326,6 +326,7 @@ static volatile uint32_t prime_park_reasons_mask;
 static volatile bool prime_parked;
 
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+extern bool hakios_bcl_avg_power_mw(int32_t *out_mw);
 #if !defined(FAKEKERNEL_H) && !defined(HAKIOS_MMIO_TEST)
 extern int get_preemption_level(void);
 #endif
@@ -580,9 +581,15 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		if (looks++ % 10 == 0) {
 			char degrees[16];
+			int32_t bcl_mw = 0;
 
-			say("thermal: hottest sensor %s C%s\n", tenths_text(t, degrees, sizeof(degrees)),
-			    mode >= 2 ? "" : " (thermal=1: looking only)");
+			if (hakios_bcl_avg_power_mw(&bcl_mw)) {
+				say("thermal: hottest sensor %s C, bcl %d mW%s\n", tenths_text(t, degrees, sizeof(degrees)),
+				    bcl_mw, mode >= 2 ? "" : " (thermal=1: looking only)");
+			} else {
+				say("thermal: hottest sensor %s C%s\n", tenths_text(t, degrees, sizeof(degrees)),
+				    mode >= 2 ? "" : " (thermal=1: looking only)");
+			}
 		}
 		assert_wait_timeout(&poke, THREAD_UNINT, period_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
