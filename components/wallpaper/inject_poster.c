@@ -24,6 +24,7 @@
  * Methods are found by name and checked by their type encoding; a build where they differ is left
  * alone and says so.
  */
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -33,6 +34,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -701,6 +703,15 @@ watchdogs_off_later(void *context)
  * Opt-out for A/B testing: boot-arg poster_idle_pause=0 or env POSTER_IDLE_PAUSE=0.
  */
 #define POSTER_MAX_LINKS               16u
+#define POSTER_MAX_DIRTY_LAYERS        64u
+#define POSTER_MAX_ROOT_LAYERS         24u
+#define POSTER_MAX_PR_DELEGATES        8u
+#define POSTER_MAX_DISPLAY_DELEGATES   16u
+#define POSTER_MAX_COALESCED_ENVS      8u
+#define POSTER_MAX_DEFERRED_TIMERS     16u
+#define POSTER_MAX_SNAP_CTRLS          8u
+#define POSTER_SNAP_MIN_INTERVAL_MS    15000u
+#define POSTER_TIMER_MAX_INTERVAL_S    5.0
 #define POSTER_MIN_INITIAL_DRAWS       4u
 #define POSTER_NON_METAL_GRACE_MS      4000u
 #define POSTER_METAL_INIT_MAX_MS       20000u
@@ -716,7 +727,12 @@ watchdogs_off_later(void *context)
 extern id objc_storeWeak(id *location, id obj);
 extern id objc_loadWeakRetained(id *location);
 extern void objc_destroyWeak(id *location);
+extern id objc_retain(id obj);
 extern void objc_release(id obj);
+
+struct poster_cgrect {
+	double x, y, w, h;
+};
 
 struct poster_link_entry {
 	id link;                /* ObjC runtime weak reference via objc_storeWeak/objc_loadWeakRetained */
@@ -725,8 +741,58 @@ struct poster_link_entry {
 };
 
 struct poster_release_buf {
-	id objs[POSTER_MAX_LINKS * 3u];
+	id objs[(POSTER_MAX_LINKS + POSTER_MAX_DIRTY_LAYERS + POSTER_MAX_ROOT_LAYERS + POSTER_MAX_COALESCED_ENVS + POSTER_MAX_DEFERRED_TIMERS + POSTER_MAX_SNAP_CTRLS) * 3u];
 	unsigned count;
+};
+
+typedef id (*poster_dl_create_fn)(id, SEL, id, SEL);
+typedef void (*poster_dl_add_fn)(id, SEL, id, id);
+typedef bool (*poster_dl_is_paused_fn)(id, SEL);
+typedef void (*poster_dl_set_paused_fn)(id, SEL, bool);
+typedef void (*poster_void_fn)(id, SEL);
+typedef void (*poster_rect_fn)(id, SEL, struct poster_cgrect);
+typedef id (*poster_id_fn)(id, SEL);
+typedef id (*poster_init_id_fn)(id, SEL, id);
+typedef void (*poster_set_id_fn)(id, SEL, id);
+typedef void (*poster_scene_fn)(id, SEL, id);
+typedef void (*poster_pr_update_fn)(id, SEL, id, id, id);
+typedef id (*poster_nstimer_block_fn)(id, SEL, double, bool, id);
+typedef void (^poster_timer_block_t)(id);
+
+struct poster_block_layout {
+	void *isa;
+	int flags;
+	int reserved;
+	void *invoke;
+	void *descriptor;
+};
+
+struct poster_deferred_timer {
+	poster_timer_block_t block;     /* Block_copy'd */
+	id timer;                       /* strong (objc_retain) */
+	void *descriptor;               /* static block descriptor pointer (unsigned) */
+	uintptr_t invoke_low;           /* lower 39 bits of invoke fn (PAC-independent) */
+};
+
+struct poster_pr_delegate_entry {
+	Class cls;
+	poster_pr_update_fn orig_update;
+	poster_set_id_fn orig_invalidate;
+};
+
+struct poster_display_delegate_entry {
+	Class cls;
+	poster_set_id_fn orig_display_layer;
+};
+
+struct poster_coalesced_env {
+	bool pending;
+	id delegate;            /* weak */
+	id renderer;            /* weak */
+	id env;                 /* strong */
+	id transition;          /* strong */
+	SEL selector;
+	poster_pr_update_fn orig;
 };
 
 static os_unfair_lock poster_lock = OS_UNFAIR_LOCK_INIT;
@@ -734,12 +800,37 @@ static os_unfair_lock poster_gpu_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock poster_timer_lock = OS_UNFAIR_LOCK_INIT;
 static struct poster_link_entry poster_links[POSTER_MAX_LINKS];
 static unsigned poster_link_count;
+static id poster_dirty_layers[POSTER_MAX_DIRTY_LAYERS];
+static unsigned poster_dirty_layer_count;
+static id poster_root_layers[POSTER_MAX_ROOT_LAYERS];
+static unsigned poster_root_layer_count;
+static struct poster_pr_delegate_entry poster_pr_delegates[POSTER_MAX_PR_DELEGATES];
+static unsigned poster_pr_delegate_count;
+static struct poster_display_delegate_entry poster_display_delegates[POSTER_MAX_DISPLAY_DELEGATES];
+static unsigned poster_display_delegate_count;
+static bool poster_pr_delegate_hooked;
+static bool poster_idle_active;
+static bool poster_saw_layer_display;
+static struct poster_coalesced_env poster_coalesced[POSTER_MAX_COALESCED_ENVS];
+static unsigned poster_coalesced_count;
+static struct poster_deferred_timer poster_deferred_timers[POSTER_MAX_DEFERRED_TIMERS];
+static unsigned poster_deferred_timer_count;
+static uint32_t poster_deferred_timer_count_atomic;
+static id poster_deferred_snap_ctrls[POSTER_MAX_SNAP_CTRLS];
+static unsigned poster_deferred_snap_ctrl_count;
+static uint32_t poster_deferred_snap_ctrl_count_atomic;
+static uint64_t poster_last_snap_kick_ms;
+static uint32_t poster_snap_skips;
+static bool poster_saw_nstimer;
+static uint32_t poster_timer_skips;
+static _Thread_local bool poster_in_nstimer_wrap;
 static bool poster_occluded;
 static bool poster_paused_by_us;
 static uint64_t poster_pause_gen;
 static bool poster_saw_metal_layer;
 static uint32_t poster_draws_done;
 static uint32_t poster_draw_skips;
+static uint32_t poster_env_skips;
 static uint64_t poster_init_ms;
 static uint64_t poster_wake_ms;
 static bool poster_first_dl_seen;
@@ -754,15 +845,7 @@ static bool poster_diag_logged;
 static char poster_diag_line[192];
 static uint32_t poster_transition_logs;
 static Class poster_metal_layer_cls;
-
-typedef id (*poster_dl_create_fn)(id, SEL, id, SEL);
-typedef void (*poster_dl_add_fn)(id, SEL, id, id);
-typedef bool (*poster_dl_is_paused_fn)(id, SEL);
-typedef void (*poster_dl_set_paused_fn)(id, SEL, bool);
-typedef void (*poster_void_fn)(id, SEL);
-typedef id (*poster_id_fn)(id, SEL);
-typedef void (*poster_set_id_fn)(id, SEL, id);
-typedef void (*poster_scene_fn)(id, SEL, id);
+static Class poster_pr_renderer_cls;
 
 static poster_dl_create_fn orig_dl_create;
 static poster_dl_create_fn orig_screen_dl_create;
@@ -773,12 +856,25 @@ static poster_void_fn orig_dl_invalidate;
 static poster_set_id_fn orig_metal_set_device;
 static poster_id_fn orig_next_drawable;
 static poster_void_fn orig_layer_display;
+static poster_void_fn orig_layer_set_needs_display;
+static poster_rect_fn orig_layer_set_needs_display_rect;
+static poster_set_id_fn orig_layer_set_delegate;
+static poster_void_fn orig_view_set_needs_display;
+static poster_rect_fn orig_view_set_needs_display_rect;
+static poster_void_fn orig_view_did_move_to_window;
 static poster_void_fn orig_metal_layer_display;
 static poster_void_fn orig_mtk_draw;
+static poster_init_id_fn orig_pr_init_with_delegate;
 static poster_scene_fn orig_pr_became_active;
 static poster_scene_fn orig_pr_resign_active;
 static poster_scene_fn orig_pr_enter_bg;
 static poster_scene_fn orig_pr_enter_fg;
+static poster_nstimer_block_fn orig_nstimer_scheduled_block;
+static poster_nstimer_block_fn orig_nstimer_timer_block;
+static poster_void_fn orig_nstimer_invalidate;
+static poster_void_fn orig_cftimer_invalidate;
+static poster_void_fn orig_snap_lock_kick;
+static poster_id_fn orig_pui_default_format;
 
 static const char *
 poster_prog_name(void)
@@ -808,11 +904,12 @@ poster_release_defer(struct poster_release_buf *buf, id obj)
 	if (obj == nil) {
 		return;
 	}
-	if (buf != NULL && buf->count < (POSTER_MAX_LINKS * 3u)) {
+	if (buf != NULL &&
+	    buf->count < ((POSTER_MAX_LINKS + POSTER_MAX_DIRTY_LAYERS + POSTER_MAX_ROOT_LAYERS + POSTER_MAX_COALESCED_ENVS + POSTER_MAX_DEFERRED_TIMERS + POSTER_MAX_SNAP_CTRLS) * 3u)) {
 		buf->objs[buf->count++] = obj;
 		return;
 	}
-	/* Should be unreachable given POSTER_MAX_LINKS bound; fall back safely. */
+	/* Should be unreachable given bounded slot counts; fall back safely. */
 	objc_release(obj);
 }
 
@@ -1139,11 +1236,375 @@ poster_update_timer_cadence(bool paused)
 struct poster_pause_batch {
 	poster_dl_set_paused_fn set_paused;
 	uint64_t gen;
+	bool should_pause;
 	id targets[POSTER_MAX_LINKS];
 	uint64_t link_gens[POSTER_MAX_LINKS];
 	bool states[POSTER_MAX_LINKS];
 	unsigned count;
 };
+
+static void
+poster_move_dirty_slot_locked(unsigned dst, unsigned src, struct poster_release_buf *rel)
+{
+	if (dst == src) {
+		return;
+	}
+	id live = objc_loadWeakRetained(&poster_dirty_layers[src]);
+
+	objc_destroyWeak(&poster_dirty_layers[src]);
+	objc_storeWeak(&poster_dirty_layers[dst], live);
+	poster_release_defer(rel, live);
+}
+
+static void
+poster_move_snap_slot_locked(unsigned dst, unsigned src, struct poster_release_buf *rel)
+{
+	if (dst == src) {
+		return;
+	}
+	id live = objc_loadWeakRetained(&poster_deferred_snap_ctrls[src]);
+
+	objc_destroyWeak(&poster_deferred_snap_ctrls[src]);
+	poster_deferred_snap_ctrls[dst] = nil;
+	objc_storeWeak(&poster_deferred_snap_ctrls[dst], live);
+	poster_release_defer(rel, live);
+}
+
+static bool
+poster_defer_snap_ctrl(id ctrl)
+{
+	struct poster_release_buf rel = { .count = 0 };
+	bool deferred = false;
+
+	if (ctrl == nil) {
+		return false;
+	}
+	os_unfair_lock_lock(&poster_lock);
+	unsigned i = 0;
+	bool found = false;
+
+	while (i < poster_deferred_snap_ctrl_count) {
+		id live = objc_loadWeakRetained(&poster_deferred_snap_ctrls[i]);
+		if (live == nil) {
+			unsigned last = --poster_deferred_snap_ctrl_count;
+			if (i < last) {
+				poster_move_snap_slot_locked(i, last, &rel);
+			} else {
+				objc_destroyWeak(&poster_deferred_snap_ctrls[i]);
+			}
+			continue;
+		}
+		if (live == ctrl) {
+			found = true;
+		}
+		poster_release_defer(&rel, live);
+		i++;
+	}
+	if (found) {
+		deferred = true;
+	} else if (poster_deferred_snap_ctrl_count < POSTER_MAX_SNAP_CTRLS) {
+		unsigned idx = poster_deferred_snap_ctrl_count++;
+		poster_deferred_snap_ctrls[idx] = nil;
+		objc_storeWeak(&poster_deferred_snap_ctrls[idx], ctrl);
+		deferred = true;
+	}
+	__atomic_store_n(&poster_deferred_snap_ctrl_count_atomic,
+	    poster_deferred_snap_ctrl_count, __ATOMIC_RELEASE);
+	os_unfair_lock_unlock(&poster_lock);
+	poster_release_flush(&rel);
+	return deferred;
+}
+
+static void
+poster_replay_deferred_snaps_main(void *ctx)
+{
+	(void)ctx;
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	uint64_t now = poster_now_ms();
+	id snap_replay[POSTER_MAX_SNAP_CTRLS];
+	unsigned snap_count = 0;
+
+	os_unfair_lock_lock(&poster_lock);
+	if (!__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_deferred_snap_ctrl_count > 0 &&
+	    (poster_last_snap_kick_ms == 0 ||
+	     (now >= poster_last_snap_kick_ms &&
+	      now - poster_last_snap_kick_ms >= POSTER_SNAP_MIN_INTERVAL_MS))) {
+		for (unsigned k = 0; k < poster_deferred_snap_ctrl_count && k < POSTER_MAX_SNAP_CTRLS; k++) {
+			id live = objc_loadWeakRetained(&poster_deferred_snap_ctrls[k]);
+			objc_destroyWeak(&poster_deferred_snap_ctrls[k]);
+			if (live != nil) {
+				snap_replay[snap_count++] = live;
+			}
+		}
+		poster_deferred_snap_ctrl_count = 0;
+		__atomic_store_n(&poster_deferred_snap_ctrl_count_atomic, 0u, __ATOMIC_RELEASE);
+	}
+	os_unfair_lock_unlock(&poster_lock);
+
+	SEL kick_sel = sel_registerName("_kickCaptureQueue");
+	for (unsigned k = 0; k < snap_count; k++) {
+		if (class_respondsToSelector(object_getClass(snap_replay[k]), kick_sel)) {
+			((poster_void_fn)objc_msgSend)(snap_replay[k], kick_sel);
+		}
+		objc_release(snap_replay[k]);
+	}
+}
+
+static void
+poster_move_root_slot_locked(unsigned dst, unsigned src, struct poster_release_buf *rel)
+{
+	if (dst == src) {
+		return;
+	}
+	id live = objc_loadWeakRetained(&poster_root_layers[src]);
+
+	objc_destroyWeak(&poster_root_layers[src]);
+	poster_root_layers[dst] = nil;
+	objc_storeWeak(&poster_root_layers[dst], live);
+	poster_release_defer(rel, live);
+}
+
+static void
+poster_move_coalesced_slot_locked(unsigned dst, unsigned src, struct poster_release_buf *rel)
+{
+	if (dst == src) {
+		return;
+	}
+	id live_del = objc_loadWeakRetained(&poster_coalesced[src].delegate);
+	id live_ren = objc_loadWeakRetained(&poster_coalesced[src].renderer);
+
+	objc_destroyWeak(&poster_coalesced[src].delegate);
+	objc_destroyWeak(&poster_coalesced[src].renderer);
+	poster_coalesced[dst].pending = poster_coalesced[src].pending;
+	poster_coalesced[dst].delegate = nil;
+	poster_coalesced[dst].renderer = nil;
+	objc_storeWeak(&poster_coalesced[dst].delegate, live_del);
+	objc_storeWeak(&poster_coalesced[dst].renderer, live_ren);
+	poster_coalesced[dst].env = poster_coalesced[src].env;
+	poster_coalesced[dst].transition = poster_coalesced[src].transition;
+	poster_coalesced[dst].selector = poster_coalesced[src].selector;
+	poster_coalesced[dst].orig = poster_coalesced[src].orig;
+	poster_coalesced[src].pending = false;
+	poster_coalesced[src].env = nil;
+	poster_coalesced[src].transition = nil;
+	poster_coalesced[src].selector = NULL;
+	poster_coalesced[src].orig = NULL;
+	poster_release_defer(rel, live_del);
+	poster_release_defer(rel, live_ren);
+}
+
+static void
+poster_clear_coalesced_slot_locked(unsigned idx, struct poster_release_buf *rel)
+{
+	poster_release_defer(rel, poster_coalesced[idx].env);
+	poster_release_defer(rel, poster_coalesced[idx].transition);
+	objc_destroyWeak(&poster_coalesced[idx].delegate);
+	objc_destroyWeak(&poster_coalesced[idx].renderer);
+	poster_coalesced[idx].pending = false;
+	poster_coalesced[idx].env = nil;
+	poster_coalesced[idx].transition = nil;
+	poster_coalesced[idx].selector = NULL;
+	poster_coalesced[idx].orig = NULL;
+}
+
+static void poster_try_hook_layer_delegate(Class cls);
+
+static void
+poster_register_root_layer(id layer)
+{
+	struct poster_release_buf rel = { .count = 0 };
+
+	if (layer == nil) {
+		return;
+	}
+	os_unfair_lock_lock(&poster_lock);
+	unsigned i = 0;
+	bool found = false;
+
+	while (i < poster_root_layer_count) {
+		id live = objc_loadWeakRetained(&poster_root_layers[i]);
+		if (live == nil) {
+			unsigned last = --poster_root_layer_count;
+			if (i < last) {
+				poster_move_root_slot_locked(i, last, &rel);
+			} else {
+				objc_destroyWeak(&poster_root_layers[i]);
+			}
+			continue;
+		}
+		if (live == layer) {
+			found = true;
+		}
+		poster_release_defer(&rel, live);
+		i++;
+	}
+	if (!found && poster_root_layer_count < POSTER_MAX_ROOT_LAYERS) {
+		unsigned idx = poster_root_layer_count++;
+		poster_root_layers[idx] = nil;
+		objc_storeWeak(&poster_root_layers[idx], layer);
+	}
+	os_unfair_lock_unlock(&poster_lock);
+	poster_release_flush(&rel);
+}
+
+static void
+poster_scan_layer_delegates(id layer, unsigned depth)
+{
+	if (layer == nil || depth > 5u) {
+		return;
+	}
+	id del = send(layer, "delegate");
+	if (del != nil) {
+		poster_try_hook_layer_delegate(object_getClass(del));
+	}
+	id sublayers = send(layer, "sublayers");
+	if (sublayers != nil && CFGetTypeID((CFTypeRef)sublayers) == CFArrayGetTypeID()) {
+		CFIndex n = CFArrayGetCount((CFArrayRef)sublayers);
+		if (n > 32) {
+			n = 32;
+		}
+		for (CFIndex i = 0; i < n; i++) {
+			id child = (id)CFArrayGetValueAtIndex((CFArrayRef)sublayers, i);
+			poster_scan_layer_delegates(child, depth + 1u);
+		}
+	}
+}
+
+/*
+ * Record a PRRenderer's background/foreground/floating/overlay container layers as wallpaper roots
+ * and discover any CALayerDelegate subclasses implementing -displayLayer: (main thread only).
+ */
+static void
+poster_register_renderer_roots(id renderer)
+{
+	static const char *const view_sels[4] = {
+		"backgroundView",
+		"foregroundView",
+		"floatingView",
+		"contentOverlayView",
+	};
+
+	if (renderer == nil || !pthread_main_np()) {
+		return;
+	}
+	for (unsigned i = 0; i < 4u; i++) {
+		id view = send(renderer, view_sels[i]);
+		if (view != nil) {
+			id layer = send(view, "layer");
+			if (layer != nil) {
+				poster_register_root_layer(layer);
+				poster_scan_layer_delegates(layer, 0u);
+			}
+		}
+	}
+}
+
+/*
+ * True if layer belongs to a registered PRRenderer wallpaper container subtree (or is a
+ * CAMetalLayer when no PRRenderer roots have registered yet). Prevents suppressing unrelated
+ * non-wallpaper layers outside the poster's rendering views.
+ */
+static bool
+poster_is_wallpaper_layer(id layer)
+{
+	if (layer == nil) {
+		return false;
+	}
+
+	id roots[POSTER_MAX_ROOT_LAYERS];
+	unsigned nroots = 0;
+
+	os_unfair_lock_lock(&poster_lock);
+	for (unsigned i = 0; i < poster_root_layer_count && i < POSTER_MAX_ROOT_LAYERS; i++) {
+		id live = objc_loadWeakRetained(&poster_root_layers[i]);
+		if (live != nil) {
+			roots[nroots++] = live;
+		}
+	}
+	os_unfair_lock_unlock(&poster_lock);
+
+	bool matched = false;
+	if (nroots > 0) {
+		SEL super_sel = sel_registerName("superlayer");
+		id cur = layer;
+
+		for (unsigned depth = 0; depth < 16u && cur != nil && !matched; depth++) {
+			for (unsigned i = 0; i < nroots; i++) {
+				if (cur == roots[i]) {
+					matched = true;
+					break;
+				}
+			}
+			if (matched || !class_respondsToSelector(object_getClass(cur), super_sel)) {
+				break;
+			}
+			cur = ((id (*)(id, SEL))objc_msgSend)(cur, super_sel);
+		}
+	} else {
+		Class metal_cls = __atomic_load_n(&poster_metal_layer_cls, __ATOMIC_ACQUIRE);
+		if (metal_cls != Nil && poster_is_kind_of(layer, metal_cls)) {
+			matched = true;
+		}
+	}
+	for (unsigned i = 0; i < nroots; i++) {
+		objc_release(roots[i]);
+	}
+	return matched;
+}
+
+/*
+ * Record a CALayer that requested -display / -setNeedsDisplay* while paused.
+ * Returns true ONLY if the pause is still active AND the layer is tracked in poster_dirty_layers[]
+ * for guaranteed replay on resume; if the bounded dirty list is full (or pause raced off), returns
+ * false so the caller forwards to orig rather than leaving an unrecorded layer permanently stale.
+ */
+static bool
+poster_record_dirty_layer(id layer)
+{
+	struct poster_release_buf rel = { .count = 0 };
+	bool suppressed = false;
+
+	if (layer == nil) {
+		return false;
+	}
+	os_unfair_lock_lock(&poster_lock);
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+		unsigned i = 0;
+		bool found = false;
+
+		while (i < poster_dirty_layer_count) {
+			id live = objc_loadWeakRetained(&poster_dirty_layers[i]);
+			if (live == nil) {
+				unsigned last = --poster_dirty_layer_count;
+				if (i < last) {
+					poster_move_dirty_slot_locked(i, last, &rel);
+				} else {
+					objc_destroyWeak(&poster_dirty_layers[i]);
+				}
+				continue;
+			}
+			if (live == layer) {
+				found = true;
+			}
+			poster_release_defer(&rel, live);
+			i++;
+		}
+		if (found) {
+			suppressed = true;
+		} else if (poster_dirty_layer_count < POSTER_MAX_DIRTY_LAYERS) {
+			unsigned idx = poster_dirty_layer_count++;
+			poster_dirty_layers[idx] = nil;
+			objc_storeWeak(&poster_dirty_layers[idx], layer);
+			suppressed = true;
+		}
+	}
+	os_unfair_lock_unlock(&poster_lock);
+	poster_release_flush(&rel);
+	return suppressed;
+}
 
 static void
 poster_apply_pause_main(void *ctx)
@@ -1156,6 +1617,22 @@ poster_apply_pause_main(void *ctx)
 	bool live_app_paused[POSTER_MAX_LINKS];
 	uint64_t live_gens[POSTER_MAX_LINKS];
 	unsigned live_count = 0;
+	struct {
+		id delegate;
+		id renderer;
+		id env;
+		id transition;
+		SEL selector;
+		poster_pr_update_fn orig;
+	} env_replay[POSTER_MAX_COALESCED_ENVS];
+	unsigned env_replay_count = 0;
+	id dirty_replay[POSTER_MAX_DIRTY_LAYERS];
+	unsigned dirty_count = 0;
+	struct poster_deferred_timer timer_replay[POSTER_MAX_DEFERRED_TIMERS];
+	unsigned timer_replay_count = 0;
+	id snap_replay[POSTER_MAX_SNAP_CTRLS];
+	unsigned snap_replay_count = 0;
+	uint64_t now = poster_now_ms();
 
 	memset(eligible, 0, sizeof(eligible));
 
@@ -1182,15 +1659,117 @@ poster_apply_pause_main(void *ctx)
 				}
 			}
 		}
+		if (!batch->should_pause && !__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+			for (unsigned k = 0; k < poster_coalesced_count && k < POSTER_MAX_COALESCED_ENVS; k++) {
+				id r_del = objc_loadWeakRetained(&poster_coalesced[k].delegate);
+				id r_ren = objc_loadWeakRetained(&poster_coalesced[k].renderer);
+				id r_env = poster_coalesced[k].env;
+				id r_trn = poster_coalesced[k].transition;
+				SEL r_sel = poster_coalesced[k].selector;
+				poster_pr_update_fn r_orig = poster_coalesced[k].orig;
+
+				objc_destroyWeak(&poster_coalesced[k].delegate);
+				objc_destroyWeak(&poster_coalesced[k].renderer);
+				poster_coalesced[k].env = nil;
+				poster_coalesced[k].transition = nil;
+				poster_coalesced[k].selector = NULL;
+				poster_coalesced[k].orig = NULL;
+				poster_coalesced[k].pending = false;
+
+				if (r_del != nil && r_ren != nil && r_orig != NULL) {
+					env_replay[env_replay_count].delegate = r_del;
+					env_replay[env_replay_count].renderer = r_ren;
+					env_replay[env_replay_count].env = r_env;
+					env_replay[env_replay_count].transition = r_trn;
+					env_replay[env_replay_count].selector = r_sel;
+					env_replay[env_replay_count].orig = r_orig;
+					env_replay_count++;
+				} else {
+					poster_release_defer(&rel, r_del);
+					poster_release_defer(&rel, r_ren);
+					poster_release_defer(&rel, r_env);
+					poster_release_defer(&rel, r_trn);
+				}
+			}
+			poster_coalesced_count = 0;
+			for (unsigned k = 0; k < poster_dirty_layer_count && k < POSTER_MAX_DIRTY_LAYERS; k++) {
+				id live = objc_loadWeakRetained(&poster_dirty_layers[k]);
+				objc_destroyWeak(&poster_dirty_layers[k]);
+				if (live != nil) {
+					dirty_replay[dirty_count++] = live;
+				}
+			}
+			poster_dirty_layer_count = 0;
+			for (unsigned k = 0; k < poster_deferred_timer_count && k < POSTER_MAX_DEFERRED_TIMERS; k++) {
+				timer_replay[timer_replay_count++] = poster_deferred_timers[k];
+				memset(&poster_deferred_timers[k], 0, sizeof(poster_deferred_timers[k]));
+			}
+			poster_deferred_timer_count = 0;
+			__atomic_store_n(&poster_deferred_timer_count_atomic, 0u, __ATOMIC_RELEASE);
+			if (poster_deferred_snap_ctrl_count > 0 &&
+			    (poster_last_snap_kick_ms == 0 ||
+			     (now >= poster_last_snap_kick_ms &&
+			      now - poster_last_snap_kick_ms >= POSTER_SNAP_MIN_INTERVAL_MS))) {
+				for (unsigned k = 0; k < poster_deferred_snap_ctrl_count && k < POSTER_MAX_SNAP_CTRLS; k++) {
+					id live = objc_loadWeakRetained(&poster_deferred_snap_ctrls[k]);
+					objc_destroyWeak(&poster_deferred_snap_ctrls[k]);
+					if (live != nil) {
+						snap_replay[snap_replay_count++] = live;
+					}
+				}
+				poster_deferred_snap_ctrl_count = 0;
+				__atomic_store_n(&poster_deferred_snap_ctrl_count_atomic, 0u, __ATOMIC_RELEASE);
+			}
+		}
 	}
 	os_unfair_lock_unlock(&poster_lock);
 	poster_release_flush(&rel);
 
 	for (unsigned i = 0; i < batch->count && i < POSTER_MAX_LINKS; i++) {
-		if (eligible[i]) {
+		if (eligible[i] && batch->set_paused != NULL) {
 			batch->set_paused(batch->targets[i], sel, batch->states[i]);
 		}
 		objc_release(batch->targets[i]);
+	}
+	for (unsigned k = 0; k < env_replay_count; k++) {
+		env_replay[k].orig(env_replay[k].delegate, env_replay[k].selector,
+		    env_replay[k].renderer, env_replay[k].env, env_replay[k].transition);
+		objc_release(env_replay[k].delegate);
+		objc_release(env_replay[k].renderer);
+		if (env_replay[k].env != nil) {
+			objc_release(env_replay[k].env);
+		}
+		if (env_replay[k].transition != nil) {
+			objc_release(env_replay[k].transition);
+		}
+	}
+	if (dirty_count > 0) {
+		poster_void_fn orig_snd = __atomic_load_n(&orig_layer_set_needs_display, __ATOMIC_ACQUIRE);
+		SEL snd_sel = sel_registerName("setNeedsDisplay");
+		for (unsigned k = 0; k < dirty_count; k++) {
+			if (orig_snd != NULL) {
+				orig_snd(dirty_replay[k], snd_sel);
+			}
+			objc_release(dirty_replay[k]);
+		}
+	}
+	for (unsigned k = 0; k < timer_replay_count; k++) {
+		if (timer_replay[k].block != NULL) {
+			timer_replay[k].block(timer_replay[k].timer);
+			Block_release(timer_replay[k].block);
+		}
+		if (timer_replay[k].timer != nil) {
+			objc_release(timer_replay[k].timer);
+		}
+	}
+	if (snap_replay_count > 0) {
+		SEL kick_sel = sel_registerName("_kickCaptureQueue");
+		for (unsigned k = 0; k < snap_replay_count; k++) {
+			if (class_respondsToSelector(object_getClass(snap_replay[k]), kick_sel)) {
+				((poster_void_fn)objc_msgSend)(snap_replay[k], kick_sel);
+			}
+			objc_release(snap_replay[k]);
+		}
 	}
 	free(batch);
 }
@@ -1203,14 +1782,14 @@ poster_apply_pause(bool should_pause, const char *reason)
 	struct poster_release_buf rel = { .count = 0 };
 	unsigned n = 0, total_links = 0;
 	bool changed = false;
+	bool need_resume_flush = false;
 
-	if (set_paused != NULL) {
-		batch = (struct poster_pause_batch *)calloc(1, sizeof(*batch));
-		if (batch == NULL) {
-			return;
-		}
-		batch->set_paused = set_paused;
+	batch = (struct poster_pause_batch *)calloc(1, sizeof(*batch));
+	if (batch == NULL) {
+		return;
 	}
+	batch->set_paused = set_paused;
+	batch->should_pause = should_pause;
 
 	os_unfair_lock_lock(&poster_lock);
 	poster_prune_links_locked(&rel);
@@ -1219,8 +1798,8 @@ poster_apply_pause(bool should_pause, const char *reason)
 		__atomic_store_n(&poster_paused_by_us, should_pause, __ATOMIC_RELEASE);
 		uint64_t gen = __atomic_add_fetch(&poster_pause_gen, 1u, __ATOMIC_RELEASE);
 		changed = true;
-		if (batch != NULL) {
-			batch->gen = gen;
+		batch->gen = gen;
+		if (set_paused != NULL) {
 			for (unsigned i = 0; i < poster_link_count && n < POSTER_MAX_LINKS; i++) {
 				if (!should_pause && poster_links[i].app_paused) {
 					continue;
@@ -1235,6 +1814,11 @@ poster_apply_pause(bool should_pause, const char *reason)
 			}
 			batch->count = n;
 		}
+		if (!should_pause &&
+		    (poster_coalesced_count > 0 || poster_dirty_layer_count > 0 ||
+		     poster_deferred_timer_count > 0 || poster_deferred_snap_ctrl_count > 0)) {
+			need_resume_flush = true;
+		}
 	}
 	os_unfair_lock_unlock(&poster_lock);
 	poster_release_flush(&rel);
@@ -1247,24 +1831,25 @@ poster_apply_pause(bool should_pause, const char *reason)
 		}
 		if (reason != NULL &&
 		    __atomic_fetch_add(&poster_transition_logs, 1u, __ATOMIC_RELAXED) < 16u) {
-			char line[192];
+			char line[256];
 			snprintf(line, sizeof(line),
-			    "hakios: PosterIdle[%s]: %s %u/%u CADisplayLink(s) (%s, draws=%u, skips=%u)\n",
+			    "hakios: PosterIdle[%s]: %s %u/%u CADisplayLink(s) (%s, draws=%u, skips=%u, env=%u, tmr=%u, snap=%u)\n",
 			    poster_prog_name(), should_pause ? "paused" : "resumed", n, total_links, reason,
 			    __atomic_load_n(&poster_draws_done, __ATOMIC_RELAXED),
-			    __atomic_load_n(&poster_draw_skips, __ATOMIC_RELAXED));
+			    __atomic_load_n(&poster_draw_skips, __ATOMIC_RELAXED),
+			    __atomic_load_n(&poster_env_skips, __ATOMIC_RELAXED),
+			    __atomic_load_n(&poster_timer_skips, __ATOMIC_RELAXED),
+			    __atomic_load_n(&poster_snap_skips, __ATOMIC_RELAXED));
 			say(line);
 		}
 	}
-	if (batch != NULL) {
-		if (changed && n > 0) {
-			dispatch_async_f(dispatch_get_main_queue(), batch, poster_apply_pause_main);
-		} else {
-			for (unsigned i = 0; i < n; i++) {
-				objc_release(batch->targets[i]);
-			}
-			free(batch);
+	if (changed && (n > 0 || need_resume_flush)) {
+		dispatch_async_f(dispatch_get_main_queue(), batch, poster_apply_pause_main);
+	} else {
+		for (unsigned i = 0; i < n; i++) {
+			objc_release(batch->targets[i]);
 		}
+		free(batch);
 	}
 }
 
@@ -1353,11 +1938,55 @@ poster_next_drawable(id self, SEL selector)
 }
 
 /*
- * Generic -[CALayer display] gate for CAMetalLayer instances:
- * Intercepts setNeedsDisplay -> -[CALayer display] BEFORE delegate -[... displayLayer:] runs,
- * eliminating per-frame CPU setup (e.g. parallax/environment timer updates) and GPU submits
- * while preserving the existing CAMetalLayer IOSurface visually intact.
+ * Generic -[CALayer display] gate for ALL CALayer instances (Metal and non-Metal):
+ * Intercepts -display once poster_initial_ready() and poster_paused_by_us are true,
+ * recording the layer as dirty for a single clean refresh on resume and eliminating
+ * per-frame CPU backing-store / Metal setup while keeping existing contents visually intact.
  */
+static void
+poster_snap_lock_kick(id self, SEL selector)
+{
+	uint64_t now = poster_now_ms();
+
+	if (poster_initial_ready(now)) {
+		bool paused = __atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE);
+		uint64_t last_kick = __atomic_load_n(&poster_last_snap_kick_ms, __ATOMIC_ACQUIRE);
+		bool cooled = (last_kick == 0 ||
+		    (now >= last_kick && (now - last_kick) >= POSTER_SNAP_MIN_INTERVAL_MS));
+
+		if ((paused || !cooled) && poster_defer_snap_ctrl(self)) {
+			uint32_t skips = __atomic_add_fetch(&poster_snap_skips, 1u, __ATOMIC_RELAXED);
+			if (skips == 1u) {
+				poster_log_once_suppress("PUIPosterSnapshotCaptureController _lock_kickCaptureQueue");
+			}
+			return;
+		}
+		__atomic_store_n(&poster_last_snap_kick_ms, now, __ATOMIC_RELEASE);
+	}
+	__atomic_load_n(&orig_snap_lock_kick, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+/*
+ * Generic +[PUIImageOnDiskFormat defaultFormat] override:
+ * PosterUIFoundation defaults to +defaultATX (ASTC 4x4), which invokes libate.dylib
+ * multi-threaded CPU texture compression across all cores for every 1242x2688 poster
+ * snapshot. Returning the framework's built-in +png format preserves alpha (floating
+ * layers) and decodes natively via CGImageSource without CPU ASTC storms.
+ */
+static id
+poster_pui_default_format(id self, SEL selector)
+{
+	SEL png_sel = sel_registerName("png");
+
+	if (self != nil && class_respondsToSelector(object_getClass(self), png_sel)) {
+		id fmt = ((poster_id_fn)objc_msgSend)(self, png_sel);
+		if (fmt != nil) {
+			return fmt;
+		}
+	}
+	return __atomic_load_n(&orig_pui_default_format, __ATOMIC_ACQUIRE)(self, selector);
+}
+
 static void
 poster_layer_display(id self, SEL selector)
 {
@@ -1365,8 +1994,12 @@ poster_layer_display(id self, SEL selector)
 
 	if (metal_cls != Nil && poster_is_kind_of(self, metal_cls)) {
 		__atomic_store_n(&poster_saw_metal_layer, true, __ATOMIC_RELEASE);
-		if (__atomic_load_n(&poster_draws_done, __ATOMIC_ACQUIRE) >= POSTER_MIN_INITIAL_DRAWS &&
-		    __atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+	}
+	if (poster_is_wallpaper_layer(self)) {
+		__atomic_store_n(&poster_saw_layer_display, true, __ATOMIC_RELEASE);
+		if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+		    poster_initial_ready(poster_now_ms()) &&
+		    poster_record_dirty_layer(self)) {
 			uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
 			if (skips == 1u) {
 				poster_log_once_suppress("CALayer display");
@@ -1377,12 +2010,51 @@ poster_layer_display(id self, SEL selector)
 	__atomic_load_n(&orig_layer_display, __ATOMIC_ACQUIRE)(self, selector);
 }
 
+/*
+ * Generic -[CALayer setNeedsDisplay] / -[CALayer setNeedsDisplayInRect:] gates:
+ * While paused (after initial wallpaper frames have rendered), marks wallpaper layers dirty
+ * in a bounded weak-ref list and skips scheduling CoreAnimation CPU CABackingStore rasterization,
+ * preserving the existing backing contents visually intact until a single clean refresh on resume.
+ */
+static void
+poster_layer_set_needs_display(id self, SEL selector)
+{
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms()) &&
+	    poster_is_wallpaper_layer(self) &&
+	    poster_record_dirty_layer(self)) {
+		uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
+		if (skips == 1u) {
+			poster_log_once_suppress("CALayer setNeedsDisplay");
+		}
+		return;
+	}
+	__atomic_load_n(&orig_layer_set_needs_display, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+static void
+poster_layer_set_needs_display_rect(id self, SEL selector, struct poster_cgrect rect)
+{
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms()) &&
+	    poster_is_wallpaper_layer(self) &&
+	    poster_record_dirty_layer(self)) {
+		uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
+		if (skips == 1u) {
+			poster_log_once_suppress("CALayer setNeedsDisplayInRect");
+		}
+		return;
+	}
+	__atomic_load_n(&orig_layer_set_needs_display_rect, __ATOMIC_ACQUIRE)(self, selector, rect);
+}
+
 static void
 poster_metal_layer_display(id self, SEL selector)
 {
 	__atomic_store_n(&poster_saw_metal_layer, true, __ATOMIC_RELEASE);
-	if (__atomic_load_n(&poster_draws_done, __ATOMIC_ACQUIRE) >= POSTER_MIN_INITIAL_DRAWS &&
-	    __atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms()) &&
+	    poster_record_dirty_layer(self)) {
 		uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
 		if (skips == 1u) {
 			poster_log_once_suppress("CAMetalLayer display");
@@ -1390,6 +2062,386 @@ poster_metal_layer_display(id self, SEL selector)
 		return;
 	}
 	__atomic_load_n(&orig_metal_layer_display, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+/*
+ * Generic CALayerDelegate -displayLayer: dynamic gate (zero hardcoded poster class names):
+ * QuartzCore's C++ CA::Layer::display_() calls -[delegate displayLayer:layer] directly,
+ * bypassing ObjC -[CALayer display] on standard CALayer/CAMetalLayer classes. Discovering
+ * any delegate implementing -displayLayer: via -[CALayer setDelegate:], -[UIView didMoveToWindow],
+ * and PRRenderer subtree scans lets us gate custom Metal/IOSurface/vImage redraw delegates
+ * cleanly across all PosterKit extensions while recording the layer dirty for resume.
+ */
+static poster_set_id_fn
+poster_find_display_delegate_orig(id obj)
+{
+	poster_set_id_fn orig = NULL;
+
+	os_unfair_lock_lock(&poster_lock);
+	for (Class c = object_getClass(obj); c != Nil && orig == NULL; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < poster_display_delegate_count; i++) {
+			if (poster_display_delegates[i].cls == c) {
+				orig = poster_display_delegates[i].orig_display_layer;
+				break;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&poster_lock);
+	return orig;
+}
+
+static void
+poster_layer_delegate_display_layer(id self, SEL selector, id layer)
+{
+	poster_set_id_fn orig = poster_find_display_delegate_orig(self);
+
+	if (orig == NULL) {
+		return;
+	}
+	__atomic_store_n(&poster_saw_layer_display, true, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms()) &&
+	    poster_is_wallpaper_layer(layer) &&
+	    poster_record_dirty_layer(layer)) {
+		uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
+		if (skips == 1u) {
+			poster_log_once_suppress("CALayerDelegate displayLayer:");
+		}
+		return;
+	}
+	orig(self, selector, layer);
+}
+
+static void
+poster_try_hook_layer_delegate(Class cls)
+{
+	SEL sel = sel_registerName("displayLayer:");
+	char types[48];
+
+	if (cls == Nil) {
+		return;
+	}
+	Method m = class_getInstanceMethod(cls, sel);
+	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "v@:@") != 0) {
+		return;
+	}
+	Class owner = cls;
+	while (class_getSuperclass(owner) != Nil &&
+	    class_getInstanceMethod(class_getSuperclass(owner), sel) == m) {
+		owner = class_getSuperclass(owner);
+	}
+	if (strcmp(class_getName(owner), "UIView") == 0) {
+		return;
+	}
+
+	bool installed = false;
+	os_unfair_lock_lock(&poster_lock);
+	for (unsigned i = 0; i < poster_display_delegate_count; i++) {
+		if (poster_display_delegates[i].cls == owner) {
+			os_unfair_lock_unlock(&poster_lock);
+			return;
+		}
+	}
+	if (method_getImplementation(m) != (IMP)poster_layer_delegate_display_layer &&
+	    poster_display_delegate_count < POSTER_MAX_DISPLAY_DELEGATES) {
+		struct poster_display_delegate_entry *e = &poster_display_delegates[poster_display_delegate_count++];
+		e->cls = owner;
+		e->orig_display_layer = (poster_set_id_fn)method_getImplementation(m);
+		method_setImplementation(m, (IMP)poster_layer_delegate_display_layer);
+		installed = true;
+	}
+	os_unfair_lock_unlock(&poster_lock);
+
+	if (installed) {
+		char line[224];
+		snprintf(line, sizeof(line),
+		    "hakios: PosterIdle[%s]: hooked CALayerDelegate %s displayLayer:\n",
+		    poster_prog_name(), class_getName(owner));
+		say(line);
+	}
+}
+
+static void
+poster_layer_set_delegate(id self, SEL selector, id delegate)
+{
+	if (delegate != nil) {
+		poster_try_hook_layer_delegate(object_getClass(delegate));
+	}
+	__atomic_load_n(&orig_layer_set_delegate, __ATOMIC_ACQUIRE)(self, selector, delegate);
+}
+
+static void
+poster_view_did_move_to_window(id self, SEL selector)
+{
+	poster_try_hook_layer_delegate(object_getClass(self));
+	__atomic_load_n(&orig_view_did_move_to_window, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+static void
+poster_view_set_needs_display(id self, SEL selector)
+{
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms())) {
+		id layer = send(self, "layer");
+		if (poster_is_wallpaper_layer(layer) && poster_record_dirty_layer(layer)) {
+			uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
+			if (skips == 1u) {
+				poster_log_once_suppress("UIView setNeedsDisplay");
+			}
+			return;
+		}
+	}
+	__atomic_load_n(&orig_view_set_needs_display, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+static void
+poster_view_set_needs_display_rect(id self, SEL selector, struct poster_cgrect rect)
+{
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms())) {
+		id layer = send(self, "layer");
+		if (poster_is_wallpaper_layer(layer) && poster_record_dirty_layer(layer)) {
+			uint32_t skips = __atomic_add_fetch(&poster_draw_skips, 1u, __ATOMIC_RELAXED);
+			if (skips == 1u) {
+				poster_log_once_suppress("UIView setNeedsDisplayInRect");
+			}
+			return;
+		}
+	}
+	__atomic_load_n(&orig_view_set_needs_display_rect, __ATOMIC_ACQUIRE)(self, selector, rect);
+}
+
+/*
+ * Generic PRRenderingDelegate environment-update coalescer (zero hardcoded class names or addresses):
+ * Discovers any PRRenderingDelegate class dynamically via -[PRRenderer initWithDelegate:] and
+ * swizzles -[... renderer:didUpdateEnvironment:withTransition:] (v@:@@@, passive PRPosterTransition
+ * with no completion block). While paused (scroll-suspend / occluded / idle-3s) after initial frames,
+ * coalesces rapid SpringBoard environment updates to the single latest (renderer, env, transition)
+ * and replays it once on the main queue on resume — eliminating multi-thread vImage/IOSurface
+ * re-rasterization bursts during 120 Hz App Library and Home Screen scrolling.
+ */
+static poster_pr_update_fn
+poster_find_delegate_update_orig(id obj)
+{
+	poster_pr_update_fn orig = NULL;
+
+	os_unfair_lock_lock(&poster_lock);
+	for (Class c = object_getClass(obj); c != Nil && orig == NULL; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < poster_pr_delegate_count; i++) {
+			if (poster_pr_delegates[i].cls == c) {
+				orig = poster_pr_delegates[i].orig_update;
+				break;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&poster_lock);
+	return orig;
+}
+
+static poster_set_id_fn
+poster_find_delegate_invalidate_orig(id obj)
+{
+	poster_set_id_fn orig = NULL;
+
+	os_unfair_lock_lock(&poster_lock);
+	for (Class c = object_getClass(obj); c != Nil && orig == NULL; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < poster_pr_delegate_count; i++) {
+			if (poster_pr_delegates[i].cls == c) {
+				orig = poster_pr_delegates[i].orig_invalidate;
+				break;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&poster_lock);
+	return orig;
+}
+
+static void
+poster_delegate_did_update(id self, SEL selector, id renderer, id env, id transition)
+{
+	poster_pr_update_fn orig = poster_find_delegate_update_orig(self);
+
+	if (orig == NULL) {
+		return;
+	}
+	Class pr_cls = __atomic_load_n(&poster_pr_renderer_cls, __ATOMIC_ACQUIRE);
+	bool is_wallpaper_renderer = (pr_cls != Nil && poster_is_kind_of(renderer, pr_cls));
+	if (is_wallpaper_renderer) {
+		poster_register_renderer_roots(renderer);
+	}
+	if (is_wallpaper_renderer &&
+	    __atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+	    poster_initial_ready(poster_now_ms())) {
+		struct poster_release_buf rel = { .count = 0 };
+		bool coalesced = false;
+
+		os_unfair_lock_lock(&poster_lock);
+		if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+			unsigned i = 0;
+			int match = -1;
+
+			while (i < poster_coalesced_count) {
+				id live_del = objc_loadWeakRetained(&poster_coalesced[i].delegate);
+				id live_ren = objc_loadWeakRetained(&poster_coalesced[i].renderer);
+				if (live_del == nil || live_ren == nil) {
+					poster_release_defer(&rel, live_del);
+					poster_release_defer(&rel, live_ren);
+					poster_clear_coalesced_slot_locked(i, &rel);
+					unsigned last = --poster_coalesced_count;
+					if (i < last) {
+						poster_move_coalesced_slot_locked(i, last, &rel);
+					}
+					continue;
+				}
+				if (live_del == self && live_ren == renderer) {
+					match = (int)i;
+				}
+				poster_release_defer(&rel, live_del);
+				poster_release_defer(&rel, live_ren);
+				i++;
+			}
+			if (match >= 0) {
+				struct poster_coalesced_env *slot = &poster_coalesced[(unsigned)match];
+				poster_release_defer(&rel, slot->env);
+				poster_release_defer(&rel, slot->transition);
+				slot->env = (env != nil) ? objc_retain(env) : nil;
+				slot->transition = (transition != nil) ? objc_retain(transition) : nil;
+				slot->selector = selector;
+				slot->orig = orig;
+				slot->pending = true;
+				coalesced = true;
+			} else if (poster_coalesced_count < POSTER_MAX_COALESCED_ENVS) {
+				struct poster_coalesced_env *slot = &poster_coalesced[poster_coalesced_count++];
+				slot->delegate = nil;
+				slot->renderer = nil;
+				objc_storeWeak(&slot->delegate, self);
+				objc_storeWeak(&slot->renderer, renderer);
+				slot->env = (env != nil) ? objc_retain(env) : nil;
+				slot->transition = (transition != nil) ? objc_retain(transition) : nil;
+				slot->selector = selector;
+				slot->orig = orig;
+				slot->pending = true;
+				coalesced = true;
+			}
+		}
+		os_unfair_lock_unlock(&poster_lock);
+		poster_release_flush(&rel);
+
+		if (coalesced) {
+			uint32_t skips = __atomic_add_fetch(&poster_env_skips, 1u, __ATOMIC_RELAXED);
+			if (skips == 1u) {
+				poster_log_once_suppress("PRRenderingDelegate didUpdateEnvironment");
+			}
+			return;
+		}
+	}
+	orig(self, selector, renderer, env, transition);
+}
+
+static void
+poster_delegate_did_invalidate(id self, SEL selector, id renderer)
+{
+	poster_set_id_fn orig = poster_find_delegate_invalidate_orig(self);
+	struct poster_release_buf rel = { .count = 0 };
+
+	os_unfair_lock_lock(&poster_lock);
+	unsigned i = 0;
+
+	while (i < poster_coalesced_count) {
+		id cur_r = objc_loadWeakRetained(&poster_coalesced[i].renderer);
+		bool drop = (cur_r == nil || cur_r == renderer);
+
+		poster_release_defer(&rel, cur_r);
+		if (drop) {
+			poster_clear_coalesced_slot_locked(i, &rel);
+			unsigned last = --poster_coalesced_count;
+			if (i < last) {
+				poster_move_coalesced_slot_locked(i, last, &rel);
+			}
+			continue;
+		}
+		i++;
+	}
+	os_unfair_lock_unlock(&poster_lock);
+	poster_release_flush(&rel);
+	if (orig != NULL) {
+		orig(self, selector, renderer);
+	}
+}
+
+static void
+poster_try_hook_pr_delegate(Class cls)
+{
+	SEL sel_upd = sel_registerName("renderer:didUpdateEnvironment:withTransition:");
+	SEL sel_inv = sel_registerName("rendererDidInvalidate:");
+	Method m_upd;
+	char types[48];
+
+	if (cls == Nil) {
+		return;
+	}
+	m_upd = class_getInstanceMethod(cls, sel_upd);
+	if (m_upd == NULL || !types_of(m_upd, types, sizeof(types)) || strcmp(types, "v@:@@@") != 0) {
+		return;
+	}
+	/* Find the exact owning class of m_upd so sibling subclasses never double-hook a shared superclass method. */
+	Class owner = cls;
+	while (class_getSuperclass(owner) != Nil &&
+	    class_getInstanceMethod(class_getSuperclass(owner), sel_upd) == m_upd) {
+		owner = class_getSuperclass(owner);
+	}
+
+	Method m_inv = class_getInstanceMethod(owner, sel_inv);
+	Class inv_owner = owner;
+	bool hook_inv = false;
+	if (m_inv != NULL && types_of(m_inv, types, sizeof(types)) && strcmp(types, "v@:@") == 0) {
+		while (class_getSuperclass(inv_owner) != Nil &&
+		    class_getInstanceMethod(class_getSuperclass(inv_owner), sel_inv) == m_inv) {
+			inv_owner = class_getSuperclass(inv_owner);
+		}
+		hook_inv = (inv_owner == owner);
+	}
+
+	bool installed = false;
+	os_unfair_lock_lock(&poster_lock);
+	for (unsigned i = 0; i < poster_pr_delegate_count; i++) {
+		if (poster_pr_delegates[i].cls == owner) {
+			os_unfair_lock_unlock(&poster_lock);
+			return;
+		}
+	}
+	if (method_getImplementation(m_upd) != (IMP)poster_delegate_did_update &&
+	    poster_pr_delegate_count < POSTER_MAX_PR_DELEGATES) {
+		struct poster_pr_delegate_entry *e = &poster_pr_delegates[poster_pr_delegate_count++];
+		e->cls = owner;
+		e->orig_update = (poster_pr_update_fn)method_getImplementation(m_upd);
+		e->orig_invalidate = NULL;
+		if (hook_inv && method_getImplementation(m_inv) != (IMP)poster_delegate_did_invalidate) {
+			e->orig_invalidate = (poster_set_id_fn)method_getImplementation(m_inv);
+			method_setImplementation(m_inv, (IMP)poster_delegate_did_invalidate);
+		}
+		method_setImplementation(m_upd, (IMP)poster_delegate_did_update);
+		__atomic_store_n(&poster_pr_delegate_hooked, true, __ATOMIC_RELEASE);
+		installed = true;
+	}
+	os_unfair_lock_unlock(&poster_lock);
+
+	if (installed) {
+		char line[224];
+		snprintf(line, sizeof(line),
+		    "hakios: PosterIdle[%s]: hooked PRRenderingDelegate %s didUpdateEnvironment\n",
+		    poster_prog_name(), class_getName(owner));
+		say(line);
+	}
+}
+
+static id
+poster_pr_init_with_delegate(id self, SEL selector, id delegate)
+{
+	if (delegate != nil) {
+		poster_try_hook_pr_delegate(object_getClass(delegate));
+	}
+	return __atomic_load_n(&orig_pr_init_with_delegate, __ATOMIC_ACQUIRE)(self, selector, delegate);
 }
 
 /* Generic -[MTKView draw] gate when MetalKit is loaded in the poster extension. */
@@ -1406,6 +2458,165 @@ poster_mtk_draw(id self, SEL selector)
 		return;
 	}
 	__atomic_load_n(&orig_mtk_draw, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+/*
+ * Generic Foundation block-based NSTimer coalescer/gate (zero hardcoded poster symbols):
+ * Some PosterKit extensions drive continuous background CPU/vImage/IOSurface rendering via
+ * self-rearming main-runloop block NSTimers (e.g., 100 ms one-shot chains) independent of
+ * CADisplayLink and CALayer -display. While paused (after initial frames have rendered),
+ * repeating short timers (<= POSTER_TIMER_MAX_INTERVAL_S) skip firing and one-shot short
+ * timers coalesce by block identity into poster_deferred_timers[] and replay once on the
+ * main queue on resume (or are cancelled cleanly if -[NSTimer invalidate] is called first).
+ */
+static bool
+poster_defer_oneshot_timer(poster_timer_block_t user_blk, id timer)
+{
+	const struct poster_block_layout *layout = (const struct poster_block_layout *)(const void *)user_blk;
+	void *desc = layout != NULL ? layout->descriptor : NULL;
+	uintptr_t inv_low = layout != NULL ? ((uintptr_t)layout->invoke & 0x0000007fffffffffULL) : 0u;
+	poster_timer_block_t old_blk = NULL;
+	id old_timer = nil;
+	bool deferred = false;
+
+	os_unfair_lock_lock(&poster_lock);
+	if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE)) {
+		int match = -1;
+		for (unsigned i = 0; i < poster_deferred_timer_count; i++) {
+			if (poster_deferred_timers[i].descriptor == desc &&
+			    poster_deferred_timers[i].invoke_low == inv_low) {
+				match = (int)i;
+				break;
+			}
+		}
+		if (match >= 0) {
+			struct poster_deferred_timer *e = &poster_deferred_timers[(unsigned)match];
+			old_blk = e->block;
+			old_timer = e->timer;
+			e->block = Block_copy(user_blk);
+			e->timer = (timer != nil) ? objc_retain(timer) : nil;
+			deferred = true;
+		} else if (poster_deferred_timer_count < POSTER_MAX_DEFERRED_TIMERS) {
+			struct poster_deferred_timer *e = &poster_deferred_timers[poster_deferred_timer_count++];
+			e->block = Block_copy(user_blk);
+			e->timer = (timer != nil) ? objc_retain(timer) : nil;
+			e->descriptor = desc;
+			e->invoke_low = inv_low;
+			__atomic_store_n(&poster_deferred_timer_count_atomic, poster_deferred_timer_count, __ATOMIC_RELEASE);
+			deferred = true;
+		}
+	}
+	os_unfair_lock_unlock(&poster_lock);
+
+	if (old_blk != NULL) {
+		Block_release(old_blk);
+	}
+	if (old_timer != nil) {
+		objc_release(old_timer);
+	}
+	return deferred;
+}
+
+static void
+poster_drop_deferred_timer(id timer)
+{
+	if (timer == nil || __atomic_load_n(&poster_deferred_timer_count_atomic, __ATOMIC_ACQUIRE) == 0u) {
+		return;
+	}
+	poster_timer_block_t drop_blks[POSTER_MAX_DEFERRED_TIMERS];
+	id drop_timers[POSTER_MAX_DEFERRED_TIMERS];
+	unsigned ndrop = 0;
+
+	os_unfair_lock_lock(&poster_lock);
+	unsigned i = 0;
+	while (i < poster_deferred_timer_count) {
+		if (poster_deferred_timers[i].timer == timer) {
+			drop_blks[ndrop] = poster_deferred_timers[i].block;
+			drop_timers[ndrop] = poster_deferred_timers[i].timer;
+			ndrop++;
+			unsigned last = --poster_deferred_timer_count;
+			if (i < last) {
+				poster_deferred_timers[i] = poster_deferred_timers[last];
+			}
+			memset(&poster_deferred_timers[last], 0, sizeof(poster_deferred_timers[last]));
+			continue;
+		}
+		i++;
+	}
+	__atomic_store_n(&poster_deferred_timer_count_atomic, poster_deferred_timer_count, __ATOMIC_RELEASE);
+	os_unfair_lock_unlock(&poster_lock);
+
+	for (unsigned k = 0; k < ndrop; k++) {
+		if (drop_blks[k] != NULL) {
+			Block_release(drop_blks[k]);
+		}
+		if (drop_timers[k] != nil) {
+			objc_release(drop_timers[k]);
+		}
+	}
+}
+
+static void
+poster_nstimer_invalidate(id self, SEL selector)
+{
+	poster_drop_deferred_timer(self);
+	__atomic_load_n(&orig_nstimer_invalidate, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+static void
+poster_cftimer_invalidate(id self, SEL selector)
+{
+	poster_drop_deferred_timer(self);
+	__atomic_load_n(&orig_cftimer_invalidate, __ATOMIC_ACQUIRE)(self, selector);
+}
+
+static id
+poster_nstimer_create_wrapped(id self, SEL selector, double interval, bool repeats, id block,
+    poster_nstimer_block_fn orig)
+{
+	if (block == nil || !pthread_main_np() || interval > POSTER_TIMER_MAX_INTERVAL_S || poster_in_nstimer_wrap) {
+		return orig(self, selector, interval, repeats, block);
+	}
+	__atomic_store_n(&poster_saw_nstimer, true, __ATOMIC_RELEASE);
+	poster_timer_block_t user_blk = (poster_timer_block_t)block;
+	poster_timer_block_t wrapped = ^(id timer) {
+		if (__atomic_load_n(&poster_paused_by_us, __ATOMIC_ACQUIRE) &&
+		    poster_initial_ready(poster_now_ms())) {
+			if (repeats) {
+				uint32_t skips = __atomic_add_fetch(&poster_timer_skips, 1u, __ATOMIC_RELAXED);
+				if (skips == 1u) {
+					poster_log_once_suppress("NSTimer repeating block");
+				}
+				return;
+			}
+			if (poster_defer_oneshot_timer(user_blk, timer)) {
+				uint32_t skips = __atomic_add_fetch(&poster_timer_skips, 1u, __ATOMIC_RELAXED);
+				if (skips == 1u) {
+					poster_log_once_suppress("NSTimer one-shot block");
+				}
+				return;
+			}
+		}
+		user_blk(timer);
+	};
+	poster_in_nstimer_wrap = true;
+	id result = orig(self, selector, interval, repeats, (id)wrapped);
+	poster_in_nstimer_wrap = false;
+	return result;
+}
+
+static id
+poster_nstimer_scheduled_block(id self, SEL selector, double interval, bool repeats, id block)
+{
+	return poster_nstimer_create_wrapped(self, selector, interval, repeats, block,
+	    __atomic_load_n(&orig_nstimer_scheduled_block, __ATOMIC_ACQUIRE));
+}
+
+static id
+poster_nstimer_timer_block(id self, SEL selector, double interval, bool repeats, id block)
+{
+	return poster_nstimer_create_wrapped(self, selector, interval, repeats, block,
+	    __atomic_load_n(&orig_nstimer_timer_block, __ATOMIC_ACQUIRE));
 }
 
 static void
@@ -1501,6 +2712,7 @@ poster_pr_became_active(id self, SEL selector, id scene)
 {
 	poster_scene_activate("scene-active");
 	__atomic_load_n(&orig_pr_became_active, __ATOMIC_ACQUIRE)(self, selector, scene);
+	poster_register_renderer_roots(self);
 }
 
 static void
@@ -1508,6 +2720,7 @@ poster_pr_enter_fg(id self, SEL selector, id scene)
 {
 	poster_scene_activate("scene-foreground");
 	__atomic_load_n(&orig_pr_enter_fg, __ATOMIC_ACQUIRE)(self, selector, scene);
+	poster_register_renderer_roots(self);
 }
 
 static void
@@ -1579,7 +2792,10 @@ poster_poll_tick(void)
 	poster_release_flush(&rel);
 
 	uint32_t draws_done = __atomic_load_n(&poster_draws_done, __ATOMIC_ACQUIRE);
-	if (!has_links && draws_done == 0) {
+	if (!has_links && draws_done == 0 &&
+	    !__atomic_load_n(&poster_pr_delegate_hooked, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&poster_saw_layer_display, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&poster_saw_nstimer, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	if (occluded) {
@@ -1601,6 +2817,12 @@ poster_poll_tick(void)
 		return;
 	}
 	poster_apply_pause(false, "active");
+	if (__atomic_load_n(&poster_deferred_snap_ctrl_count_atomic, __ATOMIC_ACQUIRE) > 0u) {
+		uint64_t last_kick = __atomic_load_n(&poster_last_snap_kick_ms, __ATOMIC_ACQUIRE);
+		if (last_kick == 0 || (now >= last_kick && (now - last_kick) >= POSTER_SNAP_MIN_INTERVAL_MS)) {
+			dispatch_async_f(dispatch_get_main_queue(), NULL, poster_replay_deferred_snaps_main);
+		}
+	}
 }
 
 static void
@@ -1636,10 +2858,12 @@ poster_idle_pause_init(void)
 	Class metal_cls = objc_getClass("CAMetalLayer");
 	Class layer_cls = objc_getClass("CALayer");
 	Class mtk_cls = objc_getClass("MTKView");
+	Class pr = objc_getClass("PRRenderer");
+	__atomic_store_n(&poster_pr_renderer_cls, pr, __ATOMIC_RELEASE);
 
-	if (dl == Nil && metal_cls == Nil) {
+	if (dl == Nil && metal_cls == Nil && layer_cls == Nil && pr == Nil) {
 		snprintf(line, sizeof(line),
-		    "hakios: PosterIdle[%s]: CADisplayLink and CAMetalLayer absent; idle-pause skipped\n", prog);
+		    "hakios: PosterIdle[%s]: CADisplayLink/CALayer/PRRenderer absent; idle-pause skipped\n", prog);
 		say(line);
 		return;
 	}
@@ -1651,7 +2875,11 @@ poster_idle_pause_init(void)
 	bool hooked_dl = false;
 	bool hooked_metal = false;
 	bool hooked_display = false;
+	bool hooked_needs = false;
 	bool hooked_mtk = false;
+	bool hooked_pr = false;
+	bool hooked_tmr = false;
+	bool hooked_snap = false;
 	char types[48];
 
 	if (dl != Nil) {
@@ -1695,6 +2923,69 @@ poster_idle_pause_init(void)
 		}
 	}
 
+	Method m_layer_disp = NULL;
+	if (layer_cls != Nil) {
+		m_layer_disp = class_getInstanceMethod(layer_cls, sel_registerName("display"));
+		if (m_layer_disp != NULL && types_of(m_layer_disp, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+			__atomic_store_n(&orig_layer_display, (poster_void_fn)method_getImplementation(m_layer_disp), __ATOMIC_RELEASE);
+			method_setImplementation(m_layer_disp, (IMP)poster_layer_display);
+			hooked_display = true;
+		}
+		Method m_snd = class_getInstanceMethod(layer_cls, sel_registerName("setNeedsDisplay"));
+		if (m_snd != NULL && types_of(m_snd, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+			__atomic_store_n(&orig_layer_set_needs_display,
+			    (poster_void_fn)method_getImplementation(m_snd), __ATOMIC_RELEASE);
+			method_setImplementation(m_snd, (IMP)poster_layer_set_needs_display);
+			hooked_needs = true;
+		}
+		Method m_snd_rect = class_getInstanceMethod(layer_cls, sel_registerName("setNeedsDisplayInRect:"));
+		if (m_snd_rect != NULL) {
+			const char *enc = method_getTypeEncoding(m_snd_rect);
+			if (enc != NULL && enc[0] == 'v' &&
+			    strstr(enc, "{CGRect={CGPoint=dd}{CGSize=dd}}") != NULL) {
+				__atomic_store_n(&orig_layer_set_needs_display_rect,
+				    (poster_rect_fn)method_getImplementation(m_snd_rect), __ATOMIC_RELEASE);
+				method_setImplementation(m_snd_rect, (IMP)poster_layer_set_needs_display_rect);
+				hooked_needs = true;
+			}
+		}
+		Method m_set_del = class_getInstanceMethod(layer_cls, sel_registerName("setDelegate:"));
+		if (m_set_del != NULL && types_of(m_set_del, types, sizeof(types)) && strcmp(types, "v@:@") == 0) {
+			__atomic_store_n(&orig_layer_set_delegate,
+			    (poster_set_id_fn)method_getImplementation(m_set_del), __ATOMIC_RELEASE);
+			method_setImplementation(m_set_del, (IMP)poster_layer_set_delegate);
+			hooked_display = true;
+		}
+	}
+
+	Class view_cls = objc_getClass("UIView");
+	if (view_cls != Nil) {
+		Method m_vsnd = class_getInstanceMethod(view_cls, sel_registerName("setNeedsDisplay"));
+		if (m_vsnd != NULL && types_of(m_vsnd, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+			__atomic_store_n(&orig_view_set_needs_display,
+			    (poster_void_fn)method_getImplementation(m_vsnd), __ATOMIC_RELEASE);
+			method_setImplementation(m_vsnd, (IMP)poster_view_set_needs_display);
+			hooked_needs = true;
+		}
+		Method m_vsnd_rect = class_getInstanceMethod(view_cls, sel_registerName("setNeedsDisplayInRect:"));
+		if (m_vsnd_rect != NULL) {
+			const char *enc = method_getTypeEncoding(m_vsnd_rect);
+			if (enc != NULL && enc[0] == 'v' &&
+			    strstr(enc, "{CGRect={CGPoint=dd}{CGSize=dd}}") != NULL) {
+				__atomic_store_n(&orig_view_set_needs_display_rect,
+				    (poster_rect_fn)method_getImplementation(m_vsnd_rect), __ATOMIC_RELEASE);
+				method_setImplementation(m_vsnd_rect, (IMP)poster_view_set_needs_display_rect);
+				hooked_needs = true;
+			}
+		}
+		Method m_vdmw = class_getInstanceMethod(view_cls, sel_registerName("didMoveToWindow"));
+		if (m_vdmw != NULL && types_of(m_vdmw, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+			__atomic_store_n(&orig_view_did_move_to_window,
+			    (poster_void_fn)method_getImplementation(m_vdmw), __ATOMIC_RELEASE);
+			method_setImplementation(m_vdmw, (IMP)poster_view_did_move_to_window);
+		}
+	}
+
 	if (metal_cls != Nil) {
 		__atomic_store_n(&poster_metal_layer_cls, metal_cls, __ATOMIC_RELEASE);
 		Method m_dev = class_getInstanceMethod(metal_cls, sel_registerName("setDevice:"));
@@ -1707,12 +2998,6 @@ poster_idle_pause_init(void)
 			__atomic_store_n(&orig_next_drawable, (poster_id_fn)method_getImplementation(m_nd), __ATOMIC_RELEASE);
 			method_setImplementation(m_nd, (IMP)poster_next_drawable);
 			hooked_metal = true;
-		}
-		Method m_layer_disp = (layer_cls != Nil) ? class_getInstanceMethod(layer_cls, sel_registerName("display")) : NULL;
-		if (m_layer_disp != NULL && types_of(m_layer_disp, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
-			__atomic_store_n(&orig_layer_display, (poster_void_fn)method_getImplementation(m_layer_disp), __ATOMIC_RELEASE);
-			method_setImplementation(m_layer_disp, (IMP)poster_layer_display);
-			hooked_display = true;
 		}
 		Method m_metal_disp = class_getInstanceMethod(metal_cls, sel_registerName("display"));
 		if (m_metal_disp != NULL && m_metal_disp != m_layer_disp &&
@@ -1732,14 +3017,86 @@ poster_idle_pause_init(void)
 		}
 	}
 
-	if (!hooked_dl && !hooked_metal && !hooked_display && !hooked_mtk) {
+	if (pr != Nil) {
+		Method m_init_del = class_getInstanceMethod(pr, sel_registerName("initWithDelegate:"));
+		if (m_init_del != NULL && types_of(m_init_del, types, sizeof(types)) && strcmp(types, "@@:@") == 0) {
+			__atomic_store_n(&orig_pr_init_with_delegate,
+			    (poster_init_id_fn)method_getImplementation(m_init_del), __ATOMIC_RELEASE);
+			method_setImplementation(m_init_del, (IMP)poster_pr_init_with_delegate);
+			hooked_pr = true;
+		}
+	}
+
+	Class nstimer_cls = objc_getClass("NSTimer");
+	if (nstimer_cls != Nil) {
+		Method m_sched = class_getClassMethod(nstimer_cls,
+		    sel_registerName("scheduledTimerWithTimeInterval:repeats:block:"));
+		if (m_sched != NULL && types_of(m_sched, types, sizeof(types)) &&
+		    (strcmp(types, "@@:dB@?") == 0 || strcmp(types, "@@:dc@?") == 0)) {
+			__atomic_store_n(&orig_nstimer_scheduled_block,
+			    (poster_nstimer_block_fn)method_getImplementation(m_sched), __ATOMIC_RELEASE);
+			method_setImplementation(m_sched, (IMP)poster_nstimer_scheduled_block);
+			hooked_tmr = true;
+		}
+		Method m_tmr = class_getClassMethod(nstimer_cls,
+		    sel_registerName("timerWithTimeInterval:repeats:block:"));
+		if (m_tmr != NULL && types_of(m_tmr, types, sizeof(types)) &&
+		    (strcmp(types, "@@:dB@?") == 0 || strcmp(types, "@@:dc@?") == 0)) {
+			__atomic_store_n(&orig_nstimer_timer_block,
+			    (poster_nstimer_block_fn)method_getImplementation(m_tmr), __ATOMIC_RELEASE);
+			method_setImplementation(m_tmr, (IMP)poster_nstimer_timer_block);
+			hooked_tmr = true;
+		}
+		Method m_nst_inv = class_getInstanceMethod(nstimer_cls, sel_registerName("invalidate"));
+		if (m_nst_inv != NULL && types_of(m_nst_inv, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+			__atomic_store_n(&orig_nstimer_invalidate,
+			    (poster_void_fn)method_getImplementation(m_nst_inv), __ATOMIC_RELEASE);
+			method_setImplementation(m_nst_inv, (IMP)poster_nstimer_invalidate);
+		}
+		Class cftimer_cls = objc_getClass("__NSCFTimer");
+		if (cftimer_cls != Nil) {
+			Method m_cft_inv = class_getInstanceMethod(cftimer_cls, sel_registerName("invalidate"));
+			if (m_cft_inv != NULL && m_cft_inv != m_nst_inv &&
+			    types_of(m_cft_inv, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+				__atomic_store_n(&orig_cftimer_invalidate,
+				    (poster_void_fn)method_getImplementation(m_cft_inv), __ATOMIC_RELEASE);
+				method_setImplementation(m_cft_inv, (IMP)poster_cftimer_invalidate);
+			}
+		}
+	}
+
+	Class snap_ctrl_cls = objc_getClass("PUIPosterSnapshotCaptureController");
+	if (snap_ctrl_cls != Nil) {
+		Method m_kick = class_getInstanceMethod(snap_ctrl_cls, sel_registerName("_lock_kickCaptureQueue"));
+		if (m_kick != NULL && types_of(m_kick, types, sizeof(types)) && strcmp(types, "v@:") == 0) {
+			__atomic_store_n(&orig_snap_lock_kick,
+			    (poster_void_fn)method_getImplementation(m_kick), __ATOMIC_RELEASE);
+			method_setImplementation(m_kick, (IMP)poster_snap_lock_kick);
+			hooked_snap = true;
+		}
+	}
+
+	Class pui_fmt_cls = objc_getClass("PUIImageOnDiskFormat");
+	if (pui_fmt_cls != Nil) {
+		Method m_def_fmt = class_getClassMethod(pui_fmt_cls, sel_registerName("defaultFormat"));
+		Method m_png_fmt = class_getClassMethod(pui_fmt_cls, sel_registerName("png"));
+		if (m_def_fmt != NULL && m_png_fmt != NULL &&
+		    types_of(m_def_fmt, types, sizeof(types)) && strcmp(types, "@@:") == 0 &&
+		    types_of(m_png_fmt, types, sizeof(types)) && strcmp(types, "@@:") == 0) {
+			__atomic_store_n(&orig_pui_default_format,
+			    (poster_id_fn)method_getImplementation(m_def_fmt), __ATOMIC_RELEASE);
+			method_setImplementation(m_def_fmt, (IMP)poster_pui_default_format);
+			hooked_snap = true;
+		}
+	}
+
+	if (!hooked_dl && !hooked_metal && !hooked_display && !hooked_needs && !hooked_mtk && !hooked_pr && !hooked_tmr && !hooked_snap) {
 		snprintf(line, sizeof(line),
-		    "hakios: PosterIdle[%s]: no CADisplayLink/Metal hooks matched; idle-pause skipped\n", prog);
+		    "hakios: PosterIdle[%s]: no CADisplayLink/CALayer/Metal/PRRenderer/NSTimer/Snapshot hooks matched; idle-pause skipped\n", prog);
 		say(line);
 		return;
 	}
 
-	Class pr = objc_getClass("PRRenderer");
 	poster_hook_pr_method(pr, "sceneDidBecomeActive:", &orig_pr_became_active, (IMP)poster_pr_became_active);
 	poster_hook_pr_method(pr, "sceneWillResignActive:", &orig_pr_resign_active, (IMP)poster_pr_resign_active);
 	poster_hook_pr_method(pr, "sceneDidEnterBackground:", &orig_pr_enter_bg, (IMP)poster_pr_enter_bg);
@@ -1756,9 +3113,10 @@ poster_idle_pause_init(void)
 	dispatch_resume(poster_timer);
 	os_unfair_lock_unlock(&poster_timer_lock);
 
+	__atomic_store_n(&poster_idle_active, true, __ATOMIC_RELEASE);
 	snprintf(line, sizeof(line),
-	    "hakios: PosterIdle[%s]: 3s idle-pause + occlusion/scroll suspend active (dl=%d metal=%d display=%d mtk=%d; poster_idle_pause=0 to disable)\n",
-	    prog, (int)hooked_dl, (int)hooked_metal, (int)hooked_display, (int)hooked_mtk);
+	    "hakios: PosterIdle[%s]: 3s idle-pause + occlusion/scroll suspend active (dl=%d metal=%d display=%d needs=%d mtk=%d pr=%d tmr=%d snap=%d; poster_idle_pause=0 to disable)\n",
+	    prog, (int)hooked_dl, (int)hooked_metal, (int)hooked_display, (int)hooked_needs, (int)hooked_mtk, (int)hooked_pr, (int)hooked_tmr, (int)hooked_snap);
 	say(line);
 }
 

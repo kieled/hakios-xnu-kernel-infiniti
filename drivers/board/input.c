@@ -231,7 +231,7 @@ uint64_t hakios_touch_last;
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	hakios_touch_last = mach_absolute_time();
+	__atomic_store_n(&hakios_touch_last, mach_absolute_time(), __ATOMIC_RELEASE);
 	touch_post(type, finger, x, y, true);
 }
 

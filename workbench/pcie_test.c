@@ -1083,6 +1083,7 @@ static const char *const scenarios[] = {
 	"aspm_l1_refused_without_cap",
 	"aspm_l1_after_amss_clean_teardown",
 	"aspm_l1_enable_quiesce_race",
+	"aspm_l1_exit_allow_and_l1ss",
 	"pcie3_mhi_dispatch",
 	"pcie4_wlfw_dispatch",
 	"pcie4_qdss_override_zero",
@@ -2190,6 +2191,78 @@ main(int argc, char **argv)
 		CHECK(dbi_writes == dbi_w && cfg0_writes == cfg_w && parf_writes == parf_w &&
 		    unclocked_mmio == 0u,
 		    "late pcie_aspm_enable() after quiesce performs zero MMIO writes");
+		check_shared_rails_never_violated();
+		check_common_invariants();
+
+	} else if (!strcmp(scenario, "aspm_l1_exit_allow_and_l1ss")) {
+		/* Phase 3C: pcie_aspm=2 enables L1 + L1SS, pcie0_request_exit_l1/allow_l1 toggle PARF_PM_CTRL,
+		 * and quiesce restores LNKCTL + L1SS_CTL1 in reverse order with zero post-quiesce MMIO. */
+		fake_delay_divisor = 50u;
+		dbi_regs[(0x70u + 0x0cu) / 4] = 0x00000c23u;
+		dbi_regs[(0x70u + 0x10u) / 4] = 0x00000040u;
+		cfg0_regs[(0x70u + 0x0cu) / 4] = 0x00000823u;
+		cfg0_regs[(0x70u + 0x10u) / 4] = 0x10220040u;
+		/* Extended cap chain: 0x100 (dummy ID 0x0001 -> next 0x160), 0x160 (L1SS 0x001e -> next 0). */
+		dbi_regs[0x100u / 4] = (0x160u << 20) | (1u << 16) | 0x0001u;
+		dbi_regs[0x160u / 4] = (1u << 16) | 0x001eu;
+		dbi_regs[(0x160u + 0x04u) / 4] = 0x0000001fu; /* L1SS cap: PM+ASPM L1.1/L1.2 + supported */
+		dbi_regs[(0x160u + 0x08u) / 4] = 0x00000000u; /* L1SS_CTL1 initially 0 */
+		cfg0_regs[0x100u / 4] = (0x160u << 20) | (1u << 16) | 0x0001u;
+		cfg0_regs[0x160u / 4] = (1u << 16) | 0x001eu;
+		cfg0_regs[(0x160u + 0x04u) / 4] = 0x0000001fu;
+		cfg0_regs[(0x160u + 0x08u) / 4] = 0x00000000u;
+		boot_args = "pcie=2 pcie_keep=1 pcie_aspm=2";
+		hakios_pcie_init();
+		EVENTUALLY(pcie_done, 3000, "aspm_l1_exit_allow_and_l1ss bring-up finished");
+		CHECK(pcie_result == 0, "bring-up ok (rc=%d)", pcie_result);
+		CHECK(pcie0_aspm_mode() == 2u, "pcie0_aspm_mode() == 2 (got %u)", pcie0_aspm_mode());
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_ON,
+		    "pcie_aspm_state == PCIE_ASPM_ON");
+		CHECK((dbi_regs[(0x160u + 0x08u) / 4] & 0x0fu) == 0x0cu &&
+		    (cfg0_regs[(0x160u + 0x08u) / 4] & 0x0fu) == 0x0cu,
+		    "RC0 and EP L1SS_CTL1 enabled ASPM L1.1/L1.2 (rc=%#x ep=%#x)",
+		    dbi_regs[(0x160u + 0x08u) / 4], cfg0_regs[(0x160u + 0x08u) / 4]);
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) == 0u,
+		    "L1 allowed after pcie_aspm=2 bring-up");
+
+		/* Simulate link entering L1_IDLE (0x14), then request exit L1 -> sets REQ_NOT_ENTR_L1 and returns L0 */
+		dbi_regs[0x728u / 4] = 0x14u;
+		CHECK(pcie0_request_exit_l1(), "pcie0_request_exit_l1() succeeded");
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) != 0u,
+		    "pcie0_request_exit_l1() set PARF_PM_CTRL_REQ_NOT_ENTR_L1");
+		CHECK((dbi_regs[0x728u / 4] & 0x1fu) == 0x11u, "link returned to L0 (0x11)");
+
+		/* Asymmetric CLKPM (EP has CLKPM bit 18, RC does not) must NOT asymmetrically set CLKREQ_EN */
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & (1u << 8)) == 0u &&
+		    (cfg0_regs[(0x70u + 0x10u) / 4] & (1u << 8)) == 0u,
+		    "CLKREQ_EN not enabled asymmetrically when RC lacks CLKPM");
+
+		/* Allow L1 again clears PARF_PM_CTRL_REQ_NOT_ENTR_L1 */
+		pcie0_allow_l1();
+		CHECK((parf_regs[PARF_PM_CTRL / 4] & PARF_PM_CTRL_REQ_NOT_ENTR_L1) == 0u,
+		    "pcie0_allow_l1() cleared PARF_PM_CTRL_REQ_NOT_ENTR_L1");
+
+		/* Quiesce restores L0, LNKCTL, and L1SS_CTL1 cleanly */
+		in_return = true;
+		hakios_pcie_quiesce();
+		in_return = false;
+		CHECK(__atomic_load_n(&pcie_aspm_state, __ATOMIC_ACQUIRE) == PCIE_ASPM_QUIESCED,
+		    "quiesce moved state to PCIE_ASPM_QUIESCED");
+		CHECK((dbi_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u &&
+		    (cfg0_regs[(0x70u + 0x10u) / 4] & 0xffffu) == 0x0040u,
+		    "quiesce restored RC0/EP LNKCTL");
+		CHECK((dbi_regs[(0x160u + 0x08u) / 4] & 0x0fu) == 0u &&
+		    (cfg0_regs[(0x160u + 0x08u) / 4] & 0x0fu) == 0u,
+		    "quiesce restored RC0/EP L1SS_CTL1 (rc=%#x ep=%#x)",
+		    dbi_regs[(0x160u + 0x08u) / 4], cfg0_regs[(0x160u + 0x08u) / 4]);
+
+		/* Post-quiesce calls to pcie0_request_exit_l1/pcie0_allow_l1 perform ZERO unclocked MMIO */
+		unsigned parf_w0 = parf_writes;
+		CHECK(!pcie0_request_exit_l1(), "post-quiesce pcie0_request_exit_l1() returns false");
+		pcie0_allow_l1();
+		CHECK(parf_writes == parf_w0 && unclocked_mmio == 0u,
+		    "post-quiesce L1 helpers perform zero MMIO (parf=%u->%u unclocked=%u)",
+		    parf_w0, parf_writes, unclocked_mmio);
 		check_shared_rails_never_violated();
 		check_common_invariants();
 

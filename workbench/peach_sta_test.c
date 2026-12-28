@@ -194,6 +194,11 @@ static bool g_force_wake_ret = true;
 static unsigned g_force_wake_on_calls;
 static unsigned g_force_wake_off_calls;
 static bool g_force_wake_held;
+static uint32_t g_aspm_mode;
+static unsigned g_force_wake_unpin_calls;
+static unsigned g_wake_sync_calls;
+static unsigned g_wake_put_calls;
+static unsigned g_wake_release_idle_calls;
 static bool g_sn4_active = true;
 static unsigned g_sn4_active_calls;
 static unsigned g_sn4_idle_calls;
@@ -281,6 +286,38 @@ peach_mhi_force_wake(bool enable)
 	__atomic_fetch_add(&g_force_wake_off_calls, 1u, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_force_wake_held, false, __ATOMIC_RELEASE);
 	sim_record_force_wake(false);
+	return true;
+}
+
+uint32_t
+pcie0_aspm_mode(void)
+{
+	return __atomic_load_n(&g_aspm_mode, __ATOMIC_ACQUIRE);
+}
+
+void
+peach_mhi_force_wake_unpin(void)
+{
+	__atomic_fetch_add(&g_force_wake_unpin_calls, 1u, __ATOMIC_RELAXED);
+}
+
+bool
+peach_mhi_wake_sync(void)
+{
+	__atomic_fetch_add(&g_wake_sync_calls, 1u, __ATOMIC_RELAXED);
+	return true;
+}
+
+void
+peach_mhi_wake_put(void)
+{
+	__atomic_fetch_add(&g_wake_put_calls, 1u, __ATOMIC_RELAXED);
+}
+
+bool
+peach_mhi_wake_release_idle(uint64_t idle_threshold_us __unused)
+{
+	__atomic_fetch_add(&g_wake_release_idle_calls, 1u, __ATOMIC_RELAXED);
 	return true;
 }
 
@@ -3790,6 +3827,51 @@ scenario_idle_sleep_backoff_and_wifi_ps(void)
 	boot_args = "";
 }
 
+static void
+scenario_aspm_idle_unpin_and_refcount_wake(void)
+{
+	struct hakios_pcie_ep ep;
+	struct hakios_sta_scan scan;
+
+	g_aspm_mode = 1u;
+	g_force_wake_unpin_calls = 0u;
+	g_wake_sync_calls = 0u;
+	g_wake_put_calls = 0u;
+	g_wake_release_idle_calls = 0u;
+
+	sim_setup();
+	boot_args = "";
+	memset(&ep, 0, sizeof(ep));
+	peach_wifi_attach_early_en0();
+	CHECK(peach_wifi_start(&ep, false), "peach_wifi_start with aspm=1 failed");
+
+	/* peach-wifi thread should unpin boot-time force_wake and call idle release once idle */
+	WAIT_FOR(__atomic_load_n(&g_force_wake_unpin_calls, __ATOMIC_ACQUIRE) >= 1u &&
+	    __atomic_load_n(&g_wake_release_idle_calls, __ATOMIC_ACQUIRE) >= 1u, 2000);
+	CHECK(__atomic_load_n(&g_force_wake_unpin_calls, __ATOMIC_ACQUIRE) == 1u,
+	    "force_wake_unpin called once (got %u)", g_force_wake_unpin_calls);
+	CHECK(__atomic_load_n(&g_wake_release_idle_calls, __ATOMIC_ACQUIRE) >= 1u,
+	    "wake_release_idle invoked while idle (got %u)", g_wake_release_idle_calls);
+
+	/* Scan command wraps with balanced wake_sync/wake_put */
+	memset(&scan, 0, sizeof(scan));
+	CHECK(g_sta_ops->scan(&scan) == 0, "scan with aspm=1 failed");
+	CHECK(__atomic_load_n(&g_wake_sync_calls, __ATOMIC_ACQUIRE) >= 1u &&
+	    __atomic_load_n(&g_wake_sync_calls, __ATOMIC_ACQUIRE) ==
+	    __atomic_load_n(&g_wake_put_calls, __ATOMIC_ACQUIRE),
+	    "wake_sync/wake_put balanced after scan (sync=%u put=%u)",
+	    g_wake_sync_calls, g_wake_put_calls);
+
+	/* Clean stop wakes link for teardown and balances wake_sync/wake_put */
+	peach_wifi_stop();
+	CHECK(__atomic_load_n(&g_wake_sync_calls, __ATOMIC_ACQUIRE) ==
+	    __atomic_load_n(&g_wake_put_calls, __ATOMIC_ACQUIRE),
+	    "wake_sync/wake_put balanced after stop (sync=%u put=%u)",
+	    g_wake_sync_calls, g_wake_put_calls);
+	sim_teardown();
+	g_aspm_mode = 0u;
+}
+
 /* ---- Scenario runner ------------------------------------------------------------------------------ */
 
 int
@@ -3813,6 +3895,7 @@ main(int argc, char **argv)
 		{ "assoc_scan_tx_drain_and_grace",      scenario_assoc_scan_tx_drain_and_grace },
 		{ "5g_bleed_rank_and_auth_fallback",    scenario_5g_bleed_rank_and_auth_fallback },
 		{ "idle_sleep_backoff_and_wifi_ps",     scenario_idle_sleep_backoff_and_wifi_ps },
+		{ "aspm_idle_unpin_and_refcount_wake",  scenario_aspm_idle_unpin_and_refcount_wake },
 	};
 	const size_t n = sizeof(scenarios) / sizeof(scenarios[0]);
 

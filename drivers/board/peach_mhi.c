@@ -17,6 +17,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
+#include <sys/sysctl.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -40,6 +41,18 @@ extern void hakios_pcie_diag_read(uint32_t *dbg0_out, uint32_t *dbg1_out,
     uint32_t *link_sta_out, uint32_t *pm_stts_out);
 
 bool peach_mhi_force_wake(bool enable);
+
+/* DW PCIe LTSSM states relevant to ASPM L1/L1SS wake and health checks */
+#define PEACH_LTSSM_L0              0x11u
+#define PEACH_LTSSM_L0S             0x12u
+#define PEACH_LTSSM_L1_IDLE         0x14u
+#define PEACH_LTSSM_L1_ENTRY        0x15u
+#define PEACH_LTSSM_L1_SUBSTATE     0x1bu
+#define PEACH_MHI_L1_EXIT_MAX_US    5000u
+#define PEACH_MHI_IDLE_RELEASE_US   300000ULL /* 300 ms idle hysteresis before releasing SOC_WAKE/DEV_WAKE */
+
+static LCK_GRP_DECLARE(peach_wake_lck_grp, "peach-wake");
+static LCK_MTX_DECLARE(peach_wake_lock, &peach_wake_lck_grp);
 
 /* ---- constants ------------------------------------------------------------------------------------ */
 
@@ -349,6 +362,17 @@ static struct {
 	bool                  ipcr_ready;
 	bool                  msi_enabled;
 
+	/* Refcounted ASPM L1 / MHI M0/M2 wake management & telemetry */
+	int32_t               wake_refcnt;
+	volatile bool         wake_held;
+	volatile bool         force_wake_pinned;
+	uint64_t              last_activity_us;
+	uint64_t              stat_l1_exits;
+	uint64_t              stat_wake_cycles;
+	uint64_t              stat_idle_releases;
+	uint64_t              stat_l1_samples;
+	uint64_t              stat_zero_mmio_polls;
+
 	/* apps_smmu state */
 	bool                  smmu_active;
 	bool                  smmu_mapped;
@@ -426,6 +450,36 @@ static struct {
 	bool                  rddm_dumped;
 } g_peach;
 
+static uint32_t
+peach_sysctl_wake_held(void)
+{
+	return __atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE) ? 1u : 0u;
+}
+
+static int
+sysctl_peach_wake_held SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	uint32_t v = peach_sysctl_wake_held();
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+SYSCTL_NODE(_hw, OID_AUTO, peach, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "WCN7861 PCIe/MHI power management telemetry");
+SYSCTL_QUAD(_hw_peach, OID_AUTO, l1_exits, CTLFLAG_RD | CTLFLAG_LOCKED, &g_peach.stat_l1_exits,
+    "PCIe0 L1/L1SS to L0 exits triggered by MHI");
+SYSCTL_QUAD(_hw_peach, OID_AUTO, wake_cycles, CTLFLAG_RD | CTLFLAG_LOCKED, &g_peach.stat_wake_cycles,
+    "MHI M2/L1 to M0/L0 wake transitions");
+SYSCTL_QUAD(_hw_peach, OID_AUTO, idle_releases, CTLFLAG_RD | CTLFLAG_LOCKED, &g_peach.stat_idle_releases,
+    "MHI idle hysteresis releases to L1/M2");
+SYSCTL_QUAD(_hw_peach, OID_AUTO, l1_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &g_peach.stat_l1_samples,
+    "PCIe0 LTSSM samples observed in L1/L1SS");
+SYSCTL_QUAD(_hw_peach, OID_AUTO, zero_mmio_polls, CTLFLAG_RD | CTLFLAG_LOCKED, &g_peach.stat_zero_mmio_polls,
+    "MHI idle event polls satisfied from host DRAM with zero EP MMIO");
+SYSCTL_PROC(_hw_peach, OID_AUTO, wake_held, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_peach_wake_held, "IU", "1 while MHI SOC_WAKE/DEV_WAKE holds link in M0/L0");
+
 /* ---- low-level MMIO & unaligned-safe LE helpers --------------------------------------------------- */
 
 static inline uint32_t
@@ -475,6 +529,14 @@ peach_link_is_l0(uint32_t *dbg0_out)
 	return (v & 0x3fu) == 0x11u;
 }
 
+static inline bool
+peach_ltssm_is_l1(uint32_t state)
+{
+	return state == PEACH_LTSSM_L1_IDLE ||
+	       state == PEACH_LTSSM_L1_ENTRY ||
+	       state == PEACH_LTSSM_L1_SUBSTATE;
+}
+
 static bool
 peach_ltssm_is_transient(uint32_t state)
 {
@@ -482,28 +544,66 @@ peach_ltssm_is_transient(uint32_t state)
 	 * Transient DW PCIe LTSSM states that can recover back to L0 (0x11):
 	 *   0x07..0x0c: Configuration (S_CFG_LINKWD_START..S_CFG_IDLE)
 	 *   0x0d..0x10: Recovery (RCVRY_LOCK, RCVRY_SPEED, RCVRY_RCVRCFG, RCVRY_IDLE)
-	 *   0x12..0x15: PM low-power states (L0s, L123_SEND_EIDLE, L1_IDLE, L1 substate)
-	 *   0x1b:       L1_EXIT
+	 *   0x12..0x15: PM low-power states (L0s, L123_SEND_EIDLE, L1_IDLE, L1_ENTRY)
+	 *   0x1b:       L1_SUBSTATE / L1_EXIT
 	 *   0x20..0x23: Recovery.Equalization
 	 * Hard link-down states (DETECT 0x00..0x01, POLLING 0x02..0x06, DISABLED 0x17..0x19,
 	 * or 0x3f from 0xffffffff) return false immediately without spinning.
 	 */
 	return (state >= 0x07u && state <= 0x10u) ||
 	       (state >= 0x12u && state <= 0x15u) ||
-	       state == 0x1bu ||
+	       state == PEACH_LTSSM_L1_SUBSTATE ||
 	       (state >= 0x20u && state <= 0x23u);
 }
 
 static bool
 peach_wait_link_l0(uint32_t *dbg0_out, uint32_t max_us)
 {
-	uint32_t dbg0 = 0x11u;
+	uint32_t dbg0 = PEACH_LTSSM_L0;
 
 	if (peach_link_is_l0(&dbg0)) {
 		if (dbg0_out != NULL) {
 			*dbg0_out = dbg0;
 		}
 		return true;
+	}
+	if (peach_ltssm_is_l1(dbg0 & 0x3fu)) {
+		__atomic_fetch_add(&g_peach.stat_l1_samples, 1ULL, __ATOMIC_RELAXED);
+		if (pcie0_aspm_mode() > 0u) {
+			/*
+			 * Healthy ASPM L1/L1SS (0x14/0x15/0x1b): assert PARF_PM_CTRL_REQ_NOT_ENTR_L1
+			 * via pcie0_request_exit_l1() and poll DEBUG0 up to 5 ms until L0 (0x11).
+			 * Perform one benign BAR0 read if still in L1 to nudge downstream L1 exit.
+			 * NEVER call peach_mark_dead() on healthy L1!
+			 */
+			if (pcie0_request_exit_l1() || peach_link_is_l0(&dbg0)) {
+				__atomic_fetch_add(&g_peach.stat_l1_exits, 1ULL, __ATOMIC_RELAXED);
+				if (dbg0_out != NULL) {
+					*dbg0_out = dbg0;
+				}
+				return true;
+			}
+			if (peach_ltssm_is_l1(dbg0 & 0x3fu) && g_peach.ep.bar0 != NULL) {
+				(void)bar0_rd32(MHI_REG_STATUS);
+				for (uint32_t waited = 0u; waited < PEACH_MHI_L1_EXIT_MAX_US; waited += 50u) {
+					if (peach_link_is_l0(&dbg0)) {
+						__atomic_fetch_add(&g_peach.stat_l1_exits, 1ULL, __ATOMIC_RELAXED);
+						if (dbg0_out != NULL) {
+							*dbg0_out = dbg0;
+						}
+						return true;
+					}
+					if (!peach_ltssm_is_transient(dbg0 & 0x3fu)) {
+						break;
+					}
+					spin_us(50);
+				}
+			}
+			if (dbg0_out != NULL) {
+				*dbg0_out = dbg0;
+			}
+			return false;
+		}
 	}
 	if (max_us == 0u || !peach_ltssm_is_transient(dbg0 & 0x3fu)) {
 		if (dbg0_out != NULL) {
@@ -521,6 +621,16 @@ peach_wait_link_l0(uint32_t *dbg0_out, uint32_t max_us)
 			}
 			return true;
 		}
+		if (peach_ltssm_is_l1(dbg0 & 0x3fu) && pcie0_aspm_mode() > 0u) {
+			__atomic_fetch_add(&g_peach.stat_l1_samples, 1ULL, __ATOMIC_RELAXED);
+			if (pcie0_request_exit_l1() || peach_link_is_l0(&dbg0)) {
+				__atomic_fetch_add(&g_peach.stat_l1_exits, 1ULL, __ATOMIC_RELAXED);
+				if (dbg0_out != NULL) {
+					*dbg0_out = dbg0;
+				}
+				return true;
+			}
+		}
 		if (!peach_ltssm_is_transient(dbg0 & 0x3fu)) {
 			break;
 		}
@@ -535,8 +645,12 @@ peach_wait_link_l0(uint32_t *dbg0_out, uint32_t max_us)
 static inline bool
 mhi_doorbell64(uint32_t off_lo, uint64_t val)
 {
-	if (!peach_wait_link_l0(NULL, 25000u)) {
-		g_peach.dead = true;
+	uint32_t dbg0 = PEACH_LTSSM_L0;
+
+	if (!peach_wait_link_l0(&dbg0, 25000u)) {
+		if (!peach_ltssm_is_l1(dbg0 & 0x3fu)) {
+			g_peach.dead = true;
+		}
 		return false;
 	}
 	bar0_wr32(off_lo + 4u, (uint32_t)(val >> 32));
@@ -774,7 +888,20 @@ peach_chip_wr32(uint32_t off, uint32_t val)
 uint32_t
 peach_mhi_bar0_rd32(uint32_t off)
 {
-	if (g_peach.ep.bar0 == NULL || g_peach.dead || !peach_link_is_l0(NULL)) {
+	uint32_t val;
+
+	if (g_peach.ep.bar0 == NULL || g_peach.dead) {
+		return 0xffffffffu;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return 0xffffffffu;
+		}
+		val = bar0_rd32(off);
+		peach_mhi_wake_put();
+		return val;
+	}
+	if (!peach_wait_link_l0(NULL, 5000u)) {
 		return 0xffffffffu;
 	}
 	return bar0_rd32(off);
@@ -783,7 +910,18 @@ peach_mhi_bar0_rd32(uint32_t off)
 void
 peach_mhi_bar0_wr32(uint32_t off, uint32_t val)
 {
-	if (g_peach.ep.bar0 == NULL || g_peach.dead || !peach_link_is_l0(NULL)) {
+	if (g_peach.ep.bar0 == NULL || g_peach.dead) {
+		return;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return;
+		}
+		bar0_wr32(off, val);
+		peach_mhi_wake_put();
+		return;
+	}
+	if (!peach_wait_link_l0(NULL, 5000u)) {
 		return;
 	}
 	bar0_wr32(off, val);
@@ -792,7 +930,20 @@ peach_mhi_bar0_wr32(uint32_t off, uint32_t val)
 uint32_t
 peach_mhi_chip_rd32(uint32_t off)
 {
-	if (g_peach.ep.bar0 == NULL || g_peach.dead || !peach_wait_link_l0(NULL, 25000u)) {
+	uint32_t val;
+
+	if (g_peach.ep.bar0 == NULL || g_peach.dead) {
+		return 0xffffffffu;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return 0xffffffffu;
+		}
+		val = peach_chip_rd32(off);
+		peach_mhi_wake_put();
+		return val;
+	}
+	if (!peach_wait_link_l0(NULL, 25000u)) {
 		return 0xffffffffu;
 	}
 	return peach_chip_rd32(off);
@@ -801,7 +952,18 @@ peach_mhi_chip_rd32(uint32_t off)
 void
 peach_mhi_chip_wr32(uint32_t off, uint32_t val)
 {
-	if (g_peach.ep.bar0 == NULL || g_peach.dead || !peach_wait_link_l0(NULL, 25000u)) {
+	if (g_peach.ep.bar0 == NULL || g_peach.dead) {
+		return;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return;
+		}
+		peach_chip_wr32(off, val);
+		peach_mhi_wake_put();
+		return;
+	}
+	if (!peach_wait_link_l0(NULL, 25000u)) {
 		return;
 	}
 	peach_chip_wr32(off, val);
@@ -1593,10 +1755,12 @@ peach_elem_write(uint8_t *at, uint64_t ptr, uint32_t dword0, uint32_t dword1)
 static void
 peach_mhi_set_state(uint32_t state)
 {
-	uint32_t ctrl;
+	uint32_t ctrl, dbg0 = PEACH_LTSSM_L0;
 
-	if (!peach_link_is_l0(NULL)) {
-		g_peach.dead = true;
+	if (!peach_wait_link_l0(&dbg0, 5000u)) {
+		if (!peach_ltssm_is_l1(dbg0 & 0x3fu)) {
+			g_peach.dead = true;
+		}
 		return;
 	}
 	ctrl = bar0_rd32(MHI_REG_CTRL);
@@ -2364,27 +2528,53 @@ peach_ring_slot_of(const struct peach_chan_ring *r, uint64_t ptr)
 static void
 peach_ring_all_doorbells(void)
 {
-	if (!peach_link_is_l0(NULL)) {
-		g_peach.dead = true;
+	uint32_t dbg0 = PEACH_LTSSM_L0;
+	bool took_wake = false;
+
+	if (pcie0_aspm_mode() > 0u && !__atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE)) {
+		if (!peach_mhi_wake_sync()) {
+			return;
+		}
+		took_wake = true;
+	}
+	if (!peach_wait_link_l0(&dbg0, 5000u)) {
+		if (!peach_ltssm_is_l1(dbg0 & 0x3fu)) {
+			g_peach.dead = true;
+		}
+		if (took_wake) {
+			peach_mhi_wake_put();
+		}
 		return;
 	}
 	for (uint32_t r = 0; r < MHI_NUM_EVENT_RINGS; r++) {
 		uint8_t *ctx = peach_event_ctx(r);
 		peach_mhi_dma_inval(ctx, MHI_CTX_STRIDE);
 		if (!mhi_doorbell64(g_peach.erdb_off + 8u * r, le64_get(ctx + 36))) {
+			if (took_wake) {
+				peach_mhi_wake_put();
+			}
 			return;
 		}
 	}
 	if (g_peach.cmd_pending_iova != 0ULL) {
 		if (!mhi_doorbell64(MHI_REG_CRDB_LO, le64_get(g_peach.cmd.ctx + 36))) {
+			if (took_wake) {
+				peach_mhi_wake_put();
+			}
 			return;
 		}
 	}
 	if (g_peach.ipcr_ready) {
 		if (!mhi_doorbell64(g_peach.chdb_off + 8u * MHI_CHAN_IPCR_OUT, le64_get(g_peach.ch_out.ctx + 36))) {
+			if (took_wake) {
+				peach_mhi_wake_put();
+			}
 			return;
 		}
 		(void)mhi_doorbell64(g_peach.chdb_off + 8u * MHI_CHAN_IPCR_IN, le64_get(g_peach.ch_in.ctx + 36));
+	}
+	if (took_wake) {
+		peach_mhi_wake_put();
 	}
 }
 
@@ -2392,8 +2582,27 @@ static uint32_t
 peach_ipcr_post_rx(void)
 {
 	uint32_t posted = 0u;
+	bool has_free = false;
+	bool took_wake = false;
 
-	if (!g_peach.ipcr_ready || !peach_link_is_l0(NULL)) {
+	if (!g_peach.ipcr_ready || g_peach.dead) {
+		return 0u;
+	}
+	for (uint32_t i = 0; i < MHI_IPCR_RX_BUFS; i++) {
+		if (!g_peach.rx_bufs[i].busy && g_peach.rx_bufs[i].va != NULL) {
+			has_free = true;
+			break;
+		}
+	}
+	if (!has_free) {
+		return 0u;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return 0u;
+		}
+		took_wake = true;
+	} else if (!peach_wait_link_l0(NULL, 5000u)) {
 		return 0u;
 	}
 	for (uint32_t i = 0; i < MHI_IPCR_RX_BUFS; i++) {
@@ -2423,10 +2632,43 @@ peach_ipcr_post_rx(void)
 		le64_put(g_peach.ch_in.ctx + 36, wp);
 		peach_mhi_dma_clean(g_peach.ch_in.ctx, MHI_CTX_STRIDE);
 		if (!mhi_doorbell64(g_peach.chdb_off + 8u * MHI_CHAN_IPCR_IN, wp)) {
-			return 0u;
+			posted = 0u;
 		}
 	}
+	if (took_wake) {
+		peach_mhi_wake_put();
+	}
 	return posted;
+}
+
+/* Zero-MMIO host-DRAM check: true if ER[0] or ER[1] has unconsumed events written by EP DMA. */
+static bool
+peach_er_has_pending(void)
+{
+	if (g_peach.mhi_va == NULL || g_peach.erdb_off == 0u) {
+		return false;
+	}
+	for (uint32_t ring = 0; ring < MHI_NUM_EVENT_RINGS; ring++) {
+		uint8_t *ctx = peach_event_ctx(ring);
+		uint64_t base, length, rp, at;
+
+		peach_mhi_dma_inval(ctx, MHI_CTX_STRIDE);
+		base = le64_get(ctx + 12);
+		length = le64_get(ctx + 20);
+		rp = le64_get(ctx + 28);
+		if (length == 0ULL || rp < base || rp >= base + length ||
+		    ((rp - base) % MHI_ELEM_SIZE) != 0ULL) {
+			continue;
+		}
+		at = g_peach.er_acked[ring];
+		if (at < base || at >= base + length) {
+			at = base;
+		}
+		if (at != rp) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static unsigned
@@ -2536,8 +2778,14 @@ peach_poll_event_ring(uint32_t ring)
 			    ring, code, peach_state_name(code));
 			if (code == MHI_STATE_M1) {
 				peach_mhi_set_state(MHI_STATE_M2);
-				(void)peach_mhi_dev_wake(false);
-				(void)peach_mhi_dev_wake(true);
+				if (pcie0_aspm_mode() > 0u &&
+				    !__atomic_load_n(&g_peach.force_wake_pinned, __ATOMIC_ACQUIRE) &&
+				    __atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) == 0) {
+					(void)peach_mhi_dev_wake(false);
+				} else {
+					(void)peach_mhi_dev_wake(false);
+					(void)peach_mhi_dev_wake(true);
+				}
 			} else if (code == MHI_STATE_M0) {
 				peach_ring_all_doorbells();
 			} else if (code == MHI_STATE_SYS_ERR) {
@@ -3105,6 +3353,10 @@ peach_mhi_start(const struct hakios_pcie_ep *ep)
 	}
 	g_peach.ipcr_ready = true;
 	g_peach.started = true;
+	__atomic_store_n(&g_peach.wake_held, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_peach.force_wake_pinned, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_peach.wake_refcnt, 0, __ATOMIC_RELEASE);
+	g_peach.last_activity_us = now_us();
 	{
 		uint32_t posted = peach_ipcr_post_rx();
 		hakios_pcie_say("peach_mhi: IPCR ch 20/21 started (%u DL RX buffers posted)\n", posted);
@@ -3120,9 +3372,18 @@ peach_mhi_ipcr_send(const void *buf, uint32_t len, uint32_t timeout_ms)
 	uint8_t *elem;
 	uint64_t new_wp;
 	uint64_t deadline_us;
+	bool took_wake = false;
+	bool ok = false;
 
-	if (!g_peach.ipcr_ready || g_peach.dead || buf == NULL || len == 0u || len > MHI_IPCR_BUF_BYTES ||
-	    !peach_wait_link_l0(NULL, 25000u)) {
+	if (!g_peach.ipcr_ready || g_peach.dead || buf == NULL || len == 0u || len > MHI_IPCR_BUF_BYTES) {
+		return false;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return false;
+		}
+		took_wake = true;
+	} else if (!peach_wait_link_l0(NULL, 25000u)) {
 		return false;
 	}
 	deadline_us = now_us() + (uint64_t)timeout_ms * 1000ULL;
@@ -3140,7 +3401,7 @@ peach_mhi_ipcr_send(const void *buf, uint32_t len, uint32_t timeout_ms)
 		}
 		(void)peach_poll_events();
 		if (g_peach.dead || now_us() >= deadline_us) {
-			return false;
+			goto out;
 		}
 		sleep_us(200);
 	}
@@ -3150,7 +3411,7 @@ peach_mhi_ipcr_send(const void *buf, uint32_t len, uint32_t timeout_ms)
 	if (next == g_peach.ch_out.rp) {
 		(void)peach_poll_events();
 		if (next == g_peach.ch_out.rp) {
-			return false;
+			goto out;
 		}
 	}
 
@@ -3169,11 +3430,12 @@ peach_mhi_ipcr_send(const void *buf, uint32_t len, uint32_t timeout_ms)
 	le64_put(g_peach.ch_out.ctx + 36, new_wp);
 	peach_mhi_dma_clean(g_peach.ch_out.ctx, MHI_CTX_STRIDE);
 	if (!mhi_doorbell64(g_peach.chdb_off + 8u * MHI_CHAN_IPCR_OUT, new_wp)) {
-		return false;
+		goto out;
 	}
 
 	if (timeout_ms == 0u) {
-		return true;
+		ok = true;
+		goto out;
 	}
 	/* Wait for TX completion while preserving any Ch 21 RX packets in rx_q. */
 	while (g_peach.tx_bufs[tx_idx].busy) {
@@ -3182,11 +3444,16 @@ peach_mhi_ipcr_send(const void *buf, uint32_t len, uint32_t timeout_ms)
 			break;
 		}
 		if (g_peach.dead || now_us() >= deadline_us) {
-			return false;
+			goto out;
 		}
 		sleep_us(200);
 	}
-	return true;
+	ok = true;
+out:
+	if (took_wake) {
+		peach_mhi_wake_put();
+	}
+	return ok;
 }
 
 int
@@ -3203,7 +3470,14 @@ peach_mhi_ipcr_recv(void *buf, uint32_t cap, uint32_t timeout_ms)
 	deadline_us = now_us() + (uint64_t)timeout_ms * 1000ULL;
 
 	for (;;) {
-		(void)peach_poll_events();
+		if (pcie0_aspm_mode() == 0u || __atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE)) {
+			(void)peach_poll_events();
+		} else if (peach_er_has_pending()) {
+			if (peach_mhi_wake_sync()) {
+				(void)peach_poll_events();
+				peach_mhi_wake_put();
+			}
+		}
 		if (g_peach.rx_q_head != g_peach.rx_q_tail) {
 			struct peach_rx_ready item = g_peach.rx_q[g_peach.rx_q_head];
 			struct peach_ipcr_buf *rb = &g_peach.rx_bufs[item.slot];
@@ -3281,10 +3555,10 @@ peach_mark_dead(const char *tag, uint32_t dbg0_hint, bool have_mhist, uint32_t m
 }
 
 static bool
-peach_mhi_soc_wake_assert(void)
+peach_mhi_soc_wake_assert_locked(bool verbose)
 {
 	if (g_peach.dead || g_peach.ep.bar0 == NULL ||
-	    !peach_wait_link_l0(NULL, 5000u)) {
+	    !peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
 		return false;
 	}
 	if (g_peach.soc_wake_held && g_peach.soc_wake_acked) {
@@ -3292,7 +3566,9 @@ peach_mhi_soc_wake_assert(void)
 	}
 	if (!g_peach.dev_wake_on) {
 		if (!peach_mhi_dev_wake(true)) {
-			hakios_pcie_say("peach_mhi: soc_wake on failed (DEV_WAKE doorbell)\n");
+			if (verbose) {
+				hakios_pcie_say("peach_mhi: soc_wake on failed (DEV_WAKE doorbell)\n");
+			}
 			return false;
 		}
 	}
@@ -3309,7 +3585,8 @@ peach_mhi_soc_wake_assert(void)
 			val = 0xffffffffu;
 			break;
 		}
-		val = peach_mhi_chip_rd32(PCIE_SOC_WAKE_ACK_CHIP_REG);
+		/* Direct unlocked chip_rd32 to avoid recursive wake_sync while holding peach_wake_lock. */
+		val = peach_chip_rd32(PCIE_SOC_WAKE_ACK_CHIP_REG);
 		if (val == PCIE_SOC_WAKE_ACK_VAL) {
 			break;
 		}
@@ -3319,52 +3596,279 @@ peach_mhi_soc_wake_assert(void)
 	}
 	bool ok = (val == PCIE_SOC_WAKE_ACK_VAL);
 	g_peach.soc_wake_acked = ok;
-	hakios_pcie_say("peach_mhi: soc_wake on %s val=0x%x polls=%u\n",
-	    ok ? "ok" : "timeout", val, polls);
+	if (verbose || !ok) {
+		hakios_pcie_say("peach_mhi: soc_wake on %s val=0x%x polls=%u\n",
+		    ok ? "ok" : "timeout", val, polls);
+	}
 	return ok;
+}
+
+bool
+peach_mhi_wake_sync(void)
+{
+	if (!g_peach.started || g_peach.dead || g_peach.ep.bar0 == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&peach_wake_lock);
+	__atomic_fetch_add(&g_peach.wake_refcnt, 1, __ATOMIC_ACQ_REL);
+	g_peach.last_activity_us = now_us();
+
+	if (__atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&peach_wake_lock);
+		if (!peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
+			lck_mtx_lock(&peach_wake_lock);
+			if (__atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) > 0) {
+				__atomic_fetch_sub(&g_peach.wake_refcnt, 1, __ATOMIC_ACQ_REL);
+			}
+			lck_mtx_unlock(&peach_wake_lock);
+			return false;
+		}
+		return true;
+	}
+
+	/* Sleeping in L1/M2: exit L1 first, then re-assert DEV_WAKE + PCIE_SOC_WAKE. */
+	if (pcie0_aspm_mode() > 0u) {
+		(void)pcie0_request_exit_l1();
+	}
+	if (!peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
+		if (__atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) > 0) {
+			__atomic_fetch_sub(&g_peach.wake_refcnt, 1, __ATOMIC_ACQ_REL);
+		}
+		lck_mtx_unlock(&peach_wake_lock);
+		return false;
+	}
+	if (!peach_mhi_soc_wake_assert_locked(false)) {
+		if (__atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) > 0) {
+			__atomic_fetch_sub(&g_peach.wake_refcnt, 1, __ATOMIC_ACQ_REL);
+		}
+		/* Roll back partial hardware wake on ACK timeout when no other holder remains. */
+		if (__atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) == 0 &&
+		    !__atomic_load_n(&g_peach.force_wake_pinned, __ATOMIC_ACQUIRE) &&
+		    g_peach.ep.bar0 != NULL && peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
+			if (g_peach.soc_wake_held) {
+				bar0_wr32(PCIE_SOC_WAKE_PCIE_LOCAL_REG, 0u);
+				(void)bar0_rd32(PCIE_SOC_WAKE_PCIE_LOCAL_REG);
+				g_peach.soc_wake_held = false;
+				g_peach.soc_wake_acked = false;
+			}
+			if (g_peach.dev_wake_on) {
+				(void)peach_mhi_dev_wake(false);
+			}
+			if (!g_peach.soc_wake_held && !g_peach.dev_wake_on && pcie0_aspm_mode() > 0u) {
+				pcie0_allow_l1();
+			}
+		}
+		lck_mtx_unlock(&peach_wake_lock);
+		return false;
+	}
+	__atomic_store_n(&g_peach.wake_held, true, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&g_peach.stat_wake_cycles, 1ULL, __ATOMIC_RELAXED);
+	g_peach.last_activity_us = now_us();
+	lck_mtx_unlock(&peach_wake_lock);
+	return true;
+}
+
+void
+peach_mhi_wake_put(void)
+{
+	lck_mtx_lock(&peach_wake_lock);
+	if (__atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) > 0) {
+		__atomic_fetch_sub(&g_peach.wake_refcnt, 1, __ATOMIC_ACQ_REL);
+	}
+	g_peach.last_activity_us = now_us();
+	lck_mtx_unlock(&peach_wake_lock);
+}
+
+void
+peach_mhi_force_wake_unpin(void)
+{
+	lck_mtx_lock(&peach_wake_lock);
+	__atomic_store_n(&g_peach.force_wake_pinned, false, __ATOMIC_RELEASE);
+	g_peach.last_activity_us = now_us();
+	lck_mtx_unlock(&peach_wake_lock);
+}
+
+bool
+peach_mhi_wake_release_idle(uint64_t idle_threshold_us)
+{
+	uint64_t now;
+
+	if (pcie0_aspm_mode() == 0u || !g_peach.started || g_peach.dead) {
+		return false;
+	}
+	if (idle_threshold_us == 0ULL) {
+		idle_threshold_us = PEACH_MHI_IDLE_RELEASE_US;
+	}
+	lck_mtx_lock(&peach_wake_lock);
+	if ((!__atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE) &&
+	     !g_peach.soc_wake_held && !g_peach.dev_wake_on) ||
+	    __atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) > 0 ||
+	    __atomic_load_n(&g_peach.force_wake_pinned, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&peach_wake_lock);
+		return false;
+	}
+	now = now_us();
+	if (now >= g_peach.last_activity_us && (now - g_peach.last_activity_us) < idle_threshold_us) {
+		lck_mtx_unlock(&peach_wake_lock);
+		return false;
+	}
+	/* Do not drop wake if host-DRAM event rings already have pending firmware events. */
+	if (peach_er_has_pending()) {
+		lck_mtx_unlock(&peach_wake_lock);
+		return false;
+	}
+
+	/*
+	 * Clear SOC_WAKE (BAR0+0x3004) and DEV_WAKE doorbell only with confirmed L0.
+	 * If link wake or DEV_WAKE deassertion fails, keep wake_held/state consistent and
+	 * do NOT call pcie0_allow_l1() so software never claims idle while HW wake is stuck on.
+	 */
+	if (g_peach.soc_wake_held || g_peach.dev_wake_on) {
+		if (g_peach.ep.bar0 == NULL || !peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
+			lck_mtx_unlock(&peach_wake_lock);
+			return false;
+		}
+	}
+	if (g_peach.soc_wake_held) {
+		bar0_wr32(PCIE_SOC_WAKE_PCIE_LOCAL_REG, 0u);
+		(void)bar0_rd32(PCIE_SOC_WAKE_PCIE_LOCAL_REG);
+		g_peach.soc_wake_held = false;
+		g_peach.soc_wake_acked = false;
+	}
+	if (g_peach.dev_wake_on) {
+		if (!peach_mhi_dev_wake(false)) {
+			lck_mtx_unlock(&peach_wake_lock);
+			return false;
+		}
+	}
+	__atomic_store_n(&g_peach.wake_held, false, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&g_peach.stat_idle_releases, 1ULL, __ATOMIC_RELAXED);
+	pcie0_allow_l1();
+	lck_mtx_unlock(&peach_wake_lock);
+	return true;
+}
+
+void
+peach_mhi_get_pm_stats(struct peach_mhi_pm_stats *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->l1_exits = __atomic_load_n(&g_peach.stat_l1_exits, __ATOMIC_RELAXED);
+	out->wake_cycles = __atomic_load_n(&g_peach.stat_wake_cycles, __ATOMIC_RELAXED);
+	out->idle_releases = __atomic_load_n(&g_peach.stat_idle_releases, __ATOMIC_RELAXED);
+	out->l1_samples = __atomic_load_n(&g_peach.stat_l1_samples, __ATOMIC_RELAXED);
+	out->zero_mmio_polls = __atomic_load_n(&g_peach.stat_zero_mmio_polls, __ATOMIC_RELAXED);
+	out->wake_refcnt = __atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE);
+	out->wake_held = __atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE);
 }
 
 bool
 peach_mhi_force_wake(bool enable)
 {
 	if (!enable) {
+		bool cleared = true;
+
+		lck_mtx_lock(&peach_wake_lock);
+		__atomic_store_n(&g_peach.force_wake_pinned, false, __ATOMIC_RELEASE);
 		if (g_peach.soc_wake_held) {
-			g_peach.soc_wake_held = false;
-			g_peach.soc_wake_acked = false;
-			if (g_peach.ep.bar0 != NULL && peach_link_is_l0(NULL)) {
+			if (g_peach.ep.bar0 != NULL && peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
 				bar0_wr32(PCIE_SOC_WAKE_PCIE_LOCAL_REG, 0u);
 				(void)bar0_rd32(PCIE_SOC_WAKE_PCIE_LOCAL_REG);
+				g_peach.soc_wake_held = false;
+				g_peach.soc_wake_acked = false;
+			} else {
+				cleared = false;
 			}
 		}
-		return true;
+		if (cleared && pcie0_aspm_mode() > 0u &&
+		    __atomic_load_n(&g_peach.wake_refcnt, __ATOMIC_ACQUIRE) == 0) {
+			if (g_peach.dev_wake_on) {
+				if (g_peach.ep.bar0 == NULL ||
+				    !peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US) ||
+				    !peach_mhi_dev_wake(false)) {
+					cleared = false;
+				}
+			}
+			if (cleared) {
+				__atomic_store_n(&g_peach.wake_held, false, __ATOMIC_RELEASE);
+				pcie0_allow_l1();
+			}
+		}
+		lck_mtx_unlock(&peach_wake_lock);
+		return cleared;
 	}
 
 	if (!g_peach.started) {
 		return false;
 	}
-	return peach_mhi_soc_wake_assert();
+	lck_mtx_lock(&peach_wake_lock);
+	if (pcie0_aspm_mode() > 0u) {
+		(void)pcie0_request_exit_l1();
+	}
+	bool ok = peach_mhi_soc_wake_assert_locked(true);
+	if (ok) {
+		__atomic_store_n(&g_peach.force_wake_pinned, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_peach.wake_held, true, __ATOMIC_RELEASE);
+		g_peach.last_activity_us = now_us();
+	}
+	lck_mtx_unlock(&peach_wake_lock);
+	return ok;
 }
 
 bool
 peach_mhi_check_alive(void)
 {
-	uint32_t dbg0 = 0x11u;
+	uint32_t dbg0 = PEACH_LTSSM_L0;
 	uint32_t mhistatus, mhi_state, ee;
+	bool took_wake = false;
 
 	if (!g_peach.started || g_peach.dead || g_peach.ep.bar0 == NULL) {
 		return false;
 	}
+	/* Zero-MMIO fast path when ASPM is active and link is cleanly sleeping in L1/M2. */
+	if (pcie0_aspm_mode() > 0u && !__atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE)) {
+		if (g_peach.ep.dbi_debug0 == NULL) {
+			return true;
+		}
+		dbg0 = mmio_rd((vm_offset_t)g_peach.ep.dbi_debug0);
+		uint32_t st = dbg0 & 0x3fu;
+		if (peach_ltssm_is_l1(st)) {
+			__atomic_fetch_add(&g_peach.stat_l1_samples, 1ULL, __ATOMIC_RELAXED);
+			return true;
+		}
+		if (st == PEACH_LTSSM_L0 || st == PEACH_LTSSM_L0S) {
+			return true;
+		}
+		/* Unexpected LTSSM state while sleeping: wake and perform full BAR0 alive check. */
+		if (peach_mhi_wake_sync()) {
+			took_wake = true;
+		}
+	}
 	if (!peach_wait_link_l0(&dbg0, 25000u)) {
+		if (took_wake) {
+			peach_mhi_wake_put();
+		}
+		if (pcie0_aspm_mode() > 0u && peach_ltssm_is_l1(dbg0 & 0x3fu)) {
+			/* NEVER mark dead on healthy L1/L1SS when ASPM L1 is active. */
+			return true;
+		}
 		peach_mark_dead("check_alive_not_l0", dbg0, false, 0xffffffffu, false, 0xffffffffu);
 		return false;
 	}
 	mhistatus = bar0_rd32(MHI_REG_STATUS);
 	if (mhistatus == 0xffffffffu) {
+		if (took_wake) {
+			peach_mhi_wake_put();
+		}
 		peach_mark_dead("check_alive_bar0_ff", dbg0, true, mhistatus, false, 0xffffffffu);
 		return false;
 	}
 	mhi_state = (mhistatus >> MHI_STATUS_STATE_SHIFT) & 0xffu;
 	ee = bar0_rd32(g_peach.ep.bhioff + BHI_OFF_EXECENV);
+	if (took_wake) {
+		peach_mhi_wake_put();
+	}
 	if ((mhistatus & MHI_STATUS_SYS_ERR) != 0u || mhi_state == MHI_STATE_SYS_ERR || ee == MHI_EE_RDDM) {
 		peach_mark_dead("check_alive_sys_err", dbg0, true, mhistatus, true, ee);
 		return false;
@@ -3375,12 +3879,41 @@ peach_mhi_check_alive(void)
 bool
 peach_mhi_poll_events(void)
 {
-	uint32_t dbg0 = 0x11u;
+	uint32_t dbg0 = PEACH_LTSSM_L0;
 
 	if (!g_peach.started || g_peach.dead) {
 		return false;
 	}
+	/*
+	 * Zero-MMIO idle poll fast path: when ASPM is active and wake_held == false, check
+	 * host-DRAM event rings first without touching BAR0 or doorbells so PCIe stays in L1/M2.
+	 */
+	if (pcie0_aspm_mode() > 0u && !__atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE)) {
+		if (!peach_er_has_pending()) {
+			__atomic_fetch_add(&g_peach.stat_zero_mmio_polls, 1ULL, __ATOMIC_RELAXED);
+			if (g_peach.ep.dbi_debug0 != NULL) {
+				uint32_t st = mmio_rd((vm_offset_t)g_peach.ep.dbi_debug0) & 0x3fu;
+				if (peach_ltssm_is_l1(st)) {
+					__atomic_fetch_add(&g_peach.stat_l1_samples, 1ULL, __ATOMIC_RELAXED);
+				}
+			}
+			return true;
+		}
+		if (!peach_mhi_wake_sync()) {
+			return !g_peach.dead;
+		}
+		(void)peach_poll_events();
+		peach_mhi_wake_put();
+		if (g_peach.dead) {
+			peach_mark_dead("poll_events_dead", dbg0, false, 0xffffffffu, false, 0xffffffffu);
+			return false;
+		}
+		return true;
+	}
 	if (!peach_wait_link_l0(&dbg0, 25000u)) {
+		if (pcie0_aspm_mode() > 0u && peach_ltssm_is_l1(dbg0 & 0x3fu)) {
+			return true;
+		}
 		peach_mark_dead("poll_events_not_l0", dbg0, false, 0xffffffffu, false, 0xffffffffu);
 		return false;
 	}
@@ -3395,25 +3928,52 @@ peach_mhi_poll_events(void)
 uint32_t
 peach_mhi_exec_env(void)
 {
-	if (!g_peach.started || g_peach.ep.bar0 == NULL || !peach_wait_link_l0(NULL, 25000u)) {
+	uint32_t ee;
+	bool took_wake = false;
+
+	if (!g_peach.started || g_peach.ep.bar0 == NULL) {
 		return 0xffffffffu;
 	}
 	if (g_peach.ep.bhioff < 0x100u || (g_peach.ep.bhioff & 3u) != 0u ||
 	    g_peach.ep.bhioff + BHI_OFF_EXECENV + 4u > g_peach.ep.bar0_size) {
 		return 0xffffffffu;
 	}
-	return bar0_rd32(g_peach.ep.bhioff + BHI_OFF_EXECENV);
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return 0xffffffffu;
+		}
+		took_wake = true;
+	} else if (!peach_wait_link_l0(NULL, 25000u)) {
+		return 0xffffffffu;
+	}
+	ee = bar0_rd32(g_peach.ep.bhioff + BHI_OFF_EXECENV);
+	if (took_wake) {
+		peach_mhi_wake_put();
+	}
+	return ee;
 }
 
 uint32_t
 peach_mhi_state(void)
 {
 	uint32_t mhistatus;
+	bool took_wake = false;
 
-	if (!g_peach.started || g_peach.ep.bar0 == NULL || !peach_wait_link_l0(NULL, 25000u)) {
+	if (!g_peach.started || g_peach.ep.bar0 == NULL) {
+		return 0xffffffffu;
+	}
+	if (pcie0_aspm_mode() > 0u) {
+		if (!peach_mhi_wake_sync()) {
+			return 0xffffffffu;
+		}
+		took_wake = true;
+	} else if (!peach_wait_link_l0(NULL, 25000u)) {
 		return 0xffffffffu;
 	}
 	mhistatus = bar0_rd32(MHI_REG_STATUS);
+	if (took_wake) {
+		peach_mhi_wake_put();
+	}
 	if (mhistatus == 0xffffffffu) {
 		return 0xffffffffu;
 	}
@@ -3423,13 +3983,38 @@ peach_mhi_state(void)
 void
 peach_mhi_stop(void)
 {
-	/* Normal thread context stop: release PCIE_SOC_WAKE then deassert DEV_WAKE before lock-free quiesce. */
-	if (g_peach.soc_wake_held) {
-		(void)peach_mhi_force_wake(false);
+	/* Unconditionally wake link back to L0 before releasing SOC_WAKE & DEV_WAKE. */
+	if (pcie0_aspm_mode() > 0u || !__atomic_load_n(&g_peach.wake_held, __ATOMIC_ACQUIRE)) {
+		(void)pcie0_request_exit_l1();
+		(void)peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US);
 	}
-	if (g_peach.dev_wake_on && g_peach.ep.bar0 != NULL && peach_link_is_l0(NULL)) {
+	if (g_peach.stat_l1_exits != 0ULL || g_peach.stat_wake_cycles != 0ULL ||
+	    g_peach.stat_idle_releases != 0ULL || g_peach.stat_l1_samples != 0ULL) {
+		hakios_pcie_say("peach_mhi: pm stats: l1_exits=%llu wake_cycles=%llu idle_releases=%llu "
+		    "l1_samples=%llu zero_mmio_polls=%llu\n",
+		    (unsigned long long)g_peach.stat_l1_exits,
+		    (unsigned long long)g_peach.stat_wake_cycles,
+		    (unsigned long long)g_peach.stat_idle_releases,
+		    (unsigned long long)g_peach.stat_l1_samples,
+		    (unsigned long long)g_peach.stat_zero_mmio_polls);
+	}
+	/* Normal thread context stop: release PCIE_SOC_WAKE then deassert DEV_WAKE while keeping link in L0. */
+	lck_mtx_lock(&peach_wake_lock);
+	__atomic_store_n(&g_peach.force_wake_pinned, false, __ATOMIC_RELEASE);
+	if (g_peach.soc_wake_held) {
+		g_peach.soc_wake_held = false;
+		g_peach.soc_wake_acked = false;
+		if (g_peach.ep.bar0 != NULL && peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
+			bar0_wr32(PCIE_SOC_WAKE_PCIE_LOCAL_REG, 0u);
+			(void)bar0_rd32(PCIE_SOC_WAKE_PCIE_LOCAL_REG);
+		}
+	}
+	if (g_peach.dev_wake_on && g_peach.ep.bar0 != NULL && peach_wait_link_l0(NULL, PEACH_MHI_L1_EXIT_MAX_US)) {
 		(void)peach_mhi_dev_wake(false);
 	}
+	__atomic_store_n(&g_peach.wake_held, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_peach.wake_refcnt, 0, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&peach_wake_lock);
 	g_peach.ipcr_ready = false;
 }
 
@@ -3442,6 +4027,9 @@ peach_mhi_quiesce_ep_nolock(void)
 	}
 	g_peach.ipcr_ready = false;
 	g_peach.started = false;
+	__atomic_store_n(&g_peach.wake_held, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_peach.force_wake_pinned, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_peach.wake_refcnt, 0, __ATOMIC_RELEASE);
 
 	if (!peach_link_is_l0(NULL)) {
 		g_peach.soc_wake_held = false;

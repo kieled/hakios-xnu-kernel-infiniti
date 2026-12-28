@@ -31,6 +31,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -981,13 +982,46 @@ say_state(const char *when)
 	    MILLI(m.sample[5].v[0]), m.sample[6].count, ssc.reports, ssc.answers, ssc.refusals, ssc.bad);
 }
 
+/* Weak fallback when backlight.c is not linked; strong atomic definition lives in drivers/board/backlight.c. */
+bool hakios_backlight_is_off(void);
+__attribute__((weak)) bool
+hakios_backlight_is_off(void)
+{
+	return false;
+}
+
+#define SSC_SCREEN_OFF_MASK \
+	((1u << HAKIOS_MOTION_ACCEL) | (1u << HAKIOS_MOTION_GYRO) | \
+	 (1u << HAKIOS_MOTION_MAG) | (1u << HAKIOS_MOTION_LIGHT))
+
+static bool ssc_screen_off_enabled = true;
+static bool ssc_screen_paused;
+static int ssc_wake;
+
+void hakios_ssc_backlight_changed(bool off);
+void
+hakios_ssc_backlight_changed(bool off __unused)
+{
+	thread_wakeup((event_t)&ssc_wake);
+}
+
 /* What streams follows what is wanted: a sensor started (at 50 Hz, or on change) or stopped, each as it changes. */
 static void
 follow_wanted(uint32_t *now_active)
 {
 	uint32_t *active_bits = now_active;
-
+	bool pause_now = ssc_screen_off_enabled && hakios_backlight_is_off();
 	uint32_t want = wanted;
+
+	if (pause_now) {
+		/* Pause high-rate/display sensors while screen is dark; preserve STEPS and PICKUP wake bits. */
+		want &= ~SSC_SCREEN_OFF_MASK;
+	}
+	if (pause_now != ssc_screen_paused) {
+		ssc_screen_paused = pause_now;
+		tell("ssc: screen %s — %s\n", pause_now ? "off" : "on",
+		    pause_now ? "pausing high-rate/display sensors (keeping steps/pickup)" : "resuming sensors");
+	}
 
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
@@ -1067,7 +1101,8 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			say_state(last_said == 0 ? "the first word" : "now");
 			last_said = now_ns();
 		}
-		sleep_ms(100);
+		assert_wait_timeout((event_t)&ssc_wake, THREAD_UNINT, 100, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS && ssc.peer != 0; s++) {
 		if ((active >> s) & 1) {
@@ -1083,12 +1118,19 @@ out:
 void
 hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 {
-	uint32_t on = 0, mask = 0;
+	uint32_t on = 0, mask = 0, screen_off = 1;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0) {
 		return;
 	}
+	/*
+	 * boot-arg ssc_screen_off=1 (default 1): while backlight is off, pause high-rate/display
+	 * sensors (accel, gyro, mag, light) while preserving steps and pick-up wake bits; 0 disables.
+	 */
+	PE_parse_boot_argn("ssc_screen_off", &screen_off, sizeof(screen_off));
+	ssc_screen_off_enabled = screen_off != 0;
+	ssc_screen_paused = false;
 	/*
 	 * boot-arg sensors_wanted=MASK: initial bitmask of sensors to stream (bits match
 	 * HAKIOS_MOTION_*, e.g. 0x7f for all seven); default 0x69 (accel, light, steps, pick-up).
@@ -1122,6 +1164,7 @@ hakios_ssc_dsp_down(void)
 		return;
 	}
 	ssc.wanted = false;
+	thread_wakeup((event_t)&ssc_wake);
 	for (unsigned ms = 0; ms < 2000 && ssc.runs; ms += 10) {
 		sleep_ms(10);
 	}

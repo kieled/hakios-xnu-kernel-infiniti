@@ -3427,19 +3427,19 @@ gen8_gpu_gov_frame_time_aware(void)
 	    55u, 55u, 3200u, 1u, true, false, true, false, &down_ticks, &high_ticks) == eff_idx,
 	    "light 3.2 ms frame at 55%% busy + boost stays in <=500 MHz efficiency band");
 
-	/* 2. Heavy blur frame (5.8 ms > 5.0 ms) from eff_idx ramps within 1 frame above boost_idx toward 902 MHz */
+	/* 2. Moderate heavy blur frame (5.8..6.2 ms, <= 6.5 ms) steps smoothly from 726 MHz floor (idx 12) -> 902 MHz (idx 14) */
 	uint32_t t1 = gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
 	    55u, 45u, 5800u, 1u, true, false, false, false, &down_ticks, &high_ticks);
-	CHECK(t1 >= 11u && high_ticks == 1u, "first heavy 5.8 ms frame jumps immediately to >= idx 11 (got %u)", t1);
+	CHECK(t1 == 12u && high_ticks == 0u, "first moderate heavy 5.8 ms frame steps to 726 MHz floor idx 12 (got %u)", t1);
 	uint32_t t2 = gpu_gov_compute_target_ft(min_idx, cap, t1, wake_idx, boost_idx, eff_idx,
 	    60u, 55u, 6200u, 1u, true, false, false, false, &down_ticks, &high_ticks);
-	CHECK(t2 == cap, "second consecutive heavy frame reaches 902 MHz cap (%u)", t2);
+	CHECK(t2 == cap, "second moderate heavy frame steps +2 to 902 MHz cap (%u)", t2);
 
-	/* 3. Extreme frame (>= 8.0 ms) jumps straight to cap on first tick */
+	/* 3. Extreme frame (>= 7.8 ms) from eff_idx jumps to >= 902 MHz on tick 1 (reaching cap=14 immediately) */
 	high_ticks = 0;
 	CHECK(gpu_gov_compute_target_ft(min_idx, cap, eff_idx, wake_idx, boost_idx, eff_idx,
 	    40u, 40u, 8200u, 1u, true, false, false, false, &down_ticks, &high_ticks) == cap,
-	    "extreme >=8.0 ms frame hits 902 MHz cap in 1 tick");
+	    "extreme >=7.8 ms frame reaches 902 MHz cap on tick 1");
 
 	/* 4. Once frame times drop <= 3.5 ms at moderate load, step down smoothly after hysteresis */
 	down_ticks = 0;
@@ -3570,13 +3570,17 @@ gen8_gpu_gov_frame_time_aware(void)
 		    45u, 35u, 6000u, 2u, true, false, false, false, &down_ticks, &high_ticks);
 		uint32_t active_t2 = gpu_gov_compute_target_ft(min_idx, cap, active_t1, wake_idx, boost_idx, eff_idx,
 		    50u, 45u, 6000u, 2u, true, false, false, false, &down_ticks, &high_ticks);
-		CHECK(active_t1 >= 14u && active_t2 == cap,
-		    "active 120 Hz heavy blur (dsub=2, raw=45, frame=6000 us) bursts immediately (%u -> %u)",
+		CHECK(active_t1 == 12u && active_t2 == cap,
+		    "active 120 Hz moderate heavy blur (dsub=2, raw=45, frame=6000 us) ramps smoothly (%u -> %u)",
 		    active_t1, active_t2);
 	}
 
-	/* 10. Wave 2.3: 1200 MHz heavy-burst cap (idx 18, bw_idx 11), <=500 MHz light efficiency band,
-	 *     160 MHz idle floor, and HAKIOS_PARAM_ACTIVITY_AGES query.
+	/* 10. Wave 3 Phase 3B stepped ramp at 1200 MHz cap (idx 18, bw_idx 11):
+	 *     - Light frames (<= 4.2 ms) stay strictly <= 500 MHz even under high busy/boost
+	 *     - Moderate heavy (5.0..6.5 ms) steps smoothly 726 -> 902 -> 1050 MHz, capped < 1200 MHz
+	 *     - Sustained heavy (> 6.5 ms) hits 902 -> 1050 -> 1200 MHz over 3 consecutive ticks
+	 *     - Extreme (>= 7.8 ms) hits 902 -> 1200 MHz in 2 consecutive ticks
+	 *     - Idle drops straight to 160 MHz floor
 	 */
 	{
 		const uint32_t cap1200 = (uint32_t)(adreno_gpu_profile->speed_count - 1u);
@@ -3588,35 +3592,68 @@ gen8_gpu_gov_frame_time_aware(void)
 		    cap1200, adreno_gpu_profile->speeds[cap1200].khz,
 		    gen8_bw_idx_for_khz(adreno_gpu_profile->speeds[cap1200].khz));
 
-		/* Light <=4.2 ms frame stays strictly <=500 MHz even when cap is 1200 MHz */
+		/* Light <=4.2 ms frame stays strictly <=500 MHz even at 85% busy + boost or when already >eff_idx */
 		down_ticks = 0;
 		high_ticks = 0;
 		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
 		    55u, 55u, 3800u, 1u, true, false, true, false, &down_ticks, &high_ticks) == eff_idx,
 		    "light 3.8 ms frame stays in <=500 MHz band even with 1200 MHz cap");
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		    90u, 75u, 4000u, 1u, true, false, true, false, &down_ticks, &high_ticks) == eff_idx,
+		    "light 4.0 ms frame at 90%% busy stays strictly <=500 MHz band");
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, 14u, wake_idx, boost_idx, eff_idx,
+		    90u, 80u, 3900u, 1u, true, false, false, false, &down_ticks, &high_ticks) == eff_idx,
+		    "light 3.9 ms frame from 902 MHz at 90%% busy clamps down to <=500 MHz band");
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, 14u, wake_idx, boost_idx, eff_idx,
+		    75u, 75u, 3900u, 1u, true, false, false, false, &down_ticks, &high_ticks) == eff_idx,
+		    "light 3.9 ms frame from 902 MHz at 75%% busy clamps down to <=500 MHz band");
+		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, 14u, wake_idx, boost_idx, eff_idx,
+		    55u, 55u, 3900u, 1u, true, false, false, false, &down_ticks, &high_ticks) == eff_idx,
+		    "light 3.9 ms frame from 902 MHz at 55%% busy clamps down to <=500 MHz band");
 
 		/* Idle still drops to 160 MHz (min_idx) */
 		CHECK(gpu_gov_compute_target_ft(min_idx, cap1200, cap1200, wake_idx, boost_idx, eff_idx,
 		    0u, 0u, 0u, 0u, false, true, false, false, &down_ticks, &high_ticks) == min_idx,
 		    "idle drops from 1200 MHz straight to 160 MHz floor");
 
-		/* Heavy >5.0 ms frame hits >= idx 14 (902 MHz) on tick 1 and 1200 MHz (idx 18) on tick 2 */
+		/* Moderate heavy (5.8..6.2 ms <= 6.5 ms): 726 (12) -> 902 (14) -> 1050 (16), NEVER 1200 MHz */
 		down_ticks = 0;
 		high_ticks = 0;
-		uint32_t b1 = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		uint32_t m1 = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
 		    55u, 45u, 5800u, 2u, true, false, false, false, &down_ticks, &high_ticks);
-		uint32_t b2 = gpu_gov_compute_target_ft(min_idx, cap1200, b1, wake_idx, boost_idx, eff_idx,
-		    65u, 55u, 6200u, 2u, true, false, false, false, &down_ticks, &high_ticks);
-		CHECK(b1 == 14u && b2 == cap1200,
-		    "heavy 5.8-6.2 ms blur ramps idx 9 -> %u (>=902 MHz) -> %u (1200 MHz)", b1, b2);
+		uint32_t m2 = gpu_gov_compute_target_ft(min_idx, cap1200, m1, wake_idx, boost_idx, eff_idx,
+		    60u, 55u, 6200u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t m3 = gpu_gov_compute_target_ft(min_idx, cap1200, m2, wake_idx, boost_idx, eff_idx,
+		    65u, 60u, 6400u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t m4 = gpu_gov_compute_target_ft(min_idx, cap1200, m3, wake_idx, boost_idx, eff_idx,
+		    70u, 65u, 6500u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(m1 == 12u && m2 == 14u && m3 == 16u && m4 == 16u && high_ticks == 0u,
+		    "moderate heavy 5.8-6.5 ms steps 12->14->16->16 (capped <1200 MHz): got %u->%u->%u->%u ht=%u",
+		    m1, m2, m3, m4, high_ticks);
 
-		/* Very heavy >=7.0 ms frame hits 1200 MHz cap in 1 tick */
+		/* Sustained heavy (> 6.5 ms, < 7.8 ms): 902 (14) -> 1050 (16) -> 1200 (18) in 3 ticks */
 		down_ticks = 0;
 		high_ticks = 0;
-		uint32_t b_hi = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
-		    45u, 40u, 7100u, 2u, true, false, false, false, &down_ticks, &high_ticks);
-		CHECK(b_hi == cap1200,
-		    "heavy >=7.0 ms frame jumps directly to 1200 MHz cap in 1 tick (got %u)", b_hi);
+		uint32_t s1 = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		    55u, 45u, 6800u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t s2 = gpu_gov_compute_target_ft(min_idx, cap1200, s1, wake_idx, boost_idx, eff_idx,
+		    65u, 55u, 7100u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t s3 = gpu_gov_compute_target_ft(min_idx, cap1200, s2, wake_idx, boost_idx, eff_idx,
+		    70u, 65u, 7200u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(s1 == 14u && s2 == 16u && s3 == cap1200 && high_ticks == 3u,
+		    "sustained >6.5 ms heavy steps 14->16->18 (1200 MHz on tick 3): got %u->%u->%u ht=%u",
+		    s1, s2, s3, high_ticks);
+
+		/* Extreme (>= 7.8 ms): 902 (14) on tick 1 -> 1200 (18) on tick 2 */
+		down_ticks = 0;
+		high_ticks = 0;
+		uint32_t e1 = gpu_gov_compute_target_ft(min_idx, cap1200, eff_idx, wake_idx, boost_idx, eff_idx,
+		    45u, 40u, 7800u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		uint32_t e2 = gpu_gov_compute_target_ft(min_idx, cap1200, e1, wake_idx, boost_idx, eff_idx,
+		    50u, 45u, 8100u, 2u, true, false, false, false, &down_ticks, &high_ticks);
+		CHECK(e1 == 14u && e2 == cap1200 && high_ticks == 2u,
+		    "extreme >=7.8 ms heavy steps 14->18 (1200 MHz on tick 2): got %u->%u ht=%u",
+		    e1, e2, high_ticks);
 
 		/* HAKIOS_PARAM_ACTIVITY_AGES selector returns weak fallback (~0ull) in standalone test */
 		CHECK(hakios_gpu_parameter(0x484b0001u, &ages_val) && ages_val == ~0ull,

@@ -37,7 +37,9 @@ extern "C" {
 #include <console/video_console.h>
 #include "../../bsd/dev/board/board.h"   /* (the board's table: flipping's pipe, control path and reservation) */
 #include "../../bsd/dev/board/dpu13_scanout.h"
+#include "../../bsd/dev/board/backlight_core.h"
 extern struct vc_info vinfo;            /* the boot framebuffer, as the text console knows it */
+extern uint64_t hakios_touch_last;
 }
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -275,6 +277,7 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 #define FLIP_NONE               (~0u)
 #define SSPP_SRC0_ADDR          0x14
 #define CTL_FLUSH               0x18
+#define CTL_START               0x1c
 #define INTF_INTR_STATUS        0x1c4                   /* (DPU 7's interface interrupts, dpu_hw_interrupts.c: bit 0 an underrun) */
 /* the pipe's fetch and its scaler (dpu_hw_sspp.c, dpu_hw_util.c: QSEED3, whose layout QSEED3LITE keeps; the device tree's
  * qcom,sde-sspp-qseed-off 0xa00, version 0x3000 as the pipe answers) */
@@ -302,12 +305,22 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
 static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
+#define INTF_FRAME_COUNT        0x0ac
+#define INTF_LINE_COUNT         0x0b0
 #define INTF_INTR_CLEAR         0x1c8
+#define INTF_TEAR_TEAR_CHECK_EN 0x284
+#define INTF_TEAR_LINE_COUNT    0x2b0
+#define INTF_TEAR_AUTOREFRESH_CONFIG 0x2b4
+#define INTF_TEAR_AUTOREFRESH_ENABLE (1u << 31)
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
 extern "C" void hakios_cpufreq_frame_hint(uint32_t gap_ms);
 extern "C" bool hakios_cpufreq_touch_recent(uint32_t window_ms);
+extern "C" uint64_t hakios_cpufreq_activity_ages(void) __attribute__((weak));
+extern "C" uint32_t hakios_ltpo_vrr_mode(void) __attribute__((weak));
+extern "C" bool hakios_panel_set_min_fps(uint32_t fps) __attribute__((weak));
+extern "C" void hakios_ltpo_vrr_set_autorefresh_stat(uint32_t reg_val) __attribute__((weak));
 extern "C" void hakios_gpu_boost(void) __attribute__((weak));
 extern "C" bool hakios_gpu_ready(void) __attribute__((weak));
 #define CTL_INTF_FLUSH          0x110
@@ -735,6 +748,23 @@ public:
 	void pipeApplyDpu13Cfg(volatile uint32_t * regs, uint32_t phys, const struct dpu13_pipe_cfg * cfg, uint32_t stride);
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
+	/* BOE AD296 LTPO VRR state (opt-in ltpo_vrr=1 active / ltpo_vrr=2 probe-only) */
+	volatile bool        fVrrInitialized;
+	volatile bool        fVrrRunning;
+	volatile bool        fVrrStop;
+	volatile bool        fVrrAutoRefreshCleared;
+	uint32_t             fVrrMode;
+	volatile uint32_t    fVrrCurFps;
+	uint32_t             fVrrOrigAutoRefresh;
+	uint64_t             fVrrLastSwapAbs;
+	uint64_t             fVrrLastFastSwapAbs;
+	uint32_t             fVrrFastStreak;
+	int                  fVrrWakeToken;
+	void vrrStart(void);
+	void vrrStop(void);
+	void vrrWakeOnDisplayOn(void);
+	void vrrLoop(void);
+	static void vrrMain(void * param, wait_result_t);
 	void flipQuiesce(void);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
@@ -1357,6 +1387,305 @@ IOMobileFramebuffer::flipStart(void)
 		IOLog("MiniIOMobileFramebuffer: flipping: the interface's interrupt status %#x before the first flip\n", fIntfRegs[INTF_INTR_STATUS / 4]);
 		fIntfRegs[INTF_INTR_CLEAR / 4] = 1;
 	}
+	vrrStart();
+}
+
+static uint32_t
+vrrAgeMs(uint64_t now, uint64_t then)
+{
+	uint64_t ns = 0;
+
+	if (then == 0 || now < then) {
+		return UINT32_MAX;
+	}
+	absolutetime_to_nanoseconds(now - then, &ns);
+	ns /= NSEC_PER_MSEC;
+	return ns > UINT32_MAX ? UINT32_MAX : (uint32_t) ns;
+}
+
+static uint32_t
+vrrTouchAgeMs(uint64_t now)
+{
+	uint32_t age = vrrAgeMs(now, __atomic_load_n(&hakios_touch_last, __ATOMIC_ACQUIRE));
+
+	if (hakios_cpufreq_activity_ages) {
+		const uint32_t hintAge = (uint32_t) (hakios_cpufreq_activity_ages() >> 32);
+		if (hintAge < age) {
+			age = hintAge;
+		}
+	}
+	return age;
+}
+
+void
+IOMobileFramebuffer::vrrStart(void)
+{
+	const struct hakios_board * board = hakios_board();
+	uint32_t mode = hakios_ltpo_vrr_mode ? hakios_ltpo_vrr_mode() : 0u;
+	thread_t th = NULL;
+
+	if (mode == 0u || !fDpu13 || fIntfRegs == NULL || board == NULL ||
+	    board->name == NULL || strcmp(board->name, "infiniti") != 0) {
+		return;
+	}
+	fVrrMode = mode;
+	fVrrCurFps = 120u;
+	fVrrOrigAutoRefresh = fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4];
+	const uint32_t tearEn = fIntfRegs[INTF_TEAR_TEAR_CHECK_EN / 4];
+	const uint32_t tearLine = fIntfRegs[INTF_TEAR_LINE_COUNT / 4];
+	const uint32_t intfLine = fIntfRegs[INTF_LINE_COUNT / 4];
+	const uint32_t intfFrame = fIntfRegs[INTF_FRAME_COUNT / 4];
+	const uint64_t now = mach_absolute_time();
+	__atomic_store_n(&fVrrStop, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&fVrrAutoRefreshCleared, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&fVrrLastSwapAbs, now, __ATOMIC_RELEASE);
+	__atomic_store_n(&fVrrLastFastSwapAbs, now, __ATOMIC_RELEASE);
+	fVrrFastStreak = 0u;
+	if (hakios_ltpo_vrr_set_autorefresh_stat) {
+		hakios_ltpo_vrr_set_autorefresh_stat(fVrrOrigAutoRefresh);
+	}
+	IOLog("MiniIOMobileFramebuffer: ltpo_vrr=%u: autorefresh=%#x tear_en=%#x tear_line=%u intf_line=%u frame=%u\n",
+	    mode, fVrrOrigAutoRefresh, tearEn, tearLine, intfLine, intfFrame);
+
+	__atomic_store_n(&fVrrRunning, true, __ATOMIC_RELEASE);
+	if (kernel_thread_start(vrrMain, this, &th) == KERN_SUCCESS) {
+		__atomic_store_n(&fVrrInitialized, true, __ATOMIC_RELEASE);
+		thread_set_thread_name(th, "hakios-vrr");
+		thread_deallocate(th);
+	} else {
+		__atomic_store_n(&fVrrRunning, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&fVrrInitialized, false, __ATOMIC_RELEASE);
+	}
+}
+
+void
+IOMobileFramebuffer::vrrStop(void)
+{
+	__atomic_store_n(&fVrrStop, true, __ATOMIC_RELEASE);
+	if (ml_get_interrupts_enabled() && __atomic_load_n(&fVrrRunning, __ATOMIC_ACQUIRE)) {
+		thread_wakeup((event_t) &fVrrWakeToken);
+		for (unsigned ms = 0; ms < 2000 && __atomic_load_n(&fVrrRunning, __ATOMIC_ACQUIRE); ms += 5) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+		}
+	}
+	/*
+	 * Runtime fallback (e.g. flipSettle underrun, IRQs enabled): restore 120 Hz ADFR DCS before
+	 * re-enabling AUTOREFRESH_CONFIG so CPU-copy fallback never runs at 30/10 Hz.
+	 * IRQ-off quiesce (loader_return): secondary CPUs are already halted by psci_smp_stop_others()
+	 * and hakios_backlight_quiesce() has already drained DCS and restored 120 Hz ADFR before
+	 * hakios_display_quiesce() -> flipQuiesce() -> vrrStop() restores INTF_TEAR_AUTOREFRESH_CONFIG.
+	 */
+	if (__atomic_load_n(&fVrrInitialized, __ATOMIC_ACQUIRE) && fIntfRegs != NULL && fVrrMode == 1u &&
+	    (!__atomic_load_n(&fVrrRunning, __ATOMIC_ACQUIRE) || !ml_get_interrupts_enabled())) {
+		if (ml_get_interrupts_enabled() && !__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE) != 120u && hakios_panel_set_min_fps) {
+			if (hakios_panel_set_min_fps(120u)) {
+				__atomic_store_n(&fVrrCurFps, 120u, __ATOMIC_RELEASE);
+			}
+		}
+		__atomic_store_n(&fVrrAutoRefreshCleared, false, __ATOMIC_SEQ_CST);
+		fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4] = fVrrOrigAutoRefresh;
+		__builtin_arm_dsb(0xf);
+		if (hakios_ltpo_vrr_set_autorefresh_stat) {
+			hakios_ltpo_vrr_set_autorefresh_stat(fVrrOrigAutoRefresh);
+		}
+	}
+}
+
+void
+IOMobileFramebuffer::vrrWakeOnDisplayOn(void)
+{
+	if (!__atomic_load_n(&fVrrInitialized, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fVrrStop, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	__atomic_store_n(&fVrrLastFastSwapAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+	if (fVrrMode == 1u &&
+	    (__atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE) != 120u ||
+	     __atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE))) {
+		/* Keep AUTOREFRESH_ENABLE cleared until vrrLoop finishes the 120 Hz ADFR DCS burst. */
+		thread_wakeup((event_t) &fVrrWakeToken);
+	}
+}
+
+void
+IOMobileFramebuffer::vrrMain(void * param, wait_result_t result __unused)
+{
+	((IOMobileFramebuffer *) param)->vrrLoop();
+}
+
+void
+IOMobileFramebuffer::vrrLoop(void)
+{
+	unsigned probeLogs = 0u;
+	uint64_t lastProbeAbs = 0u;
+
+	while (!__atomic_load_n(&fVrrStop, __ATOMIC_ACQUIRE) &&
+	       !__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE)) {
+		const uint64_t now = mach_absolute_time();
+		const bool screenOff = hakios_backlight_is_off ? hakios_backlight_is_off() : false;
+		const uint64_t lastFastSwap = __atomic_load_n(&fVrrLastFastSwapAbs, __ATOMIC_ACQUIRE);
+		const uint32_t frameAge = vrrAgeMs(now, lastFastSwap);
+		const uint32_t touchAge = vrrTouchAgeMs(now);
+
+		if (fVrrMode == 2u) {
+			/* Probe-only diagnostic mode: log INTF_TEAR_AUTOREFRESH_CONFIG & TE line counter, never change FPS. */
+			if (probeLogs < 16u && (lastProbeAbs == 0u || vrrAgeMs(now, lastProbeAbs) >= 2000u)) {
+				const uint32_t ar = fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4];
+				const uint32_t tl = fIntfRegs[INTF_TEAR_LINE_COUNT / 4];
+				const uint32_t il = fIntfRegs[INTF_LINE_COUNT / 4];
+				const uint32_t fc = fIntfRegs[INTF_FRAME_COUNT / 4];
+				if (hakios_ltpo_vrr_set_autorefresh_stat) {
+					hakios_ltpo_vrr_set_autorefresh_stat(ar);
+				}
+				IOLog("MiniIOMobileFramebuffer: ltpo_vrr probe[%u]: ar=%#x tear_line=%u intf_line=%u frame=%u frame_age=%u touch_age=%u off=%u\n",
+				    probeLogs, ar, tl, il, fc, frameAge, touchAge, screenOff ? 1u : 0u);
+				probeLogs++;
+				lastProbeAbs = now;
+			}
+			assert_wait_timeout((event_t) &fVrrWakeToken, THREAD_UNINT, 500u, 1000u * NSEC_PER_USEC);
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+
+		const uint32_t curFps = __atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE);
+		const uint32_t target = bl_ltpo_vrr_step(curFps, frameAge, touchAge, screenOff);
+		const bool needArRestore = (target == 120u && curFps == 120u && !screenOff &&
+		    __atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE));
+
+		if ((target != curFps || needArRestore) &&
+		    !__atomic_load_n(&fVrrStop, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE)) {
+			/*
+			 * Serialize EVERY AUTOREFRESH_CONFIG toggle and ADFR DCS burst with flushAddress()
+			 * under fLock (lock order: fLock -> dcs_lock) and never touch AUTOREFRESH or DSI
+			 * while a CTL_FLUSH is still armed in hardware (waiting for TE to latch). Also keep
+			 * early boot / first scanout scaler setup at stock 120 Hz + AUTOREFRESH_ENABLE=1
+			 * until backboardd has completed its first few swaps (fGraphics && fSwapsShown >= 4).
+			 */
+			bool retrySoon = false;
+
+			if (fLock != NULL) {
+				IOLockLock(fLock);
+			}
+			if (!__atomic_load_n(&fVrrStop, __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE)) {
+				const uint64_t lockedNow = mach_absolute_time();
+				const bool lockedOff = hakios_backlight_is_off ? hakios_backlight_is_off() : false;
+				const uint32_t lockedCur = __atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE);
+
+				if ((!fGraphics || fSwapsShown < 4u) && lockedCur == 120u &&
+				    !__atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&fVrrLastFastSwapAbs, lockedNow, __ATOMIC_RELEASE);
+				} else {
+					const uint32_t lockedFrameAge = vrrAgeMs(lockedNow,
+					    __atomic_load_n(&fVrrLastFastSwapAbs, __ATOMIC_ACQUIRE));
+					const uint32_t lockedTouchAge = vrrTouchAgeMs(lockedNow);
+					const uint32_t lockedTarget = bl_ltpo_vrr_step(lockedCur, lockedFrameAge,
+					    lockedTouchAge, lockedOff);
+					const bool lockedNeedAr = (lockedTarget == 120u && lockedCur == 120u && !lockedOff &&
+					    __atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE));
+
+					if (lockedTarget != lockedCur || lockedNeedAr) {
+						if (fCtlRegs != NULL && (fCtlRegs[CTL_FLUSH / 4] & fFlipMask) != 0u) {
+							retrySoon = true;
+						} else if (lockedNeedAr) {
+							if (__atomic_exchange_n(&fVrrAutoRefreshCleared, false, __ATOMIC_SEQ_CST)) {
+								fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4] = fVrrOrigAutoRefresh;
+								__builtin_arm_dsb(0xf);
+								if (hakios_ltpo_vrr_set_autorefresh_stat) {
+									hakios_ltpo_vrr_set_autorefresh_stat(fVrrOrigAutoRefresh);
+								}
+							}
+						} else if (lockedTarget == 120u) {
+							/* AUTOREFRESH_ENABLE is 0 and fLock blocks flushAddress() CTL_START:
+							 * DSI bus is guaranteed quiet after any prior single-shot frame drains. */
+							if (hakios_panel_set_min_fps && hakios_panel_set_min_fps(120u)) {
+								__atomic_store_n(&fVrrCurFps, 120u, __ATOMIC_RELEASE);
+								if (__atomic_exchange_n(&fVrrAutoRefreshCleared, false, __ATOMIC_SEQ_CST)) {
+									fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4] = fVrrOrigAutoRefresh;
+									__builtin_arm_dsb(0xf);
+									if (hakios_ltpo_vrr_set_autorefresh_stat) {
+										hakios_ltpo_vrr_set_autorefresh_stat(fVrrOrigAutoRefresh);
+									}
+								}
+							}
+						} else {
+							/* Step down (120 -> 30 or 30 -> 10): clear AUTOREFRESH_ENABLE first
+							 * with CTL_FLUSH == 0 and fLock held so no CTL_START can collide with DCS. */
+							bool clearedHere = false;
+
+							if ((fVrrOrigAutoRefresh & INTF_TEAR_AUTOREFRESH_ENABLE) != 0u &&
+							    !__atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE)) {
+								const uint32_t idleAr = fVrrOrigAutoRefresh & ~INTF_TEAR_AUTOREFRESH_ENABLE;
+								__atomic_store_n(&fVrrAutoRefreshCleared, true, __ATOMIC_SEQ_CST);
+								fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4] = idleAr;
+								__builtin_arm_dsb(0xf);
+								if (hakios_ltpo_vrr_set_autorefresh_stat) {
+									hakios_ltpo_vrr_set_autorefresh_stat(idleAr);
+								}
+								clearedHere = true;
+							}
+							bool sent = false;
+							if (!__atomic_load_n(&fVrrStop, __ATOMIC_ACQUIRE) &&
+							    !__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) &&
+							    hakios_panel_set_min_fps) {
+								sent = hakios_panel_set_min_fps(lockedTarget);
+							}
+							if (sent) {
+								__atomic_store_n(&fVrrCurFps, lockedTarget, __ATOMIC_RELEASE);
+							} else if (clearedHere) {
+								if (__atomic_exchange_n(&fVrrAutoRefreshCleared, false, __ATOMIC_SEQ_CST)) {
+									fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4] = fVrrOrigAutoRefresh;
+									__builtin_arm_dsb(0xf);
+									if (hakios_ltpo_vrr_set_autorefresh_stat) {
+										hakios_ltpo_vrr_set_autorefresh_stat(fVrrOrigAutoRefresh);
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if (fLock != NULL) {
+				IOLockUnlock(fLock);
+			}
+			if (retrySoon) {
+				assert_wait_timeout((event_t) &fVrrWakeToken, THREAD_UNINT, 10u, 1000u * NSEC_PER_USEC);
+				thread_block(THREAD_CONTINUE_NULL);
+				continue;
+			}
+		}
+
+		assert_wait_timeout((event_t) &fVrrWakeToken, THREAD_UNINT, 250u, 1000u * NSEC_PER_USEC);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	/* Always restore 120 Hz ADFR (on runtime stop) and INTF_TEAR_AUTOREFRESH_CONFIG before exiting. */
+	if (fVrrMode == 1u && fIntfRegs != NULL &&
+	    (__atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE) != 120u ||
+	     __atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE))) {
+		if (fLock != NULL) {
+			IOLockLock(fLock);
+		}
+		if (!__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE) != 120u && hakios_panel_set_min_fps) {
+			if (hakios_panel_set_min_fps(120u)) {
+				__atomic_store_n(&fVrrCurFps, 120u, __ATOMIC_RELEASE);
+			}
+		}
+		if (__atomic_exchange_n(&fVrrAutoRefreshCleared, false, __ATOMIC_SEQ_CST)) {
+			fIntfRegs[INTF_TEAR_AUTOREFRESH_CONFIG / 4] = fVrrOrigAutoRefresh;
+			__builtin_arm_dsb(0xf);
+			if (hakios_ltpo_vrr_set_autorefresh_stat) {
+				hakios_ltpo_vrr_set_autorefresh_stat(fVrrOrigAutoRefresh);
+			}
+		}
+		if (fLock != NULL) {
+			IOLockUnlock(fLock);
+		}
+	}
+	__atomic_store_n(&fVrrRunning, false, __ATOMIC_RELEASE);
 }
 
 /* a register of a scanout pipe written, watched for a bus that does not answer (board/adreno.c) */
@@ -1753,6 +2082,7 @@ IOMobileFramebuffer::flipSettle(void)
 			if (frontDrop != NULL) {
 				MiniIOSurfaceDrop(frontDrop);
 			}
+			vrrStop();
 			IOLockLock(fLock);
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
@@ -1798,6 +2128,13 @@ IOMobileFramebuffer::flushAddress(uint64_t address)
 	hakios_mmio_watch("ctl0 CTL_FLUSH", fCtlPhys + CTL_FLUSH);
 	if (fDpu13) {
 		hakios_display_ctl_flush_or(&fCtlRegs[CTL_FLUSH / 4], fFlipMask | CTL_FLUSH_INTF);
+		if (__atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_SEQ_CST) ||
+		    (__atomic_load_n(&fVrrInitialized, __ATOMIC_ACQUIRE) &&
+		     (fVrrOrigAutoRefresh & INTF_TEAR_AUTOREFRESH_ENABLE) == 0u)) {
+			__builtin_arm_dsb(0xf);
+			hakios_mmio_watch("ctl0 CTL_START", fCtlPhys + CTL_START);
+			fCtlRegs[CTL_START / 4] = 1u;
+		}
 	} else {
 		fCtlRegs[CTL_FLUSH / 4] = fFlipMask | CTL_FLUSH_INTF;
 	}
@@ -1918,6 +2255,7 @@ IOMobileFramebuffer::flipQuiesce(void)
 	MiniIOSurface * surface;
 	unsigned shown;
 
+	vrrStop();
 	if (fFlipCount == 0) {
 		return;
 	}
@@ -2913,6 +3251,31 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 			return;
 		}
 	}
+	if (__atomic_load_n(&fVrrInitialized, __ATOMIC_ACQUIRE)) {
+		const uint64_t prevSwap = __atomic_exchange_n(&fVrrLastSwapAbs, now, __ATOMIC_ACQ_REL);
+		const uint32_t gapMs = vrrAgeMs(now, prevSwap);
+		const bool touchRecent = vrrTouchAgeMs(now) < BL_VRR_WAKE_MS;
+		if (gapMs < 25u) {
+			if (fVrrFastStreak < UINT32_MAX) {
+				fVrrFastStreak++;
+			}
+		} else {
+			fVrrFastStreak = 0u;
+		}
+		const bool fastSwap = (prevSwap == 0u) || (fVrrFastStreak >= 2u) || touchRecent;
+		if (fastSwap) {
+			__atomic_store_n(&fVrrLastFastSwapAbs, now, __ATOMIC_RELEASE);
+			if (fVrrMode == 1u &&
+			    !__atomic_load_n(&fVrrStop, __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&fFlipQuiescing, __ATOMIC_ACQUIRE) &&
+			    (__atomic_load_n(&fVrrCurFps, __ATOMIC_ACQUIRE) != 120u ||
+			     __atomic_load_n(&fVrrAutoRefreshCleared, __ATOMIC_ACQUIRE))) {
+				/* Keep AUTOREFRESH_ENABLE cleared until vrrLoop finishes the 120 Hz ADFR DCS burst;
+				 * flushAddress() already issues single-shot CTL_START while fVrrAutoRefreshCleared is set. */
+				thread_wakeup((event_t) &fVrrWakeToken);
+			}
+		}
+	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET), cleared = swapWord(swap, SWAP_LAYERS_CLEARED);
 
@@ -3668,6 +4031,10 @@ extern "C" void
 hakios_display_backlight_changed(bool off)
 {
 	if (!off) {
+		IOMobileFramebuffer * fb = __atomic_load_n(&gFlipping, __ATOMIC_ACQUIRE);
+		if (fb != NULL) {
+			fb->vrrWakeOnDisplayOn();
+		}
 		IOMobileFramebufferUserClient::resumeAllVSyncOnWake();
 	}
 }

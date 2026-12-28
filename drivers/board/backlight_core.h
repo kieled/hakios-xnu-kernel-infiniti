@@ -276,4 +276,100 @@ bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsign
 	return n;
 }
 
+/*
+ * Generic MIPI DCS Long Write (DT 0x39, payload 1..12 bytes) packed for Qualcomm DSI 2.2+
+ * TPG DMA FIFO (even word count, 0xff payload pad in final word, optional 0x00 trailing pad word).
+ */
+static inline unsigned
+bl_dcs_long_words(const uint8_t *payload, unsigned len, unsigned channel, uint32_t words[4], uint32_t *length_out)
+{
+	uint8_t b[16];
+	unsigned total, n;
+
+	if (payload == NULL || len == 0u || len > 12u || words == NULL || length_out == NULL) {
+		return 0u;
+	}
+	for (unsigned i = 0; i < sizeof(b); i++) {
+		b[i] = 0xffu;
+	}
+	channel &= 3u;
+	b[0] = (uint8_t)(len & 0xffu);
+	b[1] = (uint8_t)((len >> 8) & 0xffu);
+	b[2] = (uint8_t)((channel << 6) | DSI_DT_DCS_LONG_WRITE);
+	b[3] = DSI_CMD_LAST | DSI_CMD_LONG;
+	for (unsigned i = 0; i < len; i++) {
+		b[4u + i] = payload[i];
+	}
+	total = 4u + len;
+	n = (total + 3u) / 4u;
+	*length_out = n * 4u;
+	for (unsigned i = 0; i < n; i++) {
+		words[i] = (uint32_t)b[4u * i] |
+		    ((uint32_t)b[4u * i + 1u] << 8) |
+		    ((uint32_t)b[4u * i + 2u] << 16) |
+		    ((uint32_t)b[4u * i + 3u] << 24);
+	}
+	if ((n & 1u) != 0u) {
+		words[n++] = 0u;
+	}
+	return n;
+}
+
+/*
+ * BOE AD296 ADFR min-FPS register codes (phone.dts timing@sdc_fhd_120, page 0x2d reg 0x83 xx 00).
+ * 1 Hz mode is intentionally omitted to avoid flicker and extra panel registers.
+ */
+static inline bool
+bl_adfr_min_fps_code(uint32_t fps, uint8_t *code_out)
+{
+	uint8_t code;
+
+	switch (fps) {
+	case 120u: code = 0x00u; break;
+	case 60u:  code = 0x01u; break;
+	case 30u:  code = 0x03u; break;
+	case 20u:  code = 0x05u; break;
+	case 10u:  code = 0x0bu; break;
+	default:   return false;
+	}
+	if (code_out != NULL) {
+		*code_out = code;
+	}
+	return true;
+}
+
+/*
+ * BOE AD296 LTPO VRR hysteresis state machine (pure, host-testable):
+ *   - Screen off (bl_dcs_off) -> paused (returns current_fps unchanged)
+ *   - Active touch or frame swap (< 500 ms) -> immediate 120 Hz
+ *   - Static idle >= 3000 ms (both frame & touch) -> 10 Hz
+ *   - Static idle >= 1000 ms (both frame & touch) -> 30 Hz (if currently > 30 Hz)
+ *   - Hysteresis deadband [500, 1000) ms -> hold current_fps
+ */
+#define BL_VRR_WAKE_MS          500u
+#define BL_VRR_IDLE_30HZ_MS     1000u
+#define BL_VRR_IDLE_10HZ_MS     3000u
+
+static inline uint32_t
+bl_ltpo_vrr_step(uint32_t current_fps, uint32_t frame_age_ms, uint32_t touch_age_ms, bool screen_off)
+{
+	if (current_fps != 120u && current_fps != 60u && current_fps != 30u &&
+	    current_fps != 20u && current_fps != 10u) {
+		current_fps = 120u;
+	}
+	if (screen_off) {
+		return current_fps;
+	}
+	if (frame_age_ms < BL_VRR_WAKE_MS || touch_age_ms < BL_VRR_WAKE_MS) {
+		return 120u;
+	}
+	if (frame_age_ms >= BL_VRR_IDLE_10HZ_MS && touch_age_ms >= BL_VRR_IDLE_10HZ_MS) {
+		return 10u;
+	}
+	if (frame_age_ms >= BL_VRR_IDLE_30HZ_MS && touch_age_ms >= BL_VRR_IDLE_30HZ_MS) {
+		return current_fps > 30u ? 30u : current_fps;
+	}
+	return current_fps;
+}
+
 #endif /* _HAKIOS_BACKLIGHT_CORE_H */

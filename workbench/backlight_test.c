@@ -178,6 +178,63 @@ test_dcs(void)
 	}
 }
 
+static void
+test_ltpo_vrr(void)
+{
+	static const uint8_t page_2d[4] = { 0xffu, 0x5au, 0xa5u, 0x2du };
+	static const uint8_t fps_10[3]  = { 0x83u, 0x0bu, 0x00u };
+	uint32_t w[4] = { 0 }, length = 0;
+	uint8_t code = 0xffu;
+	unsigned n;
+
+	/* BOE AD296 DCS long write packing (DT 0x39, even FIFO words) */
+	n = bl_dcs_long_words(page_2d, sizeof(page_2d), 0, w, &length);
+	CHECK(n == 2 && length == 8, "page_2d n=%u len=%u", n, length);
+	CHECK(w[0] == 0xc0390004u && w[1] == 0x2da55affu, "page_2d words %08x %08x", w[0], w[1]);
+
+	n = bl_dcs_long_words(fps_10, sizeof(fps_10), 0, w, &length);
+	CHECK(n == 2 && length == 8, "fps_10 n=%u len=%u", n, length);
+	CHECK(w[0] == 0xc0390003u && w[1] == 0xff000b83u, "fps_10 words %08x %08x", w[0], w[1]);
+
+	CHECK(bl_dcs_long_words(NULL, 3, 0, w, &length) == 0, "NULL payload rejected");
+	CHECK(bl_dcs_long_words(page_2d, 0, 0, w, &length) == 0, "zero len rejected");
+	CHECK(bl_dcs_long_words(page_2d, 13, 0, w, &length) == 0, "oversize len rejected");
+
+	/* ADFR min-FPS table: 120/60/30/20/10 Hz only (1 Hz explicitly disallowed) */
+	CHECK(bl_adfr_min_fps_code(120u, &code) && code == 0x00u, "120 Hz -> 0x00");
+	CHECK(bl_adfr_min_fps_code(60u, &code) && code == 0x01u, "60 Hz -> 0x01");
+	CHECK(bl_adfr_min_fps_code(30u, &code) && code == 0x03u, "30 Hz -> 0x03");
+	CHECK(bl_adfr_min_fps_code(20u, &code) && code == 0x05u, "20 Hz -> 0x05");
+	CHECK(bl_adfr_min_fps_code(10u, &code) && code == 0x0bu, "10 Hz -> 0x0b");
+	CHECK(!bl_adfr_min_fps_code(1u, &code), "1 Hz mode must be rejected");
+	CHECK(!bl_adfr_min_fps_code(0u, &code) && !bl_adfr_min_fps_code(90u, &code), "invalid fps rejected");
+
+	/* Hysteresis state machine: 120 -> deadband -> 30 -> 10 -> 120 (touch/swap) + screen-off pause */
+	uint32_t fps = 120u;
+	fps = bl_ltpo_vrr_step(fps, 100u, 2000u, false);
+	CHECK(fps == 120u, "active swap < 500ms stays 120 (got %u)", fps);
+	fps = bl_ltpo_vrr_step(fps, 700u, 800u, false);
+	CHECK(fps == 120u, "deadband [500,1000) holds 120 (got %u)", fps);
+	fps = bl_ltpo_vrr_step(fps, 1000u, 1200u, false);
+	CHECK(fps == 30u, "idle >= 1000ms drops to 30 (got %u)", fps);
+	fps = bl_ltpo_vrr_step(fps, 2500u, 2500u, false);
+	CHECK(fps == 30u, "idle [1000,3000) stays 30 (got %u)", fps);
+	fps = bl_ltpo_vrr_step(fps, 3000u, 3000u, false);
+	CHECK(fps == 10u, "idle >= 3000ms drops to 10 (got %u)", fps);
+	/* Screen-off pauses transitions regardless of age */
+	CHECK(bl_ltpo_vrr_step(10u, 0u, 0u, true) == 10u, "screen_off pauses wake from 10 Hz");
+	CHECK(bl_ltpo_vrr_step(120u, 5000u, 5000u, true) == 120u, "screen_off pauses drop from 120 Hz");
+	/* Touch wake (< 500ms) snaps 10 -> 120 immediately */
+	fps = bl_ltpo_vrr_step(10u, 5000u, 50u, false);
+	CHECK(fps == 120u, "touch < 500ms wakes 10 -> 120 (got %u)", fps);
+	/* Swap wake (< 500ms) snaps 30 -> 120 immediately */
+	fps = bl_ltpo_vrr_step(30u, 10u, 5000u, false);
+	CHECK(fps == 120u, "swap < 500ms wakes 30 -> 120 (got %u)", fps);
+	/* Deadband holds lower fps if not woken */
+	CHECK(bl_ltpo_vrr_step(30u, 600u, 700u, false) == 30u, "deadband holds 30 Hz");
+	CHECK(bl_ltpo_vrr_step(10u, 1500u, 1500u, false) == 10u, "10 Hz stays 10 Hz at 1500ms");
+}
+
 int
 main(void)
 {
@@ -187,6 +244,7 @@ main(void)
 	test_lux();
 	test_step();
 	test_dcs();
+	test_ltpo_vrr();
 	printf("backlight_test: %d checks, %d failed\n", checks, failures);
 	return failures != 0;
 }

@@ -146,7 +146,7 @@ hakios_thermal_step(uint32_t *of)
 }
 
 static uint8_t fake_ddr_tier = 2;
-static unsigned fake_ddr_calls, fake_ddr_high_calls, fake_ddr_mid_calls, fake_ddr_idle_calls;
+static unsigned fake_ddr_calls, fake_ddr_high_calls, fake_ddr_mid_calls, fake_ddr_idle_calls, fake_ddr_sleep_calls;
 static int fake_ddr_fail_next;
 bool
 hakios_ddr_set_tier(uint8_t tier)
@@ -157,7 +157,9 @@ hakios_ddr_set_tier(uint8_t tier)
 		return false;
 	}
 	fake_ddr_tier = tier;
-	if (tier >= 2u) {
+	if (tier == 3u) {
+		fake_ddr_sleep_calls++;
+	} else if (tier >= 2u) {
 		fake_ddr_high_calls++;
 	} else if (tier == 1u) {
 		fake_ddr_mid_calls++;
@@ -1188,6 +1190,26 @@ scmi_prime_hint_and_ddr_scaling(void)
 	gov_look(busy);
 	CHECK(fake_ddr_calls == calls_before + 2u && fake_ddr_tier == 0u && ddr_tier == 0u,
 	    "very next idle tick retried DDR drop to tier 0 (tier=%u cached=%u)", fake_ddr_tier, ddr_tier);
+
+	/* 13. Screen-off DDR_TIER_SLEEP (tier 3): drops from tier 0 -> tier 3 after DDR_IDLE_LOOKS when dark,
+	 *     and restores immediately to tier 0 (or higher) on screen wake! */
+	fake_backlight_off = true;
+	for (unsigned i = 0; i < DDR_IDLE_LOOKS - 1u; i++) {
+		gov_look(busy);
+	}
+	CHECK(fake_ddr_tier == 0u && ddr_tier == 0u,
+	    "DDR holds tier 0 during screen-off hysteresis before DDR_TIER_SLEEP (tier=%u)", fake_ddr_tier);
+	gov_look(busy);
+	CHECK(fake_ddr_tier == 3u && ddr_tier == 3u && fake_ddr_sleep_calls >= 1u,
+	    "screen-off quiet CPU transitions DDR to DDR_TIER_SLEEP (tier=%u cached=%u sleep_calls=%u)",
+	    fake_ddr_tier, ddr_tier, fake_ddr_sleep_calls);
+
+	/* Screen wake: immediate restore from DDR_TIER_SLEEP -> DDR_TIER_IDLE (rank 1 > rank 0) on first look */
+	fake_backlight_off = false;
+	hakios_cpufreq_backlight_changed(false);
+	gov_look(busy);
+	CHECK(fake_ddr_tier == 0u && ddr_tier == 0u,
+	    "screen-on immediately restores DDR from SLEEP to IDLE (tier=%u cached=%u)", fake_ddr_tier, ddr_tier);
 }
 
 int

@@ -206,6 +206,17 @@ static volatile bool dcs_panel_off;             /* true while panel was sent DCS
 static volatile bool bl_quiescing;              /* set by hakios_backlight_quiesce() to drain runtime DCS sends */
 static volatile uint32_t dcs_in_flight;         /* runtime DCS sends currently touching DSI registers/FIFO */
 static volatile uint64_t dcs_wake_us;           /* timestamp of last DCS 0x29 display-on completion (colour flush grace window) */
+static LCK_GRP_DECLARE(dcs_lck_grp, "backlight-dcs");
+static LCK_MTX_DECLARE(dcs_lock, &dcs_lck_grp);
+
+/* BOE AD296 LTPO VRR state & telemetry (boot-arg ltpo_vrr=0/1/2, default 0) */
+static volatile uint32_t ltpo_vrr_mode;         /* 0: off, 1: active 120/30/10 Hz VRR, 2: read-only TE/AUTOREFRESH probe */
+static volatile uint32_t vrr_current_fps = 120u;
+static volatile uint32_t vrr_trans_120;
+static volatile uint32_t vrr_trans_30;
+static volatile uint32_t vrr_trans_10;
+static volatile uint32_t vrr_autorefresh_reg;
+static volatile bool vrr_ever_changed;
 #if !defined(FAKEKERNEL_H)
 static bool dcs_te_checked;                     /* one-time INTF_FRAME_COUNT TE check after first DCS 0x28 */
 #endif
@@ -246,6 +257,12 @@ hakios_display_backlight_changed(bool off __unused)
 {
 }
 
+void hakios_ssc_backlight_changed(bool off);
+__attribute__((weak)) void
+hakios_ssc_backlight_changed(bool off __unused)
+{
+}
+
 bool hakios_display_scan(uint32_t *frame, uint32_t *line);
 __attribute__((weak)) bool
 hakios_display_scan(uint32_t *frame __unused, uint32_t *line __unused)
@@ -266,6 +283,7 @@ bl_set_off(bool off)
 		hakios_cpufreq_backlight_changed(off);
 		hakios_synaptics_backlight_changed(off);
 		hakios_display_backlight_changed(off);
+		hakios_ssc_backlight_changed(off);
 #elif defined(HAKIOS_BACKLIGHT_TEST_NOTIFY)
 		hakios_thermal_backlight_changed(off);
 #endif
@@ -280,7 +298,10 @@ bl_set_off(bool off)
 #define   DSI_CTRL_VIDEO_MODE           (1u << 1)
 #define   DSI_CTRL_CMD_MODE             (1u << 2)
 #define DSI_STATUS                      0x008
+#define   DSI_STATUS_CMD_ENGINE_BUSY    (1u << 0)
+#define   DSI_STATUS_CMD_DMA_BUSY       (1u << 1)
 #define   DSI_STATUS_CMD_MDP_BUSY       (1u << 2)
+#define   DSI_STATUS_CMD_BUSY_MASK      (DSI_STATUS_CMD_ENGINE_BUSY | DSI_STATUS_CMD_DMA_BUSY | DSI_STATUS_CMD_MDP_BUSY)
 #define DSI_COMMAND_MODE_DMA_CTRL       0x03c
 #define   DMA_CTRL_EMBEDDED             (1u << 28)
 #define   DMA_CTRL_LOW_POWER            (1u << 26)
@@ -433,7 +454,8 @@ static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
 
 static bool
-dcs_send_words(const uint32_t words[4], unsigned n, uint32_t length, const char *what, uint32_t value, bool for_quiesce)
+dcs_send_words(const uint32_t words[4], unsigned n, uint32_t length, const char *what, uint32_t value, bool for_quiesce,
+    bool wait_window)
 {
 	uint32_t control, dma_control;
 	bool sent, error, ok = false;
@@ -464,11 +486,35 @@ dcs_send_words(const uint32_t words[4], unsigned n, uint32_t length, const char 
 		int_clear(INT_VIDEO_DONE);
 		(void)int_wait(INT_VIDEO_DONE, 40000);
 	} else {
-		/* not while a frame is on its way to a command-mode panel (about half of every frame) */
-		uint64_t until = now_us() + 20000;
+		/*
+		 * Command-mode panel: never trigger CMD_MODE_DMA while MDP/DMA/engine is busy,
+		 * nor right before a 120 Hz TE pulse starts the next MDP frame transfer (which
+		 * wedges DSI_STATUS at 0x8007 on SM8850 DSI 2.10). When wait_window is set on
+		 * real hardware and the bus looks idle on entry, probe for 2.2 ms (> 1.93 ms
+		 * 120 Hz blanking): if MDP starts a frame we catch its 1->0 falling edge at
+		 * t=0 of the fresh blanking window; if it stays idle for 2.2 ms the bus is quiet.
+		 */
+#if !defined(FAKEKERNEL_H)
+		if (wait_window && (rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_BUSY_MASK) == 0u) {
+			uint64_t probe_until = now_us() + 2200u;
 
-		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
-			delay(50);
+			while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_BUSY_MASK) == 0u && now_us() < probe_until) {
+				delay(20);
+			}
+		}
+#else
+		(void)wait_window;
+#endif
+		uint64_t until = now_us() + 20000u;
+
+		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_BUSY_MASK) != 0u && now_us() < until) {
+			delay(10);
+		}
+		if ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_BUSY_MASK) != 0u) {
+			broken = broken || ++unsent >= DCS_UNSENT_MAX;
+			say("backlight: dcs: %s %u bus busy >20 ms (int %#x, status %#x)%s\n", what, value,
+			    rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
+			goto out;
 		}
 	}
 	if (!found_known) {
@@ -538,8 +584,16 @@ dcs_send_mode(uint32_t raw, bool for_quiesce)
 {
 	uint32_t words[4], length = 0;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	bool ok;
 
-	return dcs_send_words(words, n, length, "brightness", raw, for_quiesce);
+	if (!for_quiesce) {
+		lck_mtx_lock(&dcs_lock);
+	}
+	ok = dcs_send_words(words, n, length, "brightness", raw, for_quiesce, true);
+	if (!for_quiesce) {
+		lck_mtx_unlock(&dcs_lock);
+	}
+	return ok;
 }
 
 static bool
@@ -557,18 +611,132 @@ dcs_send_short0_mode(uint8_t cmd, bool for_quiesce)
 {
 	uint32_t words[4], length = 0;
 	unsigned n;
+	bool ok;
 
 	if (cmd != DCS_SET_DISPLAY_OFF && cmd != DCS_SET_DISPLAY_ON) {
 		return false;
 	}
 	n = bl_dcs_short0_words(cmd, 0, words, &length);
-	return dcs_send_words(words, n, length, cmd == DCS_SET_DISPLAY_OFF ? "DCS 0x28" : "DCS 0x29", cmd, for_quiesce);
+	if (!for_quiesce) {
+		lck_mtx_lock(&dcs_lock);
+	}
+	ok = dcs_send_words(words, n, length, cmd == DCS_SET_DISPLAY_OFF ? "DCS 0x28" : "DCS 0x29", cmd, for_quiesce, true);
+	if (!for_quiesce) {
+		lck_mtx_unlock(&dcs_lock);
+	}
+	return ok;
 }
 
 static bool
 dcs_send_short0(uint8_t cmd)
 {
 	return dcs_send_short0_mode(cmd, false);
+}
+
+/* BOE AD296 ADFR min-FPS commands (page 0x2d reg 0x83) are strictly panel-specific to infiniti (and host test board). */
+static bool
+bl_adfr_panel_supported(void)
+{
+	if (profile.backend != BL_DCS || profile.video_mode || dsi == 0 || profile.board == NULL) {
+		return false;
+	}
+#if defined(FAKEKERNEL_H)
+	return strcmp(profile.board, "infiniti") == 0 || strcmp(profile.board, "phone-cmd") == 0;
+#else
+	return strcmp(profile.board, "infiniti") == 0;
+#endif
+}
+
+/*
+ * Send BOE AD296 ADFR min-FPS HS-mode DCS sequence (page 0x2d -> 83 xx 00 -> page 0x00).
+ * Caller holds dcs_lock when !for_quiesce so no brightness 0x51 write can interleave on page 0x2d.
+ */
+static bool
+panel_set_min_fps_locked(uint32_t fps, bool for_quiesce)
+{
+	static const uint8_t page_2d[4] = { 0xffu, 0x5au, 0xa5u, 0x2du };
+	static const uint8_t page_00[4] = { 0xffu, 0x5au, 0xa5u, 0x00u };
+	uint8_t min_fps_cmd[3] = { 0x83u, 0x00u, 0x00u };
+	uint8_t code = 0u;
+	uint32_t w0[4], w1[4], w2[4];
+	uint32_t l0 = 0, l1 = 0, l2 = 0;
+	unsigned n0, n1, n2;
+
+	if (!bl_adfr_panel_supported() || !bl_adfr_min_fps_code(fps, &code)) {
+		return false;
+	}
+	if (!for_quiesce && (broken || __atomic_load_n(&bl_quiescing, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE))) {
+		return false;
+	}
+	min_fps_cmd[1] = code;
+	n0 = bl_dcs_long_words(page_2d, sizeof(page_2d), 0, w0, &l0);
+	n1 = bl_dcs_long_words(min_fps_cmd, sizeof(min_fps_cmd), 0, w1, &l1);
+	n2 = bl_dcs_long_words(page_00, sizeof(page_00), 0, w2, &l2);
+	if (n0 == 0 || n1 == 0 || n2 == 0) {
+		return false;
+	}
+	if (!dcs_send_words(w0, n0, l0, "ADFR page 0x2d", 0x2du, for_quiesce, true)) {
+		/* If page 0x2d timed out after being triggered, still attempt page 0x00 resync when bus is not dead. */
+		if (!broken && (rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_BUSY_MASK) == 0u) {
+			(void)dcs_send_words(w2, n2, l2, "ADFR page 0x00", 0x00u, for_quiesce, true);
+		}
+		return false;
+	}
+	bool ok_fps = dcs_send_words(w1, n1, l1, "ADFR min_fps", fps, for_quiesce, false);
+	/* Always return panel to page 0x00 even if the 0x83 write timed out; re-sync window if ok_fps failed. */
+	bool ok_p0 = dcs_send_words(w2, n2, l2, "ADFR page 0x00", 0x00u, for_quiesce, !ok_fps);
+	if (ok_fps && ok_p0) {
+		__atomic_store_n(&vrr_current_fps, fps, __ATOMIC_RELEASE);
+		__atomic_store_n(&vrr_ever_changed, true, __ATOMIC_RELEASE);
+		if (!for_quiesce) {
+			if (fps == 120u) {
+				__atomic_fetch_add(&vrr_trans_120, 1u, __ATOMIC_RELAXED);
+			} else if (fps == 30u) {
+				__atomic_fetch_add(&vrr_trans_30, 1u, __ATOMIC_RELAXED);
+			} else if (fps == 10u) {
+				__atomic_fetch_add(&vrr_trans_10, 1u, __ATOMIC_RELAXED);
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
+uint32_t hakios_ltpo_vrr_mode(void);
+uint32_t
+hakios_ltpo_vrr_mode(void)
+{
+	uint32_t vmode = __atomic_load_n(&ltpo_vrr_mode, __ATOMIC_ACQUIRE);
+
+	if (vmode == 1u && (mode < 2u || !bl_adfr_panel_supported())) {
+		return 0u;
+	}
+	return vmode;
+}
+
+void hakios_ltpo_vrr_set_autorefresh_stat(uint32_t reg_val);
+void
+hakios_ltpo_vrr_set_autorefresh_stat(uint32_t reg_val)
+{
+	__atomic_store_n(&vrr_autorefresh_reg, reg_val, __ATOMIC_RELEASE);
+}
+
+bool hakios_panel_set_min_fps(uint32_t fps);
+bool
+hakios_panel_set_min_fps(uint32_t fps)
+{
+	bool ok;
+
+	if (__atomic_load_n(&bl_quiescing, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&dcs_panel_off, __ATOMIC_ACQUIRE) ||
+	    profile.backend != BL_DCS || profile.video_mode || dsi == 0 || broken) {
+		return false;
+	}
+	lck_mtx_lock(&dcs_lock);
+	ok = panel_set_min_fps_locked(fps, false);
+	lck_mtx_unlock(&dcs_lock);
+	return ok;
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -901,6 +1069,18 @@ SYSCTL_UINT(_hw_backlight, OID_AUTO, cap, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
     "the most the panel may show while the phone is hot");
 SYSCTL_INT(_hw_backlight, OID_AUTO, offset, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &auto_offset), 0,
     "the user's move of the automatic curve");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, vrr_mode, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &ltpo_vrr_mode), 0,
+    "BOE AD296 LTPO VRR mode (0 off, 1 active, 2 probe-only)");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, vrr_fps, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &vrr_current_fps), 0,
+    "BOE AD296 LTPO VRR current min refresh rate in Hz");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, vrr_t120, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &vrr_trans_120), 0,
+    "LTPO VRR transitions to 120 Hz");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, vrr_t30, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &vrr_trans_30), 0,
+    "LTPO VRR transitions to 30 Hz");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, vrr_t10, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &vrr_trans_10), 0,
+    "LTPO VRR transitions to 10 Hz");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, vrr_autorefresh, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &vrr_autorefresh_reg), 0,
+    "last observed or written INTF_TEAR_AUTOREFRESH_CONFIG value");
 
 static int
 sysctl_names SYSCTL_HANDLER_ARGS
@@ -937,17 +1117,29 @@ hakios_backlight_init(void)
 	if (PE_parse_boot_argn("bl_dcs_off", &value, sizeof(value))) {
 		__atomic_store_n(&dcs_off_enabled, value != 0 ? 1u : 0u, __ATOMIC_RELEASE);
 	}
-	say("backlight: board %s, backend %s%s, level %u%s%s\n", profile.board, bl_backend_names[profile.backend],
+	/* boot-arg ltpo_vrr=0/1/2: opt-in BOE AD296 LTPO VRR (0=off, 1=active 120/30/10 Hz, 2=probe-only TE/autorefresh log) */
+	if (PE_parse_boot_argn("ltpo_vrr", &value, sizeof(value))) {
+		__atomic_store_n(&ltpo_vrr_mode, value > 2u ? 2u : value, __ATOMIC_RELEASE);
+	}
+	say("backlight: board %s, backend %s%s, level %u%s%s%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "",
-	    __atomic_load_n(&dcs_off_enabled, __ATOMIC_ACQUIRE) ? ", dcs_off=1" : "");
+	    __atomic_load_n(&dcs_off_enabled, __ATOMIC_ACQUIRE) ? ", dcs_off=1" : "",
+	    __atomic_load_n(&ltpo_vrr_mode, __ATOMIC_ACQUIRE) == 1u ? ", ltpo_vrr=1" :
+	    __atomic_load_n(&ltpo_vrr_mode, __ATOMIC_ACQUIRE) == 2u ? ", ltpo_vrr=2" : "");
 	if (profile.backend == BL_DCS) {
 		if (!dcs_start() || mode < 2) {
 			profile.backend = BL_NONE;
+			if (__atomic_load_n(&ltpo_vrr_mode, __ATOMIC_ACQUIRE) == 1u) {
+				__atomic_store_n(&ltpo_vrr_mode, 0u, __ATOMIC_RELEASE);
+			}
 			return;
 		}
 		say("backlight: dcs: the panel's brightness is ours: %u to %u, %u byte%s%s, %s mode\n", profile.raw_min,
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
+	}
+	if (__atomic_load_n(&ltpo_vrr_mode, __ATOMIC_ACQUIRE) == 1u && !bl_adfr_panel_supported()) {
+		__atomic_store_n(&ltpo_vrr_mode, 0u, __ATOMIC_RELEASE);
 	}
 	if (profile.backend == BL_NONE) {
 		return;
@@ -987,6 +1179,16 @@ hakios_backlight_quiesce(void)
 			delay(20000);
 			__atomic_store_n(&dcs_panel_off, false, __ATOMIC_RELEASE);
 			say("backlight: at the run's end: panel display on (DCS 0x29)\n");
+		}
+	}
+	if (profile.backend == BL_DCS && !profile.video_mode &&
+	    (__atomic_load_n(&vrr_ever_changed, __ATOMIC_ACQUIRE) ||
+	     __atomic_load_n(&vrr_current_fps, __ATOMIC_ACQUIRE) != 120u)) {
+		if (panel_set_min_fps_locked(120u, true)) {
+			say("backlight: at the run's end: panel LTPO VRR restored to 120 Hz (t120=%u t30=%u t10=%u)\n",
+			    __atomic_load_n(&vrr_trans_120, __ATOMIC_RELAXED),
+			    __atomic_load_n(&vrr_trans_30, __ATOMIC_RELAXED),
+			    __atomic_load_n(&vrr_trans_10, __ATOMIC_RELAXED));
 		}
 	}
 	if (profile.backend == BL_DCS && profile.raw_restore != 0) {

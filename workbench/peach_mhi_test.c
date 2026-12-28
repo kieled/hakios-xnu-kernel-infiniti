@@ -265,6 +265,36 @@ test_tracked_cache_flush(uintptr_t start, uintptr_t end)
 	hakios_cache_flush(start, end);
 }
 
+/* Controllable PCIe0 ASPM L1 mock hooks for real peach_mhi.c */
+static uint32_t mock_aspm_mode;
+static uint32_t mock_exit_l1_calls;
+static uint32_t mock_allow_l1_calls;
+static bool     mock_exit_l1_succeeds = true;
+static void mock_pcie0_set_l0(void);
+
+uint32_t
+pcie0_aspm_mode(void)
+{
+	return mock_aspm_mode;
+}
+
+bool
+pcie0_request_exit_l1(void)
+{
+	mock_exit_l1_calls++;
+	if (mock_exit_l1_succeeds) {
+		mock_pcie0_set_l0();
+		return true;
+	}
+	return false;
+}
+
+void
+pcie0_allow_l1(void)
+{
+	mock_allow_l1_calls++;
+}
+
 /* ---- include REAL drivers/board/peach_mhi.c with aliased public API ------------------------------- */
 
 #define hakios_cache_flush       test_tracked_cache_flush
@@ -282,6 +312,16 @@ test_tracked_cache_flush(uintptr_t start, uintptr_t end)
 #define peach_mhi_check_alive    real_peach_mhi_check_alive
 #define peach_mhi_poll_events    real_peach_mhi_poll_events
 #define peach_mhi_force_wake     real_peach_mhi_force_wake
+#define peach_mhi_force_wake_unpin     real_peach_mhi_force_wake_unpin
+#define peach_mhi_wake_sync            real_peach_mhi_wake_sync
+#define peach_mhi_wake_put             real_peach_mhi_wake_put
+#define peach_mhi_wake_release_idle    real_peach_mhi_wake_release_idle
+#define peach_mhi_get_pm_stats         real_peach_mhi_get_pm_stats
+void real_peach_mhi_force_wake_unpin(void);
+bool real_peach_mhi_wake_sync(void);
+void real_peach_mhi_wake_put(void);
+bool real_peach_mhi_wake_release_idle(uint64_t idle_threshold_us);
+void real_peach_mhi_get_pm_stats(struct peach_mhi_pm_stats *out);
 #define peach_mhi_stop                 real_peach_mhi_stop
 #define peach_mhi_quiesce_ep_nolock    real_peach_mhi_quiesce_ep_nolock
 #define peach_mhi_quiesce_smmu_nolock  real_peach_mhi_quiesce_smmu_nolock
@@ -303,6 +343,11 @@ test_tracked_cache_flush(uintptr_t start, uintptr_t end)
 #undef peach_mhi_check_alive
 #undef peach_mhi_poll_events
 #undef peach_mhi_force_wake
+#undef peach_mhi_force_wake_unpin
+#undef peach_mhi_wake_sync
+#undef peach_mhi_wake_put
+#undef peach_mhi_wake_release_idle
+#undef peach_mhi_get_pm_stats
 #undef peach_mhi_stop
 #undef peach_mhi_quiesce_ep_nolock
 #undef peach_mhi_quiesce_smmu_nolock
@@ -1548,9 +1593,19 @@ hw_record_unaligned_unmap(void)
 }
 
 static void
+mock_pcie0_set_l0(void)
+{
+	hw.dbi_debug0 = 0x11u;
+}
+
+static void
 hw_reset(void)
 {
 	memset(&hw, 0, sizeof(hw));
+	mock_aspm_mode = 0u;
+	mock_exit_l1_calls = 0u;
+	mock_allow_l1_calls = 0u;
+	mock_exit_l1_succeeds = true;
 	io_map_count = 0u;
 	io_unmap_count = 0u;
 	hw.dbi_debug0 = 0x11u; /* L0 */
@@ -3860,6 +3915,141 @@ test_mhi_cmd_start_retry_timeout_and_mismatch(void)
 	peach_mhi_free_dma();
 }
 
+/* ---- scenario 20: PCIe0 ASPM L1 LTSSM recognition + refcounted MHI wake + zero-MMIO idle poll ----- */
+static void
+test_mhi_aspm_l1_wake_idle_zero_mmio(void)
+{
+	struct hakios_pcie_ep ep;
+	struct peach_mhi_pm_stats stats;
+	uint32_t rd_before, wr_before;
+
+	use_real_mhi = true;
+	fake_delay_divisor = 100u;
+	hw_reset();
+	mock_blob_add_split_amss(7475264u);
+	ep = hw_make_ep(true);
+	CHECK(real_peach_mhi_start(&ep), "real_peach_mhi_start ok");
+	CHECK(real_peach_mhi_force_wake(true), "initial boot-time force_wake(true) ok");
+
+	/* Enable ASPM L1 mode */
+	mock_aspm_mode = 1u;
+
+	/* 1. While pinned by force_wake, idle release refuses */
+	g_peach.last_activity_us = 0ULL;
+	CHECK(!real_peach_mhi_wake_release_idle(300000ULL), "idle release refuses while force_wake_pinned");
+
+	/* 2. Unpin force_wake; still refuses while active (< 300ms) or while wake_refcnt > 0 */
+	real_peach_mhi_force_wake_unpin();
+	CHECK(!real_peach_mhi_wake_release_idle(300000ULL), "idle release refuses before 300 ms hysteresis");
+	CHECK(real_peach_mhi_wake_sync(), "wake_sync increments refcnt");
+	g_peach.last_activity_us = 0ULL;
+	CHECK(!real_peach_mhi_wake_release_idle(300000ULL), "idle release refuses while wake_refcnt > 0");
+	real_peach_mhi_wake_put();
+
+	/* 3. After >= 300 ms idle with wake_refcnt == 0 -> clears SOC_WAKE, clears DEV_WAKE, allows L1 */
+	g_peach.last_activity_us = 0ULL;
+	CHECK(real_peach_mhi_wake_release_idle(300000ULL), "idle release succeeded after hysteresis");
+	CHECK(hw.soc_wake_reg == 0u && !g_peach.dev_wake_on && !g_peach.wake_held && mock_allow_l1_calls == 1u,
+	    "idle release cleared SOC_WAKE=%u DEV_WAKE=%d wake_held=%d allow_l1=%u",
+	    hw.soc_wake_reg, g_peach.dev_wake_on, g_peach.wake_held, mock_allow_l1_calls);
+
+	/* 4. Zero-MMIO idle poll fast path in all 3 healthy L1 states (0x14, 0x15, 0x1b) */
+	static const uint32_t l1_states[3] = { 0x14u, 0x15u, 0x1bu };
+	for (unsigned i = 0; i < 3u; i++) {
+		hw.dbi_debug0 = l1_states[i];
+		rd_before = hw.bar0_reads;
+		wr_before = hw.bar0_writes;
+		CHECK(real_peach_mhi_poll_events(), "poll_events ok in L1 state %#x", l1_states[i]);
+		CHECK(real_peach_mhi_check_alive(), "check_alive ok in L1 state %#x", l1_states[i]);
+		CHECK(hw.bar0_reads == rd_before && hw.bar0_writes == wr_before && !g_peach.dead,
+		    "zero EP BAR0 MMIO while sleeping in L1 state %#x (rd=%u->%u wr=%u->%u dead=%d)",
+		    l1_states[i], rd_before, hw.bar0_reads, wr_before, hw.bar0_writes, g_peach.dead);
+	}
+	real_peach_mhi_get_pm_stats(&stats);
+	CHECK(stats.zero_mmio_polls == 3u && stats.l1_samples >= 6u && stats.idle_releases == 1u,
+	    "zero-MMIO counters recorded (zero_mmio=%llu l1_samples=%llu idle_rel=%llu)",
+	    (unsigned long long)stats.zero_mmio_polls, (unsigned long long)stats.l1_samples,
+	    (unsigned long long)stats.idle_releases);
+
+	/* 5. Runtime MMIO (chip_rd32) while sleeping in L1 (0x1b) -> triggers L1 exit + refcounted wake */
+	hw.dbi_debug0 = 0x1bu;
+	uint32_t exit_before = mock_exit_l1_calls;
+	uint32_t cookie = real_peach_mhi_chip_rd32(PEACH_CHIP_Q6_COOKIE);
+	CHECK(cookie == hw.q6_cookie && mock_exit_l1_calls > exit_before &&
+	    hw.dbi_debug0 == 0x11u && hw.soc_wake_reg == 1u && g_peach.wake_held && g_peach.wake_refcnt == 0,
+	    "chip_rd32 woke L1->L0 + M2->M0 and balanced refcnt (cookie=%#x exits=%u ref=%d)",
+	    cookie, mock_exit_l1_calls, g_peach.wake_refcnt);
+
+	/* 6. Release back to L1, inject host-DRAM ER[0] event -> poll_events wakes L1 and consumes event */
+	g_peach.last_activity_us = 0ULL;
+	CHECK(real_peach_mhi_wake_release_idle(300000ULL), "second idle release ok");
+	hw.dbi_debug0 = 0x14u;
+	{
+		/* Push one benign EE_CHANGE -> AMSS event directly into host-DRAM ER[0] */
+		uint8_t *ctx = peach_event_ctx(0u);
+		uint64_t base = le64_get(ctx + 12);
+		uint64_t length = le64_get(ctx + 20);
+		uint64_t rp = le64_get(ctx + 28);
+		uint8_t *elem = g_peach.er_va[0] + (uint32_t)(rp - base);
+		uint64_t next_rp = rp + MHI_ELEM_SIZE;
+		if (next_rp >= base + length) {
+			next_rp = base;
+		}
+		peach_elem_write(elem, 0ULL, (MHI_EE_AMSS << 24), (MHI_EV_TYPE_EE_CHANGE << 16));
+		le64_put(ctx + 28, next_rp);
+	}
+	exit_before = mock_exit_l1_calls;
+	CHECK(real_peach_mhi_poll_events(), "poll_events woke on DRAM ER[0] pending event");
+	CHECK(mock_exit_l1_calls > exit_before && hw.dbi_debug0 == 0x11u && g_peach.wake_held,
+	    "DRAM ER[0] event triggered L1 exit + MHI wake");
+
+	/* 7. Healthy L1 that fails to exit within 5 ms MUST NEVER mark device dead */
+	g_peach.last_activity_us = 0ULL;
+	CHECK(real_peach_mhi_wake_release_idle(300000ULL), "third idle release ok");
+	hw.dbi_debug0 = 0x14u;
+	mock_exit_l1_succeeds = false;
+	CHECK(!real_peach_mhi_wake_sync() && !g_peach.dead && g_peach.wake_refcnt == 0,
+	    "failed L1 exit in healthy L1 does NOT mark dead and rolls back refcnt (dead=%d ref=%d)",
+	    g_peach.dead, g_peach.wake_refcnt);
+	mock_exit_l1_succeeds = true;
+
+	/* 7b. SOC_WAKE ACK timeout in wake_sync rolls back BAR0+0x3004 and DEV_WAKE (no leaked wake) */
+	hw.soc_wake_force_val = true;
+	hw.soc_wake_ack_val = 1u;
+	CHECK(!real_peach_mhi_wake_sync() && !g_peach.wake_held && !g_peach.soc_wake_held &&
+	    hw.soc_wake_reg == 0u && !g_peach.dev_wake_on,
+	    "wake_sync SOC_WAKE ACK timeout rolled back HW wake cleanly (held=%d soc=%u dev=%d)",
+	    g_peach.wake_held, hw.soc_wake_reg, g_peach.dev_wake_on);
+	hw.soc_wake_force_val = false;
+	hw.soc_wake_ack_val = PCIE_SOC_WAKE_ACK_VAL;
+
+	/* 7c. Failed idle release (non-L0 link) preserves wake_held and does NOT call pcie0_allow_l1 */
+	CHECK(real_peach_mhi_wake_sync(), "re-wake before failed-idle-release test ok");
+	real_peach_mhi_wake_put();
+	g_peach.last_activity_us = 0ULL;
+	hw.dbi_debug0 = 0x14u;
+	mock_exit_l1_succeeds = false;
+	uint32_t allow_fail_before = mock_allow_l1_calls;
+	CHECK(!real_peach_mhi_wake_release_idle(300000ULL) && g_peach.wake_held &&
+	    g_peach.soc_wake_held && mock_allow_l1_calls == allow_fail_before,
+	    "failed idle release preserved wake_held and skipped pcie0_allow_l1");
+	mock_exit_l1_succeeds = true;
+	CHECK(real_peach_mhi_wake_release_idle(300000ULL) && !g_peach.wake_held &&
+	    !g_peach.soc_wake_held && !g_peach.dev_wake_on && mock_allow_l1_calls == allow_fail_before + 1u,
+	    "subsequent idle release succeeded once L1 exit recovered");
+
+	/* 8. Stop while sleeping in L1 wakes link to L0 cleanly and does NOT re-allow L1 */
+	hw.dbi_debug0 = 0x15u;
+	uint32_t allow_before = mock_allow_l1_calls;
+	real_peach_mhi_stop();
+	CHECK(hw.dbi_debug0 == 0x11u && mock_allow_l1_calls == allow_before && !g_peach.wake_held &&
+	    hw.soc_wake_reg == 0u && !g_peach.dev_wake_on,
+	    "peach_mhi_stop() woke link to L0, cleared wakes, and did not re-allow L1");
+
+	real_peach_mhi_quiesce_nolock();
+	real_peach_mhi_free_dma();
+}
+
 /* ---- scenario dispatcher -------------------------------------------------------------------------- */
 
 static const struct {
@@ -3885,6 +4075,7 @@ static const struct {
 	{ "mhi_force_wake",                            test_mhi_force_wake },
 	{ "mhi_transient_ltssm_and_diag",              test_mhi_transient_ltssm_and_diag },
 	{ "mhi_cmd_start_retry_timeout_and_mismatch",  test_mhi_cmd_start_retry_timeout_and_mismatch },
+	{ "mhi_aspm_l1_wake_idle_zero_mmio",           test_mhi_aspm_l1_wake_idle_zero_mmio },
 };
 
 int

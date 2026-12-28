@@ -137,13 +137,15 @@ ddr_slots(void)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
 #define BCM_ACV_APPS            8
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see hakios_ddr_quiesce() */
+#define DDR_SLEEP               512             /* tier 3 screen-off quiet vote (ddr_sleep=N, 0 disables); clamped <= ddr_idle_vote */
 #define DDR_IDLE                2048            /* tier 0 idle vote (ddr_idle=N): 6.2 GB/s (~3.6x 120 Hz scanout), lower LPDDR5X idle power */
 #define DDR_MID                 8192            /* tier 1 mid vote: moderate load / non-touch frame motion */
 
 enum {
-	DDR_TIER_IDLE = 0,
-	DDR_TIER_MID  = 1,
-	DDR_TIER_HIGH = 2,
+	DDR_TIER_IDLE  = 0,
+	DDR_TIER_MID   = 1,
+	DDR_TIER_HIGH  = 2,
+	DDR_TIER_SLEEP = 3,
 };
 
 static vm_offset_t ddr_rsc;
@@ -151,6 +153,7 @@ static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static uint32_t ddr_active_vote = 0x3fff;
 static uint32_t ddr_mid_vote = DDR_MID;
 static uint32_t ddr_idle_vote = DDR_IDLE;
+static uint32_t ddr_sleep_vote = DDR_SLEEP;
 static bool ddr_voted;
 static uint8_t ddr_tier;
 static uint32_t ddr_quiesced;
@@ -200,11 +203,12 @@ ddr_vote(uint32_t vote)
 static void
 ddr_raise(void)
 {
-	uint32_t vote = 0x3fff, idle = DDR_IDLE;
+	uint32_t vote = 0x3fff, idle = DDR_IDLE, sleep_v = DDR_SLEEP;
 	const char *problem;
 
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
 	PE_parse_boot_argn("ddr_idle", &idle, sizeof(idle));
+	PE_parse_boot_argn("ddr_sleep", &sleep_v, sizeof(sleep_v));
 	ddr_mc0 = cmd_db_address("MC0");
 	ddr_sh0 = cmd_db_address("SH0");
 	ddr_acv = cmd_db_address("ACV");
@@ -217,6 +221,8 @@ ddr_raise(void)
 	ddr_idle_vote = (idle == 0 || idle > vote) ? vote : idle;
 	ddr_mid_vote = ddr_idle_vote >= ddr_active_vote ? ddr_active_vote :
 	    MAX(ddr_idle_vote, MIN((uint32_t)DDR_MID, ddr_active_vote));
+	/* ddr_sleep=0 disables screen-off sleep down-scaling (pins sleep tier to ddr_idle_vote); otherwise clamped <= ddr_idle_vote */
+	ddr_sleep_vote = (sleep_v == 0 || sleep_v > ddr_idle_vote) ? ddr_idle_vote : sleep_v;
 	ddr_rsc = ml_io_map(hakios_board()->rpmh.rsc, RSC_SIZE);
 	__atomic_store_n(&ddr_quiesced, 0u, __ATOMIC_RELEASE);
 	hakios_rpmh_lock();
@@ -235,6 +241,9 @@ ddr_raise(void)
 static uint32_t
 ddr_vote_for_tier(uint8_t tier)
 {
+	if (tier == DDR_TIER_SLEEP) {
+		return ddr_sleep_vote;
+	}
 	if (tier == DDR_TIER_IDLE) {
 		return ddr_idle_vote;
 	}
@@ -245,9 +254,10 @@ ddr_vote_for_tier(uint8_t tier)
 }
 
 /*
- * Dynamic 3-tier DDR bandwidth scaling (called from cpufreq.c's governor thread):
- *   tier 0 = ddr_idle_vote (default 2048, 6.2 GB/s; override via ddr_idle=N)
- *   tier 1 = ddr_mid_vote  (default 8192, mid bandwidth for non-touch motion / moderate load)
+ * Dynamic 4-tier DDR bandwidth scaling (called from cpufreq.c's governor thread):
+ *   tier 3 = ddr_sleep_vote (default 512, screen-off quiet floor; override via ddr_sleep=N, 0 disables)
+ *   tier 0 = ddr_idle_vote  (default 2048, 6.2 GB/s; override via ddr_idle=N)
+ *   tier 1 = ddr_mid_vote   (default 8192, mid bandwidth for non-touch motion / moderate load)
  *   tier 2 = ddr_active_vote (default 16383, max bandwidth for touch / flings / sustained heavy load)
  * Always serialized under hakios_rpmh_lock() and fenced against hakios_ddr_quiesce() via ddr_quiesced.
  */
@@ -258,11 +268,12 @@ hakios_ddr_set_tier(uint8_t tier)
 	uint32_t address[2], data[2], target;
 	bool ok = false;
 
-	if (tier > DDR_TIER_HIGH) {
+	if (tier > DDR_TIER_SLEEP) {
 		tier = DDR_TIER_HIGH;
 	}
 	if (__atomic_load_n(&ddr_quiesced, __ATOMIC_ACQUIRE) != 0u ||
-	    !ddr_voted || ddr_rsc == 0 || ddr_idle_vote >= ddr_active_vote) {
+	    !ddr_voted || ddr_rsc == 0 ||
+	    (ddr_idle_vote >= ddr_active_vote && ddr_sleep_vote >= ddr_active_vote)) {
 		return false;
 	}
 	if (tier == ddr_tier) {

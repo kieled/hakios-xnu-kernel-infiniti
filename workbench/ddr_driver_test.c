@@ -388,37 +388,91 @@ three_tier_scaling(void)
 	    rsc.sent[0].data == VOTE(2048) && rsc.sent[1].data == VOTE(2048),
 	    "tier 0 sends 2048 on MC0/SH0: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
 
+	/* Tier 3 -> DDR_SLEEP (512) on MC0 & SH0 when screen is off */
+	rsc.sends = 0;
+	CHECK(hakios_ddr_set_tier(3u), "tier 3 (DDR_TIER_SLEEP) returns true");
+	CHECK(rsc.triggers == 4 && rsc.sends == 2 &&
+	    rsc.sent[0].data == VOTE(512) && rsc.sent[1].data == VOTE(512),
+	    "tier 3 sends 512 on MC0/SH0: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
+	CHECK(hakios_ddr_set_tier(3u), "redundant tier 3 returns true");
+	CHECK(rsc.triggers == 4, "redundant tier 3 sends nothing");
+
 	/* Failed RPMh vote returns false, keeps ddr_tier unchanged, and allows retry on recovery */
 	rsc.busy = true;
 	CHECK(!hakios_ddr_set_tier(2u), "busy RPMh returns false on tier 2 vote");
-	CHECK(rsc.triggers == 3 && ddr_tier == 0u, "failed vote left triggers=%u and ddr_tier=%u", rsc.triggers, ddr_tier);
+	CHECK(rsc.triggers == 4 && ddr_tier == 3u, "failed vote left triggers=%u and ddr_tier=%u", rsc.triggers, ddr_tier);
 	rsc.busy = false;
 
 	/* Tier 2 -> DDR_HIGH (16383) succeeds on retry */
 	rsc.sends = 0;
 	CHECK(hakios_ddr_set_tier(2u), "retry tier 2 returns true");
-	CHECK(rsc.triggers == 4 && rsc.sends == 2 &&
+	CHECK(rsc.triggers == 5 && rsc.sends == 2 &&
 	    rsc.sent[0].data == VOTE(0x3fff) && rsc.sent[1].data == VOTE(0x3fff),
 	    "tier 2 restores 16383: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
 
 	/* Backward-compat hakios_ddr_set_active(false/true) maps to tier 0 (2048) and tier 2 (16383) */
 	rsc.sends = 0;
 	CHECK(hakios_ddr_set_active(false), "set_active(false) returns true");
-	CHECK(rsc.triggers == 5 && rsc.sends == 2 &&
+	CHECK(rsc.triggers == 6 && rsc.sends == 2 &&
 	    rsc.sent[0].data == VOTE(2048) && rsc.sent[1].data == VOTE(2048),
 	    "set_active(false) sends 2048");
 	rsc.sends = 0;
 	CHECK(hakios_ddr_set_active(true), "set_active(true) returns true");
-	CHECK(rsc.triggers == 6 && rsc.sends == 2 &&
+	CHECK(rsc.triggers == 7 && rsc.sends == 2 &&
 	    rsc.sent[0].data == VOTE(0x3fff) && rsc.sent[1].data == VOTE(0x3fff),
 	    "set_active(true) sends 16383");
 
-	/* Quiesce disables further tier votes */
+	/* Quiesce restores DDR_REST (1024) and disables further tier votes */
+	rsc.sends = 0;
 	hakios_ddr_quiesce();
+	CHECK(rsc.sends == 2 && rsc.sent[0].data == VOTE(1024) && rsc.sent[1].data == VOTE(1024),
+	    "quiesce restores DDR_REST (1024): %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
 	unsigned trigs = rsc.triggers;
 	CHECK(!hakios_ddr_set_tier(1u), "tier vote after quiesce returns false");
+	CHECK(!hakios_ddr_set_tier(3u), "sleep tier vote after quiesce returns false");
 	CHECK(rsc.triggers == trigs, "no tier votes after quiesce");
 	CHECK(locks + trylock_acquired == unlocks, "RPMh locks balanced (%u+%u, %u)", locks, trylock_acquired, unlocks);
+	as_found();
+}
+
+/* Boot-arg ddr_sleep=N: default 512, clamped <= ddr_idle_vote, ddr_sleep=0 disables */
+static void
+ddr_sleep_boot_arg(void)
+{
+	/* Case 1: ddr_sleep=0 disables sleep down-scaling (tier 3 pins to ddr_idle_vote=2048) */
+	phone("phone-cmd", true);
+	boot_args = "ddr_sleep=0";
+	hakios_ddr_init(true);
+	CHECK(hakios_ddr_set_tier(0u), "tier 0 returns true");
+	rsc.sends = 0;
+	unsigned trigs = rsc.triggers;
+	CHECK(hakios_ddr_set_tier(3u), "tier 3 with ddr_sleep=0 returns true");
+	CHECK(rsc.triggers == trigs && rsc.sends == 0,
+	    "ddr_sleep=0 pins tier 3 to ddr_idle_vote without extra RPMh vote (trigs %u vs %u)", rsc.triggers, trigs);
+	hakios_ddr_quiesce();
+
+	/* Case 2: ddr_sleep clamped <= ddr_idle_vote (ddr_idle=256 ddr_sleep=512 -> 256) */
+	phone("phone-cmd", true);
+	boot_args = "ddr_idle=256 ddr_sleep=512";
+	hakios_ddr_init(true);
+	rsc.sends = 0;
+	CHECK(hakios_ddr_set_tier(3u), "tier 3 clamped to ddr_idle_vote=256");
+	CHECK(rsc.sends == 2 && rsc.sent[0].data == VOTE(256) && rsc.sent[1].data == VOTE(256),
+	    "ddr_sleep clamped <= ddr_idle (256): %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
+	hakios_ddr_quiesce();
+
+	/* Case 3: explicit ddr_sleep=384 votes 384 and quiesce still restores DDR_REST (1024) */
+	phone("phone-cmd", true);
+	boot_args = "ddr_sleep=384";
+	hakios_ddr_init(true);
+	rsc.sends = 0;
+	CHECK(hakios_ddr_set_tier(3u), "tier 3 with ddr_sleep=384 returns true");
+	CHECK(rsc.sends == 2 && rsc.sent[0].data == VOTE(384) && rsc.sent[1].data == VOTE(384),
+	    "ddr_sleep=384 voted 384: %#x %#x", rsc.sent[0].data, rsc.sent[1].data);
+	rsc.sends = 0;
+	hakios_ddr_quiesce();
+	CHECK(rsc.sends == 2 && rsc.sent[0].data == VOTE(1024) && rsc.sent[1].data == VOTE(1024),
+	    "quiesce from sleep tier restores DDR_REST (1024)");
 	as_found();
 }
 
@@ -474,7 +528,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "not_listed_not_asked", not_listed_not_asked }, { "the_most", the_most }, { "given_back", given_back }, { "other_votes", other_votes }, { "rest_too_much", rest_too_much }, { "too_much", too_much },
-		{ "not_asked", not_asked }, { "explicit_without_cpufreq", explicit_without_cpufreq }, { "three_tier_scaling", three_tier_scaling }, { "ddr_idle_boot_arg", ddr_idle_boot_arg }, { "quiesce_blocks_set_tier", quiesce_blocks_set_tier }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
+		{ "not_asked", not_asked }, { "explicit_without_cpufreq", explicit_without_cpufreq }, { "three_tier_scaling", three_tier_scaling }, { "ddr_idle_boot_arg", ddr_idle_boot_arg }, { "ddr_sleep_boot_arg", ddr_sleep_boot_arg }, { "quiesce_blocks_set_tier", quiesce_blocks_set_tier }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
 		{ "one_missing", one_missing }, { "no_database", no_database }, { "another_soc", another_soc }, { "not_listed", not_listed },
 	};
 

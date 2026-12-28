@@ -66,7 +66,11 @@ gen8_set_perf_level(uint32_t perf_idx)
 #define GPU_GOV_WAKE_IDX          7u      /* fallback when profile speeds are unavailable */
 #define GPU_GOV_DOWN_HYST         4u      /* 4 ticks (~64 ms at 16 ms) before stepping down */
 #define GPU_GOV_FRAME_LIGHT_US    4200u   /* <= 4.2 ms GPU frame time: stay in high-efficiency 342..500 MHz band */
-#define GPU_GOV_FRAME_HEAVY_US    5000u   /* > 5.0 ms GPU frame time: heavy blur / Liquid Glass -> 1-frame burst ramp */
+#define GPU_GOV_FRAME_HEAVY_US    5000u   /* > 5.0 ms GPU frame time: heavy blur / Liquid Glass -> stepped burst ramp */
+#define GPU_GOV_FRAME_MOD_MAX_US  6500u   /* 5.0..6.5 ms: moderate heavy -> smooth ramp capped below max 1200 MHz */
+#define GPU_GOV_FRAME_EXTREME_US  7800u   /* >= 7.8 ms: severe overload -> allow full 1200 MHz cap in 2 ticks */
+#define GPU_GOV_MOD_FLOOR_IDX     12u     /* 726 MHz (SM8850 Bin 1) moderate heavy initial floor */
+#define GPU_GOV_MOD_CAP_IDX       16u     /* 1050 MHz (SM8850 Bin 1) moderate heavy cap (strictly below 1200 MHz max) */
 #define GPU_GOV_FRAME_DOWN_US     3500u   /* <= 3.5 ms GPU frame time: allow smooth hysteresis step-down */
 #define GPU_GOV_FRAME_WINDOW_US   7000u   /* 7.0 ms frame accumulation window (< 8.33 ms 120 Hz vsync period) */
 #define GPU_GOV_THERMAL_START     5u      /* ~25% of 20: begin GPU thermal capping alongside CPU braking */
@@ -305,36 +309,66 @@ gpu_gov_compute_target_ft(uint32_t min_idx, uint32_t cap, uint32_t cur, uint32_t
 	} else if (frame_us > GPU_GOV_FRAME_HEAVY_US &&
 	    (raw_busy >= 30u || ewma_busy >= 30u || dsub >= 2u)) {
 		/*
-		 * Heavy Liquid Glass / App Library blur frame (> 5.0 ms GPU time) during an active
-		 * high-rate workload: ramp aggressively on tick 1 (at least idx 14 / 902 MHz or cur + 3)
-		 * and hit full cap (up to 1200 MHz / bw_idx 11) on tick 2 or frame_us >= 7000 us.
-		 * Low-rate 10 fps idle frames (dsub <= 1, low busy) fall through and step down.
+		 * Stepped heavy-frame ramp (Wave 3 Phase 3B):
+		 *   - Moderate heavy (5.0..6.5 ms): step smoothly (+2 OPP from 726 MHz floor -> 902 -> 1050 MHz),
+		 *     capped at GPU_GOV_MOD_CAP_IDX (1050 MHz) so everyday UI spikes never jump to 1200 MHz.
+		 *   - Sustained heavy (> 6.5 ms): 1-tick response to >= 902 MHz, 2nd tick to >= 1050 MHz,
+		 *     full cap (1200 MHz) on tick 3+ (or tick 2+ when frame_us >= 7.8 ms).
+		 *   - Low-rate 10 fps idle frames (dsub <= 1, low busy) fall through and step down.
 		 */
-		if (++(*high_ticks) >= 2u || frame_us >= 7000u) {
-			target = cap;
+		if (frame_us <= GPU_GOV_FRAME_MOD_MAX_US) {
+			uint32_t mod_cap = MIN(cap, GPU_GOV_MOD_CAP_IDX);
+			uint32_t mod_floor = MIN(mod_cap, GPU_GOV_MOD_FLOOR_IDX);
+
+			target = MIN(mod_cap, MAX(mod_floor, cur + 2u));
+			*high_ticks = 0;
 		} else {
-			uint32_t burst_floor = MIN(cap, MAX(14u, cur + 3u));
-			target = MIN(cap, burst_floor);
+			if (++(*high_ticks) >= 3u ||
+			    (frame_us >= GPU_GOV_FRAME_EXTREME_US && *high_ticks >= 2u)) {
+				target = cap;
+			} else if (*high_ticks == 1u) {
+				target = MIN(cap, MAX(14u, cur + 2u));
+			} else {
+				target = MIN(cap, MAX(GPU_GOV_MOD_CAP_IDX, cur + 2u));
+			}
 		}
 		*down_ticks = 0;
 	} else if (raw_busy >= 85u) {
-		if (++(*high_ticks) >= 2u) {
+		if (frame_us != 0 && frame_us <= GPU_GOV_FRAME_LIGHT_US && eff_band_max_idx >= min_idx) {
+			uint32_t eff_cap = MIN(cap, eff_band_max_idx);
+
+			target = eff_cap;
+			*high_ticks = 0;
+		} else if (frame_us != 0 && frame_us <= GPU_GOV_FRAME_MOD_MAX_US) {
+			uint32_t mod_cap = MIN(cap, GPU_GOV_MOD_CAP_IDX);
+
+			target = MIN(mod_cap, cur + 2u);
+			*high_ticks = 0;
+		} else if (++(*high_ticks) >= 2u) {
 			target = cap;
 		} else {
 			target = MIN(cap, cur + 4u);
 		}
 		*down_ticks = 0;
 	} else if (eff_busy >= 70u) {
-		target = MIN(cap, cur + 2u);
+		uint32_t next = MIN(cap, cur + 2u);
+
+		if (frame_us != 0 && frame_us <= GPU_GOV_FRAME_LIGHT_US && eff_band_max_idx >= min_idx) {
+			uint32_t eff_cap = MIN(cap, eff_band_max_idx);
+			if (next > eff_cap) {
+				next = eff_cap;
+			}
+		}
+		target = next;
 		*down_ticks = 0;
 		*high_ticks = 0;
 	} else if (eff_busy >= 50u) {
 		uint32_t next = MIN(cap, cur + 1u);
 
-		/* Light frames (<= 4.2 ms GPU time) stay in the high-efficiency <=500 MHz band (vlvl <= 0x50). */
+		/* Light frames (<= 4.2 ms GPU time) stay strictly in the high-efficiency <=500 MHz band (vlvl <= 0x50). */
 		if (frame_us != 0 && frame_us <= GPU_GOV_FRAME_LIGHT_US && eff_band_max_idx >= min_idx) {
 			uint32_t eff_cap = MIN(cap, eff_band_max_idx);
-			if (cur <= eff_cap && next > eff_cap) {
+			if (next > eff_cap) {
 				next = eff_cap;
 			}
 		}

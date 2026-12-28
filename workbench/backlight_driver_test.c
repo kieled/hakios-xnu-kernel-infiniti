@@ -41,6 +41,9 @@ struct dsi_model {
 	unsigned events_n;
 	uint8_t short0[64];
 	unsigned short0_n;
+	uint8_t adfr_page;                      /* current BOE AD296 vendor page (0x00 normal, 0x2d ADFR) */
+	uint8_t adfr_codes[64];                 /* 0x83 min-fps codes written on page 0x2d */
+	unsigned adfr_n;
 	unsigned errors;                /* something done out of the protocol */
 	char error[160];
 	unsigned accesses;
@@ -117,12 +120,28 @@ model_trigger(void)
 	if (type == 0x39) {
 		unsigned wc = b[0] | b[1] << 8;
 
-		if (wc != 3 || (b[3] & 0x40) == 0 || b[4] != 0x51) {
-			model_error("long write that is not 0x51 with two bytes");
+		if ((b[3] & 0x40) == 0) {
+			model_error("long write missing LONG flag");
+		} else if (wc == 4 && b[4] == 0xff && b[5] == 0x5a && b[6] == 0xa5 &&
+		    (b[7] == 0x2d || b[7] == 0x00)) {
+			m.adfr_page = b[7];
+			m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ 0xff, b[7] };
+		} else if (wc == 3 && b[4] == 0x83 && b[6] == 0x00) {
+			if (m.adfr_page != 0x2d) {
+				model_error("ADFR 0x83 min-fps written outside page 0x2d");
+			}
+			m.adfr_codes[m.adfr_n++ % 64] = b[5];
+			m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ 0x83, b[5] };
+		} else if (wc == 3 && b[4] == 0x51) {
+			if (m.adfr_page != 0x00) {
+				model_error("brightness 0x51 written while panel on non-zero vendor page");
+			}
+			uint32_t raw = (uint32_t)b[5] << 8 | b[6];     /* the panels here: MSB first (0: dark) */
+			m.sent[m.sent_n++ % 4096] = raw;
+			m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ 0x51, raw };
+		} else {
+			model_error("long write that is not 0x51 or BOE AD296 ADFR");
 		}
-		uint32_t raw = (uint32_t)b[5] << 8 | b[6];     /* the panels here: MSB first (0: dark) */
-		m.sent[m.sent_n++ % 4096] = raw;
-		m.events[m.events_n++ % 4096] = (typeof(m.events[0])){ 0x51, raw };
 	} else if (type == 0x15) {
 		if (b[0] != 0x51) {
 			model_error("short write that is not 0x51");
@@ -1334,6 +1353,69 @@ quiesce_drains_and_skips_thermal_notify(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+static void
+ltpo_vrr_dcs_and_quiesce(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 ltpo_vrr=1";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+	CHECK(hakios_ltpo_vrr_mode() == 1u && get("vrr_mode") == 1u && get("vrr_fps") == 120u,
+	    "ltpo_vrr=1 active (mode=%u fps=%u)", get("vrr_mode"), get("vrr_fps"));
+	CHECK(hakios_panel_set_min_fps(30u) && get("vrr_fps") == 30u && get("vrr_t30") == 1u,
+	    "30 Hz ADFR sent (fps=%u t30=%u)", get("vrr_fps"), get("vrr_t30"));
+	CHECK(hakios_panel_set_min_fps(10u) && get("vrr_fps") == 10u && get("vrr_t10") == 1u,
+	    "10 Hz ADFR sent (fps=%u t10=%u)", get("vrr_fps"), get("vrr_t10"));
+	CHECK(m.adfr_n == 2u && m.adfr_codes[0] == 0x03u && m.adfr_codes[1] == 0x0bu && m.adfr_page == 0x00u,
+	    "ADFR codes 0x03, 0x0b written on page 0x2d and returned to page 0x00");
+	/* Quiesce must restore 120 Hz (0x00) and leave panel on page 0x00 before brightness restore. */
+	hakios_backlight_quiesce();
+	CHECK(m.adfr_n == 3u && m.adfr_codes[2] == 0x00u && m.adfr_page == 0x00u && get("vrr_fps") == 120u,
+	    "quiesce restored 120 Hz ADFR (n=%u last=%#x fps=%u)", m.adfr_n, m.adfr_codes[2], get("vrr_fps"));
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+static void
+ltpo_vrr_probe_only(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 ltpo_vrr=2";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+	CHECK(hakios_ltpo_vrr_mode() == 2u && get("vrr_mode") == 2u && get("vrr_fps") == 120u,
+	    "ltpo_vrr=2 probe mode active (mode=%u fps=%u)", get("vrr_mode"), get("vrr_fps"));
+	hakios_ltpo_vrr_set_autorefresh_stat(0x80000001u);
+	CHECK(get("vrr_autorefresh") == 0x80000001u, "autorefresh sysctl published (%#x)", get("vrr_autorefresh"));
+	hakios_backlight_quiesce();
+	CHECK(m.adfr_n == 0u, "probe-only mode emits zero ADFR DCS commands (got %u)", m.adfr_n);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+static void
+dsi_busy_aborts_without_trigger(void)
+{
+	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 ltpo_vrr=1";
+	hakios_backlight_init();
+	EVENTUALLY(get("raw") == lit, 2000, "lit: raw=%u", get("raw"));
+	/* Simulate stuck DSI command-mode busy (CMD_ENGINE | CMD_DMA | CMD_MDP): abort without triggering DMA. */
+	m.status = 0x7u;
+	CHECK(!hakios_panel_set_min_fps(30u), "ADFR send aborts when DSI_STATUS stays busy");
+	CHECK(m.adfr_n == 0u, "zero ADFR commands triggered while DSI busy (got %u)", m.adfr_n);
+	CHECK(strstr(log_text, "bus busy >20 ms") != NULL, "logged bus busy abort");
+	m.status = 0u;
+	CHECK(hakios_panel_set_min_fps(30u), "ADFR send recovers once DSI bus clears");
+	CHECK(m.adfr_n == 1u && m.adfr_codes[0] == 0x03u, "30 Hz code sent after recovery");
+	hakios_backlight_quiesce();
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1360,6 +1442,9 @@ main(int argc, char **argv)
 		{ "dcs_off_colour_no_stuck_latch", dcs_off_colour_no_stuck_latch },
 		{ "dcs_off_wake_failure_keeps_state_consistent", dcs_off_wake_failure_keeps_state_consistent },
 		{ "quiesce_drains_and_skips_thermal_notify", quiesce_drains_and_skips_thermal_notify },
+		{ "ltpo_vrr_dcs_and_quiesce", ltpo_vrr_dcs_and_quiesce },
+		{ "ltpo_vrr_probe_only", ltpo_vrr_probe_only },
+		{ "dsi_busy_aborts_without_trigger", dsi_busy_aborts_without_trigger },
 	};
 
 	if (argc < 2) {

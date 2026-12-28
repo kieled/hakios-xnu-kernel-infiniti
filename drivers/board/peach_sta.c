@@ -190,6 +190,7 @@ struct peach_sta_ctx {
 	bool                     stop_req;
 	bool                     mhi_dead;
 	bool                     force_wake_held;
+	bool                     force_wake_unpinned;
 	bool                     in_subsys_wait;
 	uint64_t                 abort_time_us;
 	int                      wake_token;
@@ -2975,6 +2976,7 @@ peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
 {
 	uint32_t budget = 32u;
 	uint32_t sent = 0u;
+	bool took_wake = false;
 
 	while (budget-- > 0u) {
 		uint16_t len = 0u;
@@ -2992,6 +2994,12 @@ peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
 		/* Raise PCIe0 SN4 to active bandwidth before pushing TX packets to DP TCL1. */
 		peach_sta_sn4_touch(st);
 
+		if (st->joined && !took_wake && pcie0_aspm_mode() > 0u) {
+			if (!peach_mhi_wake_sync())
+				break;
+			took_wake = true;
+		}
+
 		/* Slot stays ours until tx_out advances (only peach-wifi mutates tx_out).
 		 * If the TX ring/buffer pool is momentarily full while joined, stop draining
 		 * so the packet is retried on the next tick rather than silently dropped. */
@@ -3004,6 +3012,8 @@ peach_sta_drain_tx_queue(struct peach_sta_ctx *st)
 		lck_mtx_unlock(&peach_sta_lock);
 		sent++;
 	}
+	if (took_wake)
+		peach_mhi_wake_put();
 	return sent;
 }
 
@@ -3026,6 +3036,13 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 			break;
 		}
 
+		/* 0b. When opt-in pcie_aspm > 0 is active, release permanent boot-time force_wake pin
+		 *     so idle hysteresis can drop SOC_WAKE/DEV_WAKE and allow PCIe L1/M2. */
+		if (st->force_wake_held && !st->force_wake_unpinned && pcie0_aspm_mode() > 0u) {
+			peach_mhi_force_wake_unpin();
+			st->force_wake_unpinned = true;
+		}
+
 		/* 1. Execute pending synchronous sta_ops command */
 		lck_mtx_lock(&peach_sta_lock);
 		if (st->cmd_pending) {
@@ -3038,6 +3055,7 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 		if (cmd != PEACH_CMD_NONE) {
 			int rc = 0;
 			bool qchanged = false;
+			bool cmd_wake = (pcie0_aspm_mode() > 0u) ? peach_mhi_wake_sync() : false;
 
 			switch (cmd) {
 			case PEACH_CMD_POWER:
@@ -3067,6 +3085,8 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 			default:
 				break;
 			}
+			if (cmd_wake)
+				peach_mhi_wake_put();
 
 			lck_mtx_lock(&peach_sta_lock);
 			st->cmd_result = rc;
@@ -3138,6 +3158,10 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 			}
 		}
 
+		/* 5c. Release MHI SOC_WAKE/DEV_WAKE and allow PCIe0 L1 after 300 ms idle when pcie_aspm > 0 */
+		if (work == 0u && pcie0_aspm_mode() > 0u)
+			(void)peach_mhi_wake_release_idle(300000ULL);
+
 		/* 6. Wait for TX / command wakeup (3-tier adaptive backoff: 2 ms -> 10 ms -> wifi_idle_ms) */
 		if (work == 0u) {
 			uint64_t now = peach_sta_now_us(st);
@@ -3161,6 +3185,8 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 
 	/* Clean teardown on thread exit (still solely on peach-wifi thread!) */
 	if (!peach_sta_quiesced() && !st->mhi_dead) {
+		bool td_wake = (pcie0_aspm_mode() > 0u) ? peach_mhi_wake_sync() : false;
+
 		if (st->joined || st->peer_created || st->vdev_started)
 			peach_sta_teardown_assoc(st, st->joined);
 		if (st->vdev_created) {
@@ -3171,6 +3197,8 @@ peach_wifi_thread(void *param, wait_result_t wr __unused)
 			peach_dp_stop(&st->dp);
 		if (st->ce.ce_ready)
 			peach_ce_stop(&st->ce);
+		if (td_wake)
+			peach_mhi_wake_put();
 	}
 	peach_wpa_wipe(&st->wpa, sizeof(st->wpa));
 
@@ -3949,6 +3977,8 @@ peach_wifi_stop(void)
 		lck_mtx_unlock(&peach_sta_lock);
 	} else {
 		if (!peach_sta_quiesced() && !st->mhi_dead) {
+			bool td_wake = (pcie0_aspm_mode() > 0u) ? peach_mhi_wake_sync() : false;
+
 			if (st->vdev_created) {
 				(void)peach_wmi_vdev_delete(&st->wmi, 0u);
 				st->vdev_created = false;
@@ -3957,6 +3987,8 @@ peach_wifi_stop(void)
 				peach_dp_stop(&st->dp);
 			if (st->ce.ce_ready)
 				peach_ce_stop(&st->ce);
+			if (td_wake)
+				peach_mhi_wake_put();
 		}
 		peach_wpa_wipe(&st->wpa, sizeof(st->wpa));
 	}

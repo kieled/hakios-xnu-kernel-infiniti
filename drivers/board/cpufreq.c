@@ -653,11 +653,21 @@ static struct gov_group {
 static bool gov_on;
 static uint32_t gov_scmi_mask;
 
-/* Dynamic 3-tier DDR bandwidth scaling hysteresis: ~64 ms idle (8 * 8 ms) with leaky decay */
+/* Dynamic 4-tier DDR bandwidth scaling hysteresis: ~64 ms idle (8 * 8 ms) with leaky decay */
 #define DDR_TIER_IDLE           0u
 #define DDR_TIER_MID            1u
 #define DDR_TIER_HIGH           2u
+#define DDR_TIER_SLEEP          3u      /* screen-off quiet floor (ddr_sleep=512); ranks below DDR_TIER_IDLE */
 #define DDR_IDLE_LOOKS          8u
+
+static inline uint32_t
+ddr_tier_rank(uint8_t tier)
+{
+	if (tier == DDR_TIER_SLEEP) {
+		return 0u;
+	}
+	return (uint32_t)tier + 1u;
+}
 #define DDR_HIGH_TOTAL_BUSY     180u    /* >= 1.8 cores aggregate -> tier 2 (16383) */
 #define DDR_HIGH_TOUCH_BUSY     120u    /* touch_moving && >= 1.2 cores aggregate -> tier 2 */
 #define DDR_HIGH_FLING_BUSY     110u    /* frame_moving && (>= 1.1 cores || heavy GPU) -> hold tier 2 during inertial flings */
@@ -858,14 +868,12 @@ hakios_cpufreq_frame_hint(uint32_t gap_ms)
 	}
 }
 
-/* Wake park_thread immediately on display dark/on transitions so idle Prime state resets cleanly on wake. */
+/* Wake park_thread immediately on display dark/on transitions so idle Prime and DDR_TIER_SLEEP update cleanly. */
 void hakios_cpufreq_backlight_changed(bool off);
 void
 hakios_cpufreq_backlight_changed(bool off __unused)
 {
-	if (os_atomic_load(&park_sleeping_idle, relaxed) != 0) {
-		thread_wakeup((event_t)&park_wake);
-	}
+	thread_wakeup((event_t)&park_wake);
 }
 
 /* True if a touch hint arrived within window_ms (used by display swap gating). */
@@ -1042,11 +1050,12 @@ gov_look(const uint32_t *busy)
 		g->looks_at[g->row]++;
 	}
 	/*
-	 * Dynamic 3-tier DDR bandwidth scaling:
+	 * Dynamic 4-tier DDR bandwidth scaling:
 	 *   tier 2 (16383): total_busy >= 180 || (touch_moving && total_busy >= 120) ||
 	 *                   (frame_moving && (total_busy >= 110 || heavy GPU)) || (any_busy >= 90 for >= 3 ticks)
 	 *   tier 1 (8192):  total_busy >= 60 || (touch_moving && total_busy >= 35) || (frame_moving && total_busy >= 45)
-	 *   tier 0 (2048):  neither holds for DDR_IDLE_LOOKS (8 ticks = 64 ms) with leaky decay
+	 *   tier 0 (2048):  screen on and quiet for DDR_IDLE_LOOKS (8 ticks = 64 ms) with leaky decay
+	 *   tier 3 (512):   screen off (hakios_backlight_is_off()) and CPU quiet for DDR_IDLE_LOOKS; restored immediately on wake
 	 */
 	if (any_busy >= DDR_HIGH_SINGLE_BUSY) {
 		if (ddr_high_busy_streak < DDR_HIGH_SINGLE_TICKS) {
@@ -1065,16 +1074,20 @@ gov_look(const uint32_t *busy)
 	    (touch_moving && total_busy >= DDR_MID_TOUCH_BUSY) ||
 	    (frame_moving && total_busy >= DDR_MID_FRAME_BUSY)) {
 		want_tier = DDR_TIER_MID;
+	} else if (hakios_backlight_is_off()) {
+		want_tier = DDR_TIER_SLEEP;
 	}
-	if (want_tier > ddr_tier) {
+	const uint32_t want_rank = ddr_tier_rank(want_tier);
+	const uint32_t cur_rank = ddr_tier_rank(ddr_tier);
+	if (want_rank > cur_rank) {
 		ddr_idle_looks = 0;
 		ddr_active_streak = 0;
 		if (hakios_ddr_set_tier(want_tier)) {
 			ddr_tier = want_tier;
 			ddr_to_active++;
 		}
-	} else if (want_tier == ddr_tier) {
-		if (ddr_tier > DDR_TIER_IDLE) {
+	} else if (want_rank == cur_rank) {
+		if (cur_rank > ddr_tier_rank(DDR_TIER_IDLE)) {
 			if (touch_moving) {
 				ddr_idle_looks = 0;
 				ddr_active_streak = 2u;
@@ -1100,7 +1113,7 @@ gov_look(const uint32_t *busy)
 			}
 		}
 	}
-	if (ddr_tier == DDR_TIER_IDLE) {
+	if (ddr_tier == DDR_TIER_IDLE || ddr_tier == DDR_TIER_SLEEP) {
 		ddr_lo_looks++;
 	}
 }
@@ -1247,7 +1260,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 					prime_stat.parked_looks++;
 				}
 			}
-			if (!moving && any_busy < 10u && at_floor && ddr_tier == DDR_TIER_IDLE &&
+			if (!moving && any_busy < 10u && at_floor &&
+			    (ddr_tier == DDR_TIER_IDLE || ddr_tier == DDR_TIER_SLEEP) &&
+			    (!screen_off || ddr_tier == DDR_TIER_SLEEP) &&
 			    (!parking || parked) &&
 			    (!prime_parking || os_atomic_load(&prime_idle_parked, acquire) != 0u || screen_off)) {
 				if (idle_calm < PARK_DEEP_IDLE_CALM_LOOKS) {
@@ -1327,7 +1342,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 					snprintf(deep_buf, sizeof(deep_buf), "deep %llu/s", deep_rate);
 				}
 			}
-			static const char * const ddr_tier_names[3] = { "lo", "mid", "hi" };
+			static const char * const ddr_tier_names[4] = { "lo", "mid", "hi", "sleep" };
 			char prime_buf[64] = "";
 			uint32_t prime_reasons = !parking ? hakios_prime_park_reasons() : 0u;
 
@@ -1340,7 +1355,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			    "timer reads trapped: %llu/s; %s; ddr %s %u/%u idle %u%s\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
 			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull, deep_buf,
-			    ddr_tier <= DDR_TIER_HIGH ? ddr_tier_names[ddr_tier] : "hi", ddr_to_active, ddr_to_idle, ddr_lo_looks, prime_buf);
+			    ddr_tier <= DDR_TIER_SLEEP ? ddr_tier_names[ddr_tier] : "hi", ddr_to_active, ddr_to_idle, ddr_lo_looks, prime_buf);
 			tb_said = tb_now;
 			deep_said = deep_now;
 			cl_said = cl_now;

@@ -27,6 +27,19 @@ struct hakios_pcie_ep {
 
 void hakios_pcie_say(const char *fmt, ...);
 void hakios_pcie_sn4_set_active(bool active);
+uint32_t pcie0_aspm_mode(void);
+bool pcie0_request_exit_l1(void);
+void pcie0_allow_l1(void);
+
+struct peach_mhi_pm_stats {
+	uint64_t l1_exits;
+	uint64_t wake_cycles;
+	uint64_t idle_releases;
+	uint64_t l1_samples;
+	uint64_t zero_mmio_polls;
+	int32_t  wake_refcnt;
+	bool     wake_held;
+};
 
 bool peach_mhi_start(const struct hakios_pcie_ep *ep);
 bool peach_mhi_dma_alloc(uint32_t size, uint32_t align, uint32_t *iova_out, void **va_out);
@@ -42,6 +55,11 @@ int  peach_mhi_ipcr_recv(void *buf, uint32_t cap, uint32_t timeout_ms);
 bool peach_mhi_check_alive(void);
 bool peach_mhi_poll_events(void);
 bool peach_mhi_force_wake(bool enable);
+void peach_mhi_force_wake_unpin(void);
+bool peach_mhi_wake_sync(void);
+void peach_mhi_wake_put(void);
+bool peach_mhi_wake_release_idle(uint64_t idle_threshold_us);
+void peach_mhi_get_pm_stats(struct peach_mhi_pm_stats *out);
 uint32_t peach_mhi_exec_env(void);
 uint32_t peach_mhi_state(void);
 void peach_mhi_stop(void);
